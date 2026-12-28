@@ -296,23 +296,35 @@ class PriorityRconClient:
                     ) from exc
 
                 req_id = self._next_req_id()
-                await self._write_packet(req_id, SERVERDATA_AUTH, self._config.password)
+                try:
+                    await self._write_packet(req_id, SERVERDATA_AUTH, self._config.password)
 
-                for _ in range(MAX_AUTH_FRAMES):
-                    packet = await self._read_packet()
-                    if packet.packet_type == SERVERDATA_RESPONSE_VALUE:
-                        continue
-                    if packet.packet_type != SERVERDATA_AUTH_RESPONSE:
-                        raise RconProtocolError(
-                            f"Unexpected packet type during RCON auth: {packet.packet_type}"
-                        )
-                    if packet.req_id == -1:
-                        raise RconAuthError("Factorio rejected RCON authentication (id -1)")
-                    if packet.req_id != req_id:
-                        raise RconProtocolError(
-                            f"RCON auth req_id mismatch: expected {req_id}, got {packet.req_id}"
-                        )
-                    return
+                    for _ in range(MAX_AUTH_FRAMES):
+                        packet = await self._read_packet()
+                        if packet.packet_type == SERVERDATA_RESPONSE_VALUE:
+                            continue
+                        if packet.packet_type != SERVERDATA_AUTH_RESPONSE:
+                            raise RconProtocolError(
+                                f"Unexpected packet type during RCON auth: {packet.packet_type}"
+                            )
+                        if packet.req_id == -1:
+                            raise RconAuthError("Factorio rejected RCON authentication (id -1)")
+                        if packet.req_id != req_id:
+                            raise RconProtocolError(
+                                f"RCON auth req_id mismatch: expected {req_id}, got {packet.req_id}"
+                            )
+                        return
+                except TimeoutError as exc:
+                    suffix = f": {exc}" if str(exc) else ""
+                    raise RconUnreachableError(
+                        f"Timed out during Factorio RCON auth at {self._config.host}:{self._config.port}{suffix}",
+                        details={"host": self._config.host, "port": self._config.port},
+                    ) from exc
+                except OSError as exc:
+                    raise RconDisconnectedError(
+                        f"RCON socket I/O error during auth: {exc}",
+                        details={"host": self._config.host, "port": self._config.port},
+                    ) from exc
                 raise RconProtocolError("Exceeded maximum frames waiting for RCON auth response")
             except BaseException:
                 await self._force_close()

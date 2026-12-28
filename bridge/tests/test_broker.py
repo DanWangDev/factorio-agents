@@ -40,6 +40,7 @@ from factorio_bridge.rcon_client import (
     RconAuthError,
     RconConfig,
     RconDisconnectedError,
+    RconUnreachableError,
     pack_packet,
 )
 
@@ -1055,3 +1056,195 @@ def test_directive_returns_503_when_rcon_disconnected(tmp_path: pathlib.Path) ->
         assert body2["ok"] is False
         assert body2["error"]["code"] == "RCON_DISCONNECTED"
         assert broken_broker.get_health().rcon_ok is False
+
+
+@pytest.mark.unit
+def test_rcon_timeout_returns_503_and_auth_timeout_does_not_crash_start(tmp_path: pathlib.Path) -> None:
+    async def _verify_auth_timeout() -> None:
+        release = asyncio.Event()
+
+        async def _stalling_auth_handler(
+            reader: asyncio.StreamReader,
+            writer: asyncio.StreamWriter,
+        ) -> None:
+            try:
+                await _read_raw_frame(reader)
+                await release.wait()
+            except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+                pass
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(_stalling_auth_handler, "127.0.0.1", 0)
+        port = int(server.sockets[0].getsockname()[1])
+        try:
+            direct = PriorityRconClient(RconConfig("127.0.0.1", port, "secret", timeout_s=0.1))
+            with pytest.raises(RconUnreachableError):
+                await direct.connect()
+            assert not direct.is_connected
+
+            broker = FactorioBroker(
+                PriorityRconClient(RconConfig("127.0.0.1", port, "secret", timeout_s=0.1)),
+                RunLogger(tmp_path / "runs_auth_timeout"),
+            )
+            await broker.start(start_poller=False)
+            try:
+                health = broker.get_health()
+                assert health.bridge_ok is True
+                assert health.rcon_ok is False
+                assert health.rcon_error is not None
+                assert health.rcon_error.code == "RCON_UNREACHABLE"
+            finally:
+                await broker.stop()
+        finally:
+            release.set()
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(_verify_auth_timeout())
+
+    class _TimeoutRconClient(PriorityRconClient):
+        @property
+        def is_connected(self) -> bool:
+            return True
+
+        async def connect(self) -> None:
+            return None
+
+        async def verify_mod_and_dlc(self) -> tuple[dict[str, str], str | None, int]:
+            raise TimeoutError("Timed out verifying mods")
+
+        async def send_rpc(self, *args: Any, **kwargs: Any) -> Any:
+            raise TimeoutError("Factorio busy saving")
+
+    # RPC timeout during _rpc_or_raise -> HTTP 503 with RCON_TIMEOUT
+    rpc_broker = FactorioBroker(
+        _TimeoutRconClient(RconConfig("127.0.0.1", 27025, "secret", timeout_s=0.1)),
+        RunLogger(tmp_path / "runs_rpc_timeout"),
+    )
+    rpc_broker._rcon_ok = True
+    rpc_app = create_app(rpc_broker, start_poller=False)
+
+    with TestClient(rpc_app) as client:
+        resp = client.post("/api/overlay", json={"enabled": False})
+        assert resp.status_code == 503
+        body = resp.json()
+        assert body["ok"] is False
+        assert body["error"]["code"] == "RCON_TIMEOUT"
+        assert "Factorio busy saving" in body["error"]["message"]
+        assert rpc_broker.get_health().rcon_ok is False
+        assert rpc_broker.get_health().rcon_error is not None
+        assert rpc_broker.get_health().rcon_error.code == "RCON_TIMEOUT"
+
+    # Timeout during reconcile_from_lua -> HTTP 503 with RCON_TIMEOUT
+    rec_broker = FactorioBroker(
+        _TimeoutRconClient(RconConfig("127.0.0.1", 27025, "secret", timeout_s=0.1)),
+        RunLogger(tmp_path / "runs_reconcile_timeout"),
+    )
+    rec_broker._rcon_ok = True
+    rec_app = create_app(rec_broker, start_poller=False)
+
+    with TestClient(rec_app) as client:
+        resp2 = client.post(
+            "/api/agents/eng-1/directive",
+            json={"text": "Hold", "pause": False},
+        )
+        assert resp2.status_code == 503
+        body2 = resp2.json()
+        assert body2["ok"] is False
+        assert body2["error"]["code"] == "RCON_TIMEOUT"
+        assert rec_broker.get_health().rcon_ok is False
+
+    # Timeout during ensure_connected (verify_mod_and_dlc) does not crash broker.start()
+    async def _verify_start_verify_timeout() -> None:
+        start_broker = FactorioBroker(
+            _TimeoutRconClient(RconConfig("127.0.0.1", 27025, "secret", timeout_s=0.1)),
+            RunLogger(tmp_path / "runs_start_timeout"),
+        )
+        await start_broker.start(start_poller=False)
+        try:
+            health = start_broker.get_health()
+            assert health.rcon_ok is False
+            assert health.rcon_error is not None
+            assert health.rcon_error.code == "RCON_TIMEOUT"
+        finally:
+            await start_broker.stop()
+
+    asyncio.run(_verify_start_verify_timeout())
+
+
+@pytest.mark.unit
+def test_run_logger_stride_preserves_global_phase_across_interleaved_controls(tmp_path: pathlib.Path) -> None:
+    async def _run() -> None:
+        logger = RunLogger(tmp_path, run_id="stride_interleaved")
+        # Interleave telemetry and discrete events at non-multiple-of-3 boundaries.
+        sequence: list[tuple[str, dict[str, Any]]] = [
+            ("control", {"action": "spawn_agent"}),
+            ("telemetry", {"n": 0}),
+            ("control", {"action": "pause"}),
+            ("telemetry", {"n": 1}),
+            ("agent_action", {"action": "move_to"}),
+            ("telemetry", {"n": 2}),
+            ("telemetry", {"n": 3}),
+            ("control", {"action": "resume"}),
+            ("telemetry", {"n": 4}),
+            ("agent_thought", {"thought": "smelting"}),
+            ("telemetry", {"n": 5}),
+            ("telemetry", {"n": 6}),
+            ("control", {"action": "overlay"}),
+            ("telemetry", {"n": 7}),
+            ("error", {"code": "BLOCKED"}),
+            ("telemetry", {"n": 8}),
+            ("telemetry", {"n": 9}),
+        ]
+        for idx, (kind, payload) in enumerate(sequence, start=1):
+            await logger.append(kind, idx * 10, payload, agent_id="eng-1")  # type: ignore[arg-type]
+
+        full = logger.get_run_events("stride_interleaved", after_seq=0, limit=100, stride=3)
+        assert full.has_more is False
+        assert [e.payload["n"] for e in full.events if e.kind == "telemetry"] == [0, 3, 6, 9]
+
+        paged: list[EventEnvelope] = []
+        cursor = 0
+        pages = 0
+        while True:
+            page = logger.get_run_events("stride_interleaved", after_seq=cursor, limit=2, stride=3)
+            paged.extend(page.events)
+            pages += 1
+            assert pages <= 20
+            if not page.has_more:
+                break
+            assert page.next_seq > cursor
+            cursor = page.next_seq
+
+        assert [e.seq for e in paged] == [e.seq for e in full.events]
+        assert [e.kind for e in paged] == [e.kind for e in full.events]
+
+        # Also exercise sparse-index boundary (>250 lines) with interleaved discrete events.
+        large_logger = RunLogger(tmp_path, run_id="stride_sparse_index")
+        tel_idx = 0
+        for i in range(1, 285):
+            if i % 11 == 0:
+                await large_logger.append("control", i * 10, {"action": f"ctrl_{i}"}, agent_id="eng-1")
+            else:
+                await large_logger.append("telemetry", i * 10, {"n": tel_idx})
+                tel_idx += 1
+
+        large_full = large_logger.get_run_events("stride_sparse_index", after_seq=0, limit=500, stride=3)
+        assert large_full.has_more is False
+
+        large_paged: list[EventEnvelope] = []
+        cursor = 0
+        while True:
+            page = large_logger.get_run_events("stride_sparse_index", after_seq=cursor, limit=17, stride=3)
+            large_paged.extend(page.events)
+            if not page.has_more:
+                break
+            assert page.next_seq > cursor
+            cursor = page.next_seq
+
+        assert [e.seq for e in large_paged] == [e.seq for e in large_full.events]
+        assert [e.kind for e in large_paged] == [e.kind for e in large_full.events]
+
+    asyncio.run(_run())

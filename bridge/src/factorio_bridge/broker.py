@@ -62,6 +62,17 @@ def generate_run_id() -> str:
     return f"run-{stamp}-{uuid.uuid4().hex[:6]}"
 
 
+def _rcon_error_detail(exc: RconError | TimeoutError) -> ErrorDetail:
+    if isinstance(exc, RconError):
+        return exc.to_error_detail()
+    return ErrorDetail(
+        code="RCON_TIMEOUT",
+        message=str(exc) or "RCON command timed out",
+        details={},
+        hint="Factorio may be busy saving or stalled; retry or run `python scripts/dev.py doctor`.",
+    )
+
+
 class BrokerError(Exception):
     """Domain error translated to HTTP error responses by FastAPI."""
 
@@ -91,7 +102,7 @@ class RunLogger:
         self._lock = asyncio.Lock()
         self._run_id = validate_run_id(run_id) if run_id else generate_run_id()
         self._seq = 0
-        self._sparse_offsets: dict[str, tuple[int, list[tuple[int, int]]]] = {}
+        self._sparse_offsets: dict[str, tuple[int, list[tuple[int, int, int]]]] = {}
         self._ensure_active_file()
 
     @property
@@ -199,13 +210,14 @@ class RunLogger:
                     lines.append((offset, stripped))
         return lines
 
-    def _get_sparse_index(self, run_id: str, path: pathlib.Path) -> list[tuple[int, int]]:
+    def _get_sparse_index(self, run_id: str, path: pathlib.Path) -> list[tuple[int, int, int]]:
         size = path.stat().st_size
         cached = self._sparse_offsets.get(run_id)
         if cached is not None and cached[0] == size:
             return cached[1]
-        index: list[tuple[int, int]] = []
+        index: list[tuple[int, int, int]] = []
         count = 0
+        telemetry_count = 0
         with path.open("rb") as handle:
             while True:
                 offset = handle.tell()
@@ -215,28 +227,34 @@ class RunLogger:
                 stripped = raw.strip()
                 if not stripped:
                     continue
+                try:
+                    parsed = json.loads(stripped)
+                    if not isinstance(parsed, dict):
+                        continue
+                    seq = int(parsed["seq"])
+                except (ValueError, KeyError, TypeError):
+                    continue
                 if count % SPARSE_INDEX_INTERVAL == 0:
-                    try:
-                        parsed = json.loads(stripped)
-                        seq = int(parsed["seq"])
-                        index.append((seq, offset))
-                    except (ValueError, KeyError, TypeError):
-                        pass
+                    index.append((seq, offset, telemetry_count))
+                if parsed.get("kind") == "telemetry":
+                    telemetry_count += 1
                 count += 1
         self._sparse_offsets[run_id] = (size, index)
         return index
 
-    def _seek_offset_for_seq(self, run_id: str, path: pathlib.Path, after_seq: int) -> int:
+    def _seek_offset_for_seq(self, run_id: str, path: pathlib.Path, after_seq: int) -> tuple[int, int]:
         if after_seq <= 0:
-            return 0
+            return 0, 0
         sparse = self._get_sparse_index(run_id, path)
         offset = 0
-        for seq, byte_pos in sparse:
+        telemetry_count = 0
+        for seq, byte_pos, tel_count in sparse:
             if seq <= after_seq:
                 offset = byte_pos
+                telemetry_count = tel_count
             else:
                 break
-        return offset
+        return offset, telemetry_count
 
     def get_run_index(self, run_id: str) -> RunIndex:
         path = self._resolve_run_path(run_id)
@@ -316,10 +334,9 @@ class RunLogger:
         if stride < 1:
             raise ValueError("stride must be >= 1")
 
-        start_offset = self._seek_offset_for_seq(run_id, path, after_seq)
+        start_offset, telemetry_seen = self._seek_offset_for_seq(run_id, path, after_seq)
         events: list[EventEnvelope] = []
         has_more = False
-        telemetry_seen = 0
         cursor_seq = after_seq
 
         with path.open("rb") as handle:
@@ -336,6 +353,8 @@ class RunLogger:
                 except Exception:
                     continue
                 if env.seq <= after_seq:
+                    if env.kind == "telemetry":
+                        telemetry_seen += 1
                     continue
 
                 if env.kind == "telemetry":
@@ -590,9 +609,9 @@ class FactorioBroker:
                 self._rcon_ok = True
                 self._rcon_error = None
                 await self.reconcile_from_lua()
-            except RconError as exc:
+            except (RconError, TimeoutError) as exc:
                 self._rcon_ok = False
-                self._rcon_error = exc.to_error_detail()
+                self._rcon_error = _rcon_error_detail(exc)
                 raise BrokerError(503, self._rcon_error) from exc
 
     async def start(self, *, start_poller: bool = True) -> None:
@@ -637,9 +656,9 @@ class FactorioBroker:
                 params=params,
                 priority=priority,
             )
-        except RconError as exc:
+        except (RconError, TimeoutError) as exc:
             self._rcon_ok = False
-            self._rcon_error = exc.to_error_detail()
+            self._rcon_error = _rcon_error_detail(exc)
             raise BrokerError(503, self._rcon_error) from exc
 
         self._last_tick = max(self._last_tick, resp.tick)
@@ -656,9 +675,9 @@ class FactorioBroker:
         """Hydrate bridge agent and pause state from authoritative Lua storage."""
         try:
             resp = await self.rcon.send_rpc("list_agents", priority=PRIORITY_CONTROL)
-        except RconError as exc:
+        except (RconError, TimeoutError) as exc:
             self._rcon_ok = False
-            self._rcon_error = exc.to_error_detail()
+            self._rcon_error = _rcon_error_detail(exc)
             raise BrokerError(503, self._rcon_error) from exc
         if not resp.ok:
             raise BrokerError(
