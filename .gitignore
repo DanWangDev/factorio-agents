@@ -1,0 +1,9 @@
+.env
+runs/
+server/saves/
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+dashboard/node_modules/
+dashboard/dist/

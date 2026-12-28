@@ -1,0 +1,18 @@
+services:
+  factorio:
+    image: factoriotools/factorio:${FACTORIO_VERSION:-2.1.28}
+    platform: linux/amd64
+    entrypoint: ["sh", "/repo/server/entrypoint.sh"]
+    ports:
+      - "127.0.0.1:${RCON_PORT:-27025}:27015/tcp"
+      - "34197:34197/udp"
+    environment:
+      - DLC_SPACE_AGE=false
+      - RCON_PASSWORD=${RCON_PASSWORD:?set RCON_PASSWORD in .env}
+    volumes:
+      - factorio_data:/factorio
+      - ./server:/repo/server:ro
+      - ./mod:/repo/mod:ro
+
+volumes:
+  factorio_data:

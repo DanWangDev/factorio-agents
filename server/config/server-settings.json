@@ -1,0 +1,19 @@
+{
+  "name": "Factorio Agent Local Server",
+  "description": "Local Factorio base-game server for AI agent development and spectating.",
+  "tags": ["agents", "local"],
+  "max_players": 8,
+  "visibility": {
+    "public": false,
+    "lan": true
+  },
+  "game_password": "",
+  "require_user_verification": false,
+  "allow_commands": "admins-only",
+  "autosave_interval": 10,
+  "autosave_slots": 3,
+  "afk_autokick_interval": 0,
+  "auto_pause": false,
+  "only_admins_can_pause_the_game": true,
+  "autosave_only_on_server": true
+}

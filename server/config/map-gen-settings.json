@@ -1,0 +1,17 @@
+{
+  "width": 0,
+  "height": 0,
+  "starting_area": 1,
+  "peaceful_mode": true,
+  "seed": 424242,
+  "autoplace_controls": {
+    "iron-ore": { "frequency": 1, "size": 1, "richness": 1 },
+    "copper-ore": { "frequency": 1, "size": 1, "richness": 1 },
+    "coal": { "frequency": 1, "size": 1, "richness": 1 },
+    "stone": { "frequency": 1, "size": 1, "richness": 1 },
+    "crude-oil": { "frequency": 1, "size": 1, "richness": 1 },
+    "uranium-ore": { "frequency": 1, "size": 1, "richness": 1 },
+    "trees": { "frequency": 1, "size": 1, "richness": 1 },
+    "enemy-base": { "frequency": 1, "size": 1, "richness": 1 }
+  }
+}
