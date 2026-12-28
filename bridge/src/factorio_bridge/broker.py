@@ -1,0 +1,1040 @@
+"""Single-writer Factorio broker, JSONL RunLogger, and bounded WebSocket fan-out."""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import contextlib
+import json
+import pathlib
+import re
+import time
+import uuid
+from typing import Any, Protocol
+
+from factorio_bridge.models import (
+    AgentSummary,
+    DirectiveRecord,
+    DiscreteEventMarker,
+    ErrorDetail,
+    EventEnvelope,
+    EventKind,
+    HealthStatus,
+    Position,
+    RpcResponse,
+    RunEventsPage,
+    RunIndex,
+    RunSummary,
+    TelemetrySnapshot,
+)
+from factorio_bridge.rcon_client import (
+    PRIORITY_ACTION,
+    PRIORITY_CONTROL,
+    PRIORITY_TELEMETRY,
+    PriorityRconClient,
+    RconError,
+)
+
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+WS_QUEUE_MAXSIZE = 64
+WS_SEND_TIMEOUT_S = 5.0
+WS_CLOSE_POLICY_VIOLATION = 1008
+SPARSE_INDEX_INTERVAL = 250
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def validate_run_id(run_id: str) -> str:
+    if not RUN_ID_RE.fullmatch(run_id):
+        raise ValueError(
+            f"Invalid run_id {run_id!r}: must match {RUN_ID_RE.pattern}"
+        )
+    return run_id
+
+
+def generate_run_id() -> str:
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    return f"run-{stamp}-{uuid.uuid4().hex[:6]}"
+
+
+class BrokerError(Exception):
+    """Domain error translated to HTTP error responses by FastAPI."""
+
+    def __init__(self, status_code: int, error: ErrorDetail) -> None:
+        super().__init__(error.message)
+        self.status_code = status_code
+        self.error = error
+
+
+class WebSocketLike(Protocol):
+    async def accept(self) -> None: ...
+    async def send_text(self, data: str) -> None: ...
+    async def close(self, code: int = 1000, reason: str = "") -> None: ...
+
+
+class RunLogger:
+    """Thread/async-safe JSONL event recorder and cursor-paged replay reader."""
+
+    def __init__(
+        self,
+        runs_dir: pathlib.Path,
+        *,
+        run_id: str | None = None,
+    ) -> None:
+        self._runs_dir = runs_dir
+        self._runs_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = asyncio.Lock()
+        self._run_id = validate_run_id(run_id) if run_id else generate_run_id()
+        self._seq = 0
+        self._sparse_offsets: dict[str, tuple[int, list[tuple[int, int]]]] = {}
+        self._ensure_active_file()
+
+    @property
+    def runs_dir(self) -> pathlib.Path:
+        return self._runs_dir
+
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    @property
+    def active_path(self) -> pathlib.Path:
+        return self._runs_dir / f"{self._run_id}.jsonl"
+
+    def _ensure_active_file(self) -> None:
+        self._runs_dir.mkdir(parents=True, exist_ok=True)
+        if not self.active_path.exists():
+            self.active_path.write_bytes(b"")
+
+    def _resolve_run_path(self, run_id: str) -> pathlib.Path:
+        validated = validate_run_id(run_id)
+        candidate = (self._runs_dir / f"{validated}.jsonl").resolve()
+        if candidate.parent != self._runs_dir.resolve():
+            raise ValueError(f"Invalid run_id path escape: {run_id!r}")
+        if not candidate.is_file():
+            raise FileNotFoundError(f"Run {validated!r} not found")
+        return candidate
+
+    async def append(
+        self,
+        kind: EventKind,
+        tick: int,
+        payload: dict[str, Any],
+        *,
+        agent_id: str | None = None,
+    ) -> EventEnvelope:
+        async with self._lock:
+            self._seq += 1
+            envelope = EventEnvelope(
+                seq=self._seq,
+                ts_ms=now_ms(),
+                tick=tick,
+                kind=kind,
+                agent_id=agent_id,
+                payload=payload,
+            )
+            line = (envelope.model_dump_json() + "\n").encode("utf-8")
+            with self.active_path.open("ab") as handle:
+                handle.write(line)
+                handle.flush()
+            self._sparse_offsets.pop(self._run_id, None)
+            return envelope
+
+    async def rotate(self, new_run_id: str | None = None) -> str:
+        async with self._lock:
+            candidate = validate_run_id(new_run_id) if new_run_id else generate_run_id()
+            while (self._runs_dir / f"{candidate}.jsonl").exists() and new_run_id is None:
+                candidate = generate_run_id()
+            self._run_id = candidate
+            self._seq = 0
+            self._sparse_offsets.pop(candidate, None)
+            self._ensure_active_file()
+            return self._run_id
+
+    def list_runs(self) -> list[RunSummary]:
+        if not self._runs_dir.is_dir():
+            return []
+        summaries: list[RunSummary] = []
+        for path in self._runs_dir.glob("*.jsonl"):
+            stem = path.stem
+            if not RUN_ID_RE.fullmatch(stem):
+                continue
+            stat = path.stat()
+            summaries.append(
+                RunSummary(
+                    run_id=stem,
+                    active=(stem == self._run_id),
+                    size_bytes=stat.st_size,
+                    modified_ts_ms=int(stat.st_mtime * 1000),
+                )
+            )
+        summaries.sort(key=lambda item: (not item.active, -item.modified_ts_ms, item.run_id))
+        return summaries
+
+    def _iter_complete_lines(
+        self,
+        path: pathlib.Path,
+        *,
+        start_offset: int = 0,
+    ) -> list[tuple[int, bytes]]:
+        lines: list[tuple[int, bytes]] = []
+        with path.open("rb") as handle:
+            handle.seek(start_offset)
+            while True:
+                offset = handle.tell()
+                raw = handle.readline()
+                if not raw:
+                    break
+                if not raw.endswith(b"\n"):
+                    break
+                stripped = raw.strip()
+                if stripped:
+                    lines.append((offset, stripped))
+        return lines
+
+    def _get_sparse_index(self, run_id: str, path: pathlib.Path) -> list[tuple[int, int]]:
+        size = path.stat().st_size
+        cached = self._sparse_offsets.get(run_id)
+        if cached is not None and cached[0] == size:
+            return cached[1]
+        index: list[tuple[int, int]] = []
+        count = 0
+        with path.open("rb") as handle:
+            while True:
+                offset = handle.tell()
+                raw = handle.readline()
+                if not raw or not raw.endswith(b"\n"):
+                    break
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                if count % SPARSE_INDEX_INTERVAL == 0:
+                    try:
+                        parsed = json.loads(stripped)
+                        seq = int(parsed["seq"])
+                        index.append((seq, offset))
+                    except (ValueError, KeyError, TypeError):
+                        pass
+                count += 1
+        self._sparse_offsets[run_id] = (size, index)
+        return index
+
+    def _seek_offset_for_seq(self, run_id: str, path: pathlib.Path, after_seq: int) -> int:
+        if after_seq <= 0:
+            return 0
+        sparse = self._get_sparse_index(run_id, path)
+        offset = 0
+        for seq, byte_pos in sparse:
+            if seq <= after_seq:
+                offset = byte_pos
+            else:
+                break
+        return offset
+
+    def get_run_index(self, run_id: str) -> RunIndex:
+        path = self._resolve_run_path(run_id)
+        first_seq: int | None = None
+        last_seq: int | None = None
+        first_tick: int | None = None
+        last_tick: int | None = None
+        first_ts: int | None = None
+        last_ts: int | None = None
+        event_count = 0
+        agents: set[str] = set()
+        markers: list[DiscreteEventMarker] = []
+
+        for _, raw_line in self._iter_complete_lines(path):
+            try:
+                env = EventEnvelope.model_validate_json(raw_line)
+            except Exception:
+                continue
+            event_count += 1
+            if first_seq is None:
+                first_seq = env.seq
+                first_tick = env.tick
+                first_ts = env.ts_ms
+            last_seq = env.seq
+            last_tick = env.tick
+            last_ts = env.ts_ms
+
+            if env.agent_id:
+                agents.add(env.agent_id)
+            if env.kind == "telemetry":
+                raw_agents = env.payload.get("agents")
+                if isinstance(raw_agents, list):
+                    for entry in raw_agents:
+                        if isinstance(entry, dict) and entry.get("id"):
+                            agents.add(str(entry["id"]))
+            else:
+                summary = (
+                    str(env.payload.get("action") or env.payload.get("code") or env.payload.get("name") or env.kind)
+                )
+                markers.append(
+                    DiscreteEventMarker(
+                        seq=env.seq,
+                        ts_ms=env.ts_ms,
+                        tick=env.tick,
+                        kind=env.kind,
+                        agent_id=env.agent_id,
+                        summary=summary[:80],
+                    )
+                )
+
+        duration_ms = (last_ts - first_ts) if (first_ts is not None and last_ts is not None) else 0
+        return RunIndex(
+            run_id=run_id,
+            event_count=event_count,
+            first_seq=first_seq,
+            last_seq=last_seq,
+            first_tick=first_tick,
+            last_tick=last_tick,
+            first_ts_ms=first_ts,
+            last_ts_ms=last_ts,
+            duration_ms=max(0, duration_ms),
+            agents=sorted(agents),
+            markers=markers,
+        )
+
+    def get_run_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 500,
+        stride: int = 1,
+    ) -> RunEventsPage:
+        path = self._resolve_run_path(run_id)
+        if limit < 1 or limit > 5000:
+            raise ValueError("limit must be between 1 and 5000")
+        if stride < 1:
+            raise ValueError("stride must be >= 1")
+
+        start_offset = self._seek_offset_for_seq(run_id, path, after_seq)
+        events: list[EventEnvelope] = []
+        has_more = False
+        telemetry_seen = 0
+
+        with path.open("rb") as handle:
+            handle.seek(start_offset)
+            while True:
+                raw = handle.readline()
+                if not raw or not raw.endswith(b"\n"):
+                    break
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                try:
+                    env = EventEnvelope.model_validate_json(stripped)
+                except Exception:
+                    continue
+                if env.seq <= after_seq:
+                    continue
+
+                if env.kind == "telemetry":
+                    keep = (telemetry_seen % stride) == 0
+                    telemetry_seen += 1
+                    if not keep:
+                        continue
+
+                if len(events) < limit:
+                    events.append(env)
+                else:
+                    has_more = True
+                    break
+
+        next_seq = events[-1].seq if events else after_seq
+        return RunEventsPage(
+            run_id=run_id,
+            events=events,
+            next_seq=next_seq,
+            has_more=has_more,
+        )
+
+
+class _BoundedWsBuffer:
+    """Bounded per-client buffer that drops oldest telemetry before closing slow consumers."""
+
+    def __init__(self, maxsize: int = WS_QUEUE_MAXSIZE) -> None:
+        self._maxsize = maxsize
+        self._items: collections.deque[tuple[EventKind, str]] = collections.deque()
+        self._has_data = asyncio.Event()
+        self._closed = False
+        self.dropped_telemetry = 0
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def put(self, kind: EventKind, text: str) -> bool:
+        """Enqueue a serialized event; returns False if slow consumer must be closed (1008)."""
+        if self._closed:
+            return False
+        if len(self._items) < self._maxsize:
+            self._items.append((kind, text))
+            self._has_data.set()
+            return True
+
+        for idx, (existing_kind, _) in enumerate(self._items):
+            if existing_kind == "telemetry":
+                del self._items[idx]
+                self.dropped_telemetry += 1
+                self._items.append((kind, text))
+                self._has_data.set()
+                return True
+
+        if kind == "telemetry":
+            self.dropped_telemetry += 1
+            return True
+
+        return False
+
+    async def get(self) -> str | None:
+        while not self._items:
+            if self._closed:
+                return None
+            self._has_data.clear()
+            await self._has_data.wait()
+        _, text = self._items.popleft()
+        if not self._items:
+            self._has_data.clear()
+        return text
+
+    def close(self) -> None:
+        self._closed = True
+        self._has_data.set()
+
+
+class _WsClient:
+    def __init__(self, ws: WebSocketLike, maxsize: int, send_timeout_s: float) -> None:
+        self.ws = ws
+        self.buffer = _BoundedWsBuffer(maxsize=maxsize)
+        self.send_timeout_s = send_timeout_s
+        self.writer_task: asyncio.Task[None] | None = None
+        self.closed_code: int | None = None
+
+
+class WsClientManager:
+    """Isolated per-client WebSocket fan-out with bounded buffers and send timeouts."""
+
+    def __init__(
+        self,
+        *,
+        maxsize: int = WS_QUEUE_MAXSIZE,
+        send_timeout_s: float = WS_SEND_TIMEOUT_S,
+    ) -> None:
+        self._maxsize = maxsize
+        self._send_timeout_s = send_timeout_s
+        self._clients: dict[int, _WsClient] = {}
+
+    @property
+    def client_count(self) -> int:
+        return len(self._clients)
+
+    async def connect(self, ws: WebSocketLike) -> _WsClient:
+        await ws.accept()
+        client = _WsClient(ws, maxsize=self._maxsize, send_timeout_s=self._send_timeout_s)
+        client_id = id(client)
+        self._clients[client_id] = client
+        client.writer_task = asyncio.create_task(self._writer_loop(client_id, client))
+        return client
+
+    async def disconnect(self, client: _WsClient, *, close_code: int | None = None) -> None:
+        self._clients.pop(id(client), None)
+        client.buffer.close()
+        task = client.writer_task
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        if close_code is not None:
+            client.closed_code = close_code
+            with contextlib.suppress(Exception):
+                await client.ws.close(code=close_code, reason="Slow consumer")
+
+    async def _writer_loop(self, client_id: int, client: _WsClient) -> None:
+        try:
+            while True:
+                text = await client.buffer.get()
+                if text is None:
+                    return
+                try:
+                    await asyncio.wait_for(
+                        client.ws.send_text(text),
+                        timeout=client.send_timeout_s,
+                    )
+                except TimeoutError:
+                    client.closed_code = WS_CLOSE_POLICY_VIOLATION
+                    with contextlib.suppress(Exception):
+                        await client.ws.close(code=WS_CLOSE_POLICY_VIOLATION, reason="Slow consumer")
+                    return
+                except Exception:
+                    return
+        finally:
+            self._clients.pop(client_id, None)
+            client.buffer.close()
+
+    def broadcast(self, envelope: EventEnvelope) -> None:
+        if not self._clients:
+            return
+        text = envelope.model_dump_json()
+        to_evict: list[_WsClient] = []
+        for client in list(self._clients.values()):
+            accepted = client.buffer.put(envelope.kind, text)
+            if not accepted:
+                to_evict.append(client)
+        for client in to_evict:
+            asyncio.create_task(self.disconnect(client, close_code=WS_CLOSE_POLICY_VIOLATION))
+
+    async def close_all(self) -> None:
+        for client in list(self._clients.values()):
+            await self.disconnect(client)
+
+
+class FactorioBroker:
+    """Single-writer broker owning RCON, Lua reconciliation, directives, telemetry, and logs."""
+
+    def __init__(
+        self,
+        rcon: PriorityRconClient,
+        run_logger: RunLogger,
+        *,
+        ws_manager: WsClientManager | None = None,
+        poll_interval_s: float = 0.5,
+    ) -> None:
+        self.rcon = rcon
+        self.run_logger = run_logger
+        self.ws_manager = ws_manager or WsClientManager()
+        self._poll_interval_s = poll_interval_s
+
+        self._agents: dict[str, AgentSummary] = {}
+        self._directives: dict[str, list[DirectiveRecord]] = {}
+        self._overlay_enabled: bool = True
+        self._last_tick: int = 0
+        self._last_poll_tick: int | None = None
+        self._last_poll_mono: float | None = None
+        self._last_ups: float = 60.0
+        self._last_telemetry: TelemetrySnapshot | None = None
+        self._missed_polls: int = 0
+        self._active_mods: dict[str, str] = {}
+        self._factorio_version: str | None = None
+        self._rcon_ok: bool = False
+        self._rcon_error: ErrorDetail | None = None
+        self._seen_landmarks: set[tuple[str, str, float, float, int]] = set()
+
+        self._poller_task: asyncio.Task[None] | None = None
+        self._stopping = False
+        self._connect_lock = asyncio.Lock()
+
+    @property
+    def agents(self) -> dict[str, AgentSummary]:
+        return self._agents
+
+    @property
+    def overlay_enabled(self) -> bool:
+        return self._overlay_enabled
+
+    async def _emit(
+        self,
+        kind: EventKind,
+        payload: dict[str, Any],
+        *,
+        tick: int | None = None,
+        agent_id: str | None = None,
+    ) -> EventEnvelope:
+        resolved_tick = self._last_tick if tick is None else tick
+        envelope = await self.run_logger.append(
+            kind,
+            resolved_tick,
+            payload,
+            agent_id=agent_id,
+        )
+        self.ws_manager.broadcast(envelope)
+        return envelope
+
+    async def ensure_connected(self) -> None:
+        if self.rcon.is_connected and self._rcon_ok:
+            return
+        async with self._connect_lock:
+            if self.rcon.is_connected and self._rcon_ok:
+                return
+            try:
+                await self.rcon.connect()
+                mods, version, tick = await self.rcon.verify_mod_and_dlc()
+                self._active_mods = mods
+                self._factorio_version = version
+                self._last_tick = tick
+                self._rcon_ok = True
+                self._rcon_error = None
+                await self.reconcile_from_lua()
+            except RconError as exc:
+                self._rcon_ok = False
+                self._rcon_error = exc.to_error_detail()
+                raise BrokerError(503, self._rcon_error) from exc
+
+    async def start(self, *, start_poller: bool = True) -> None:
+        self._stopping = False
+        with contextlib.suppress(BrokerError):
+            await self.ensure_connected()
+        if start_poller and self._poller_task is None:
+            self._poller_task = asyncio.create_task(self._telemetry_loop())
+
+    async def stop(self) -> None:
+        self._stopping = True
+        if self._poller_task is not None:
+            self._poller_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._poller_task
+            self._poller_task = None
+        await self.ws_manager.close_all()
+        await self.rcon.close()
+
+    def _pending_directives_for(self, agent_id: str) -> list[DirectiveRecord]:
+        return [
+            d for d in self._directives.get(agent_id, []) if d.status == "queued"
+        ]
+
+    def _annotate_agent(self, agent: AgentSummary) -> AgentSummary:
+        agent.unacknowledged_directives = len(self._pending_directives_for(agent.id))
+        return agent
+
+    async def _rpc_or_raise(
+        self,
+        action: str,
+        *,
+        agent_id: str | None = None,
+        params: dict[str, Any] | None = None,
+        priority: int = PRIORITY_ACTION,
+    ) -> RpcResponse:
+        await self.ensure_connected()
+        try:
+            resp = await self.rcon.send_rpc(
+                action,
+                agent_id=agent_id,
+                params=params,
+                priority=priority,
+            )
+        except RconError as exc:
+            self._rcon_ok = False
+            self._rcon_error = exc.to_error_detail()
+            raise BrokerError(503, self._rcon_error) from exc
+
+        self._last_tick = max(self._last_tick, resp.tick)
+        if not resp.ok:
+            err = resp.error or ErrorDetail(
+                code="LUA_RPC_ERROR",
+                message=f"Lua action {action!r} failed",
+            )
+            status = 404 if err.code == "AGENT_NOT_FOUND" else 409 if err.code in ("AGENT_ALREADY_EXISTS", "AGENT_PAUSED") else 400
+            raise BrokerError(status, err)
+        return resp
+
+    async def reconcile_from_lua(self) -> list[AgentSummary]:
+        """Hydrate bridge agent and pause state from authoritative Lua storage."""
+        resp = await self.rcon.send_rpc("list_agents", priority=PRIORITY_CONTROL)
+        if not resp.ok:
+            raise BrokerError(
+                502,
+                resp.error or ErrorDetail(code="RECONCILE_FAILED", message="list_agents failed"),
+            )
+        self._last_tick = max(self._last_tick, resp.tick)
+        data = resp.data if isinstance(resp.data, dict) else {}
+        if isinstance(data.get("overlay_enabled"), bool):
+            self._overlay_enabled = data["overlay_enabled"]
+
+        raw_agents = data.get("agents", [])
+        if raw_agents == {}:
+            raw_agents = []
+        hydrated: dict[str, AgentSummary] = {}
+        for item in raw_agents:
+            summary = self._annotate_agent(AgentSummary.model_validate(item))
+            hydrated[summary.id] = summary
+        self._agents = hydrated
+        return list(hydrated.values())
+
+    async def poll_telemetry_once(self) -> TelemetrySnapshot | None:
+        try:
+            if not self.rcon.is_connected or not self._rcon_ok:
+                await self.ensure_connected()
+            resp = await self.rcon.send_rpc("get_telemetry", priority=PRIORITY_TELEMETRY)
+            if not resp.ok or not isinstance(resp.data, dict):
+                self._missed_polls += 1
+                return None
+
+            snap = TelemetrySnapshot.model_validate(resp.data)
+            now_mono = time.monotonic()
+            if self._last_poll_tick is not None and self._last_poll_mono is not None:
+                dt = now_mono - self._last_poll_mono
+                dticks = snap.tick - self._last_poll_tick
+                if dt > 0.05 and dticks >= 0:
+                    self._last_ups = round(dticks / dt, 2)
+            self._last_poll_tick = snap.tick
+            self._last_poll_mono = now_mono
+            snap.ups = self._last_ups
+
+            hydrated: dict[str, AgentSummary] = {}
+            for agent in snap.agents:
+                self._annotate_agent(agent)
+                hydrated[agent.id] = agent
+            self._agents = hydrated
+            self._overlay_enabled = snap.overlay_enabled
+            self._last_tick = snap.tick
+            self._last_telemetry = snap
+            self._missed_polls = 0
+
+            for landmark in snap.landmarks:
+                key = (landmark.kind, landmark.name, landmark.x, landmark.y, landmark.tick)
+                if key not in self._seen_landmarks:
+                    self._seen_landmarks.add(key)
+                    await self._emit(
+                        "map_landmark",
+                        landmark.model_dump(),
+                        tick=landmark.tick or snap.tick,
+                        agent_id=landmark.agent_id,
+                    )
+
+            await self._emit("telemetry", snap.model_dump(), tick=snap.tick)
+            return snap
+        except (BrokerError, RconError, TimeoutError) as exc:
+            self._missed_polls += 1
+            if isinstance(exc, RconError):
+                self._rcon_ok = False
+                self._rcon_error = exc.to_error_detail()
+            elif isinstance(exc, TimeoutError) and not self.rcon.is_connected:
+                self._rcon_ok = False
+                self._rcon_error = ErrorDetail(
+                    code="RCON_TIMEOUT",
+                    message="Telemetry RCON request timed out; socket closed for reconnect.",
+                    hint="Check Factorio server responsiveness or autosave load.",
+                )
+            return None
+
+    async def _telemetry_loop(self) -> None:
+        while not self._stopping:
+            t0 = time.monotonic()
+            await self.poll_telemetry_once()
+            elapsed = time.monotonic() - t0
+            sleep_s = max(0.0, self._poll_interval_s - elapsed)
+            await asyncio.sleep(sleep_s)
+
+    def get_health(self) -> HealthStatus:
+        return HealthStatus(
+            bridge_ok=True,
+            rcon_ok=self._rcon_ok and self.rcon.is_connected,
+            rcon_error=self._rcon_error,
+            factorio_version=self._factorio_version,
+            active_mods=dict(self._active_mods),
+            run_id=self.run_logger.run_id,
+            tick=self._last_tick,
+            missed_polls=self._missed_polls,
+            overlay_enabled=self._overlay_enabled,
+        )
+
+    async def list_agents(self) -> list[AgentSummary]:
+        if self._rcon_ok and self.rcon.is_connected:
+            try:
+                return await self.reconcile_from_lua()
+            except RconError as exc:
+                self._rcon_ok = False
+                self._rcon_error = exc.to_error_detail()
+            except BrokerError:
+                pass
+        return [self._annotate_agent(a) for a in self._agents.values()]
+
+    async def spawn_agent(
+        self,
+        agent_id: str,
+        *,
+        starter_kit: str = "freeplay",
+        position: Position | None = None,
+        force: str = "player",
+    ) -> AgentSummary:
+        params: dict[str, Any] = {"starter_kit": starter_kit, "force": force}
+        if position is not None:
+            params["position"] = {"x": position.x, "y": position.y}
+        resp = await self._rpc_or_raise(
+            "spawn_agent",
+            agent_id=agent_id,
+            params=params,
+            priority=PRIORITY_CONTROL,
+        )
+        summary = self._annotate_agent(AgentSummary.model_validate(resp.data))
+        self._agents[summary.id] = summary
+        await self._emit(
+            "control",
+            {"action": "spawn_agent", "starter_kit": starter_kit, "color": summary.color, "unit_number": summary.unit_number},
+            tick=resp.tick,
+            agent_id=summary.id,
+        )
+        return summary
+
+    async def despawn_agent(self, agent_id: str) -> dict[str, Any]:
+        resp = await self._rpc_or_raise(
+            "despawn_agent",
+            agent_id=agent_id,
+            priority=PRIORITY_CONTROL,
+        )
+        self._agents.pop(agent_id, None)
+        self._directives.pop(agent_id, None)
+        await self._emit(
+            "control",
+            {"action": "despawn_agent"},
+            tick=resp.tick,
+            agent_id=agent_id,
+        )
+        return {"agent_id": agent_id, "despawned": True, "tick": resp.tick}
+
+    async def get_agent_state(self, agent_id: str) -> dict[str, Any]:
+        resp = await self._rpc_or_raise(
+            "get_state",
+            agent_id=agent_id,
+            priority=PRIORITY_ACTION,
+        )
+        summary = self._annotate_agent(AgentSummary.model_validate(resp.data))
+        self._agents[summary.id] = summary
+        result = summary.model_dump()
+        result["tick"] = resp.tick
+        result["pending_directives"] = [
+            d.model_dump() for d in self._pending_directives_for(agent_id)
+        ]
+        return result
+
+    async def pause_agent(self, agent_id: str) -> dict[str, Any]:
+        """Lua-first pause: commit bridge paused state only after Lua succeeds."""
+        resp = await self._rpc_or_raise(
+            "set_agent_paused",
+            agent_id=agent_id,
+            params={"paused": True},
+            priority=PRIORITY_CONTROL,
+        )
+        if agent_id in self._agents:
+            self._agents[agent_id].paused = True
+        await self._emit(
+            "control",
+            {"action": "pause", "paused": True},
+            tick=resp.tick,
+            agent_id=agent_id,
+        )
+        return {"agent_id": agent_id, "paused": True, "tick": resp.tick}
+
+    async def resume_agent(self, agent_id: str) -> dict[str, Any]:
+        """Lua-first resume: commit bridge unpaused state only after Lua succeeds."""
+        resp = await self._rpc_or_raise(
+            "set_agent_paused",
+            agent_id=agent_id,
+            params={"paused": False},
+            priority=PRIORITY_CONTROL,
+        )
+        if agent_id in self._agents:
+            self._agents[agent_id].paused = False
+        await self._emit(
+            "control",
+            {"action": "resume", "paused": False},
+            tick=resp.tick,
+            agent_id=agent_id,
+        )
+        return {"agent_id": agent_id, "paused": False, "tick": resp.tick}
+
+    async def add_directive(
+        self,
+        agent_id: str,
+        text: str,
+        *,
+        pause: bool = False,
+    ) -> DirectiveRecord:
+        if agent_id not in self._agents:
+            await self.reconcile_from_lua()
+        if agent_id not in self._agents:
+            raise BrokerError(
+                404,
+                ErrorDetail(
+                    code="AGENT_NOT_FOUND",
+                    message=f"Agent {agent_id!r} does not exist",
+                    details={"agent_id": agent_id},
+                    hint="Spawn the agent via POST /api/agents first.",
+                ),
+            )
+        if pause:
+            await self.pause_agent(agent_id)
+
+        ts = now_ms()
+        record = DirectiveRecord(
+            directive_id=f"dir-{uuid.uuid4().hex[:8]}",
+            agent_id=agent_id,
+            text=text,
+            status="queued",
+            created_ts_ms=ts,
+            updated_ts_ms=ts,
+        )
+        self._directives.setdefault(agent_id, []).append(record)
+        self._annotate_agent(self._agents[agent_id])
+        await self._emit(
+            "control",
+            {
+                "action": "directive_queued",
+                "directive_id": record.directive_id,
+                "text": text,
+                "pause": pause,
+            },
+            agent_id=agent_id,
+        )
+        return record
+
+    async def ack_directive(
+        self,
+        agent_id: str,
+        directive_id: str,
+        *,
+        status: str,
+        note: str | None = None,
+    ) -> DirectiveRecord:
+        records = self._directives.get(agent_id, [])
+        target = next((r for r in records if r.directive_id == directive_id), None)
+        if target is None:
+            raise BrokerError(
+                404,
+                ErrorDetail(
+                    code="DIRECTIVE_NOT_FOUND",
+                    message=f"Directive {directive_id!r} not found for agent {agent_id!r}",
+                    details={"agent_id": agent_id, "directive_id": directive_id},
+                    hint="Read pending_directives from GET /api/agents/{id}/state.",
+                ),
+            )
+        target.status = status  # type: ignore[assignment]
+        target.ack_note = note
+        target.updated_ts_ms = now_ms()
+        if agent_id in self._agents:
+            self._annotate_agent(self._agents[agent_id])
+        await self._emit(
+            "control",
+            {
+                "action": f"directive_{status}",
+                "directive_id": directive_id,
+                "status": status,
+                "note": note,
+            },
+            agent_id=agent_id,
+        )
+        return target
+
+    async def set_overlay_enabled(self, enabled: bool) -> dict[str, Any]:
+        resp = await self._rpc_or_raise(
+            "set_overlay_enabled",
+            params={"enabled": enabled},
+            priority=PRIORITY_CONTROL,
+        )
+        self._overlay_enabled = bool(
+            resp.data.get("enabled", enabled) if isinstance(resp.data, dict) else enabled
+        )
+        await self._emit(
+            "control",
+            {"action": "overlay", "enabled": self._overlay_enabled},
+            tick=resp.tick,
+        )
+        return {"enabled": self._overlay_enabled}
+
+    async def dispatch_action(
+        self,
+        agent_id: str,
+        action: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        agent = self._agents.get(agent_id)
+        if agent is not None and agent.paused and action not in ("get_state", "set_agent_thought"):
+            err = ErrorDetail(
+                code="AGENT_PAUSED",
+                message=f"Agent {agent_id!r} is currently paused",
+                details={"agent_id": agent_id, "action": action},
+                hint="Resume the agent via POST /api/agents/{id}/resume before dispatching actions.",
+            )
+            await self._emit("error", err.model_dump(), agent_id=agent_id)
+            raise BrokerError(409, err)
+
+        clean_params = dict(params or {})
+        thought_text = clean_params.get("thought")
+        if action != "set_agent_thought" and isinstance(thought_text, str) and thought_text.strip():
+            with contextlib.suppress(BrokerError):
+                await self._rpc_or_raise(
+                    "set_agent_thought",
+                    agent_id=agent_id,
+                    params={"thought": thought_text},
+                    priority=PRIORITY_ACTION,
+                )
+            await self._emit(
+                "agent_thought",
+                {"thought": thought_text},
+                agent_id=agent_id,
+            )
+
+        try:
+            resp = await self._rpc_or_raise(
+                action,
+                agent_id=agent_id,
+                params=clean_params,
+                priority=PRIORITY_ACTION,
+            )
+        except BrokerError as exc:
+            await self._emit(
+                "error",
+                {"action": action, **exc.error.model_dump()},
+                agent_id=agent_id,
+            )
+            raise
+
+        if action == "set_agent_thought":
+            await self._emit(
+                "agent_thought",
+                {"thought": str(clean_params.get("thought", ""))},
+                tick=resp.tick,
+                agent_id=agent_id,
+            )
+        else:
+            await self._emit(
+                "agent_action",
+                {"action": action, "params": clean_params, "data": resp.data},
+                tick=resp.tick,
+                agent_id=agent_id,
+            )
+
+        return {
+            "req_id": resp.req_id,
+            "tick": resp.tick,
+            "ok": True,
+            "data": resp.data,
+            "error": None,
+            "pending_directives": [
+                d.model_dump() for d in self._pending_directives_for(agent_id)
+            ],
+        }
+
+    async def reset(self) -> dict[str, Any]:
+        """Clear in-memory directives/state, rotate RunLogger atomically, and reconcile Lua."""
+        self._directives.clear()
+        self._seen_landmarks.clear()
+        self._last_telemetry = None
+        self._last_poll_tick = None
+        self._last_poll_mono = None
+        self._missed_polls = 0
+
+        new_run_id = await self.run_logger.rotate()
+
+        reconciled = False
+        try:
+            if not self.rcon.is_connected or not self._rcon_ok:
+                await self.ensure_connected()
+            else:
+                await self.reconcile_from_lua()
+            reconciled = True
+        except (BrokerError, RconError):
+            self._agents.clear()
+
+        await self._emit(
+            "control",
+            {"action": "reset", "run_id": new_run_id, "reconciled": reconciled},
+        )
+        return {
+            "ok": True,
+            "run_id": new_run_id,
+            "reconciled": reconciled,
+            "agents": sorted(self._agents.keys()),
+        }
