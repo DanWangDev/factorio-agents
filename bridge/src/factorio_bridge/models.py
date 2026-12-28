@@ -60,6 +60,8 @@ class AgentStats(BaseModel):
 
 class AgentSummary(BaseModel):
     id: str
+    parent_agent_id: str | None = None
+    role: str = "engineer"
     color: str = "#38BDF8"
     unit_number: int | None = None
     position: Position = Field(default_factory=Position)
@@ -141,6 +143,7 @@ class EventEnvelope(BaseModel):
     tick: int
     kind: EventKind
     agent_id: str | None = None
+    parent_agent_id: str | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -205,6 +208,13 @@ class HealthStatus(BaseModel):
 
 class SpawnAgentRequest(BaseModel):
     agent_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    parent_agent_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]+$",
+    )
+    role: str = Field(default="engineer", min_length=1, max_length=24)
     starter_kit: Literal["freeplay", "empty"] = "freeplay"
     position: Position | None = None
     force: str = "player"

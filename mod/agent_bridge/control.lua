@@ -23,7 +23,22 @@ local FREEPLAY_KIT = {
 }
 
 local MAX_LANDMARKS = 500
+local ROLE_MAX_CHARS = 24
 local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function sanitize_role(raw_role)
+  if raw_role == nil then
+    return "engineer"
+  end
+  local cleaned = tostring(raw_role):gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+  if cleaned == "" then
+    return "engineer"
+  end
+  if #cleaned > ROLE_MAX_CHARS then
+    return cleaned:sub(1, ROLE_MAX_CHARS)
+  end
+  return cleaned
+end
 
 local function base64_decode(data)
   local cleaned = tostring(data):gsub("[^" .. B64_CHARS .. "=]", "")
@@ -92,6 +107,9 @@ local function ensure_storage()
     end
     if agent.thought_tick == nil then
       agent.thought_tick = 0
+    end
+    if agent.role == nil or agent.role == "" then
+      agent.role = "engineer"
     end
   end
 
@@ -235,6 +253,34 @@ local function handle_spawn_agent(req)
     )
   end
 
+  local parent_agent_id = nil
+  if params.parent_agent_id ~= nil then
+    if type(params.parent_agent_id) ~= "string" then
+      return make_err(
+        req.req_id,
+        "INVALID_PARAMS",
+        "parent_agent_id must be a string or null",
+        {},
+        "Pass parent_agent_id as a string or omit it."
+      )
+    end
+    local trimmed_parent = params.parent_agent_id:gsub("^%s+", ""):gsub("%s+$", "")
+    if trimmed_parent ~= "" then
+      parent_agent_id = trimmed_parent
+    end
+  end
+
+  if params.role ~= nil and type(params.role) ~= "string" then
+    return make_err(
+      req.req_id,
+      "INVALID_PARAMS",
+      "role must be a string",
+      {},
+      "Pass role as a string up to 24 characters."
+    )
+  end
+  local role = sanitize_role(params.role)
+
   local surface = game.surfaces["nauvis"] or game.surfaces[1]
   local force_name = params.force or "player"
   local force = game.forces[force_name] or game.forces["player"]
@@ -267,6 +313,8 @@ local function handle_spawn_agent(req)
 
   local agent = {
     agent_id = agent_id,
+    parent_agent_id = parent_agent_id,
+    role = role,
     color = color,
     entity = entity,
     unit_number = entity.unit_number,

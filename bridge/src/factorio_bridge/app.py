@@ -105,6 +105,8 @@ def create_app(
     async def post_agent(req: SpawnAgentRequest) -> AgentSummary:
         return await active_broker.spawn_agent(
             req.agent_id,
+            parent_agent_id=req.parent_agent_id,
+            role=req.role,
             starter_kit=req.starter_kit,
             position=req.position,
             force=req.force,

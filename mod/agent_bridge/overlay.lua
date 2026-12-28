@@ -112,7 +112,68 @@ local function label_text_for(agent)
   if agent.paused then
     status = "PAUSED"
   end
+  if agent.parent_agent_id and agent.parent_agent_id ~= "" then
+    return "[" .. agent.agent_id .. " <- " .. agent.parent_agent_id .. " · " .. string.upper(status) .. "]"
+  end
   return "[" .. agent.agent_id .. "] " .. status
+end
+
+local function ordered_roster_entries()
+  local ids = sorted_agent_ids()
+  local valid_agents = {}
+  for _, agent_id in ipairs(ids) do
+    local agent = storage.agents[agent_id]
+    if agent and agent.entity and agent.entity.valid then
+      valid_agents[agent_id] = agent
+    end
+  end
+
+  local children_by_parent = {}
+  local roots = {}
+  for _, agent_id in ipairs(ids) do
+    local agent = valid_agents[agent_id]
+    if agent then
+      local parent_id = agent.parent_agent_id
+      if parent_id and parent_id ~= "" and parent_id ~= agent_id and valid_agents[parent_id] then
+        children_by_parent[parent_id] = children_by_parent[parent_id] or {}
+        local kids = children_by_parent[parent_id]
+        kids[#kids + 1] = agent_id
+      else
+        roots[#roots + 1] = agent_id
+      end
+    end
+  end
+
+  local ordered = {}
+  local visited = {}
+  local function visit(agent_id, depth)
+    if visited[agent_id] then
+      return
+    end
+    visited[agent_id] = true
+    ordered[#ordered + 1] = {
+      agent_id = agent_id,
+      agent = valid_agents[agent_id],
+      depth = depth,
+    }
+    local kids = children_by_parent[agent_id]
+    if kids then
+      for _, child_id in ipairs(kids) do
+        visit(child_id, depth + 1)
+      end
+    end
+  end
+
+  for _, root_id in ipairs(roots) do
+    visit(root_id, 0)
+  end
+  for _, agent_id in ipairs(ids) do
+    if valid_agents[agent_id] and not visited[agent_id] then
+      visit(agent_id, 0)
+    end
+  end
+
+  return ordered
 end
 
 local function visible_thought_for(agent)
@@ -364,37 +425,42 @@ function M.render_player_gui(player)
   scroll.style.maximal_height = 300
   scroll.style.minimal_width = 256
 
-  local ids = sorted_agent_ids()
-  if #ids == 0 then
+  local entries = ordered_roster_entries()
+  if #entries == 0 then
     scroll.add({
       type = "label",
       caption = "No active agents.",
     })
   else
-    for _, agent_id in ipairs(ids) do
-      local agent = storage.agents[agent_id]
-      if agent and agent.entity and agent.entity.valid then
-        local row = scroll.add({ type = "flow", direction = "horizontal" })
-        local state_text = agent.paused and "PAUSED" or ((agent.active_task and agent.active_task.kind) or "idle")
-        local lbl = row.add({
-          type = "label",
-          caption = agent_id .. " (" .. state_text .. ")",
-        })
-        lbl.style.font_color = M.hex_to_color(agent.color)
-
-        row.add({
-          type = "button",
-          name = "agent_bridge_pip_" .. agent_id,
-          caption = "PiP",
-          tags = { action = "pip", agent_id = agent_id },
-        })
-        row.add({
-          type = "button",
-          name = "agent_bridge_follow_" .. agent_id,
-          caption = "Follow",
-          tags = { action = "follow", agent_id = agent_id },
-        })
+    for _, entry in ipairs(entries) do
+      local agent_id = entry.agent_id
+      local agent = entry.agent
+      local row = scroll.add({ type = "flow", direction = "horizontal" })
+      if entry.depth > 0 then
+        row.style.left_padding = entry.depth * 12
       end
+      local state_text = agent.paused and "PAUSED" or ((agent.active_task and agent.active_task.kind) or "idle")
+      local prefix = entry.depth > 0 and "|- " or ""
+      local role_tag = (agent.role and agent.role ~= "" and agent.role ~= "engineer") and (" [" .. agent.role .. "]") or ""
+      local orphan_tag = (entry.depth == 0 and agent.parent_agent_id and agent.parent_agent_id ~= "") and (" <- " .. agent.parent_agent_id) or ""
+      local lbl = row.add({
+        type = "label",
+        caption = prefix .. agent_id .. orphan_tag .. role_tag .. " (" .. state_text .. ")",
+      })
+      lbl.style.font_color = M.hex_to_color(agent.color)
+
+      row.add({
+        type = "button",
+        name = "agent_bridge_pip_" .. agent_id,
+        caption = "PiP",
+        tags = { action = "pip", agent_id = agent_id },
+      })
+      row.add({
+        type = "button",
+        name = "agent_bridge_follow_" .. agent_id,
+        caption = "Follow",
+        tags = { action = "follow", agent_id = agent_id },
+      })
     end
   end
 

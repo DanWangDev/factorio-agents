@@ -124,6 +124,7 @@ class RunLogger:
         payload: dict[str, Any],
         *,
         agent_id: str | None = None,
+        parent_agent_id: str | None = None,
     ) -> EventEnvelope:
         async with self._lock:
             self._seq += 1
@@ -133,6 +134,7 @@ class RunLogger:
                 tick=tick,
                 kind=kind,
                 agent_id=agent_id,
+                parent_agent_id=parent_agent_id,
                 payload=payload,
             )
             line = (envelope.model_dump_json() + "\n").encode("utf-8")
@@ -541,13 +543,20 @@ class FactorioBroker:
         *,
         tick: int | None = None,
         agent_id: str | None = None,
+        parent_agent_id: str | None = None,
     ) -> EventEnvelope:
         resolved_tick = self._last_tick if tick is None else tick
+        resolved_parent = parent_agent_id
+        if resolved_parent is None and agent_id is not None:
+            known = self._agents.get(agent_id)
+            if known is not None:
+                resolved_parent = known.parent_agent_id
         envelope = await self.run_logger.append(
             kind,
             resolved_tick,
             payload,
             agent_id=agent_id,
+            parent_agent_id=resolved_parent,
         )
         self.ws_manager.broadcast(envelope)
         return envelope
@@ -745,11 +754,19 @@ class FactorioBroker:
         self,
         agent_id: str,
         *,
+        parent_agent_id: str | None = None,
+        role: str = "engineer",
         starter_kit: str = "freeplay",
         position: Position | None = None,
         force: str = "player",
     ) -> AgentSummary:
-        params: dict[str, Any] = {"starter_kit": starter_kit, "force": force}
+        params: dict[str, Any] = {
+            "starter_kit": starter_kit,
+            "force": force,
+            "role": role,
+        }
+        if parent_agent_id is not None:
+            params["parent_agent_id"] = parent_agent_id
         if position is not None:
             params["position"] = {"x": position.x, "y": position.y}
         resp = await self._rpc_or_raise(
@@ -762,9 +779,17 @@ class FactorioBroker:
         self._agents[summary.id] = summary
         await self._emit(
             "control",
-            {"action": "spawn_agent", "starter_kit": starter_kit, "color": summary.color, "unit_number": summary.unit_number},
+            {
+                "action": "spawn_agent",
+                "parent_agent_id": summary.parent_agent_id,
+                "role": summary.role,
+                "starter_kit": starter_kit,
+                "color": summary.color,
+                "unit_number": summary.unit_number,
+            },
             tick=resp.tick,
             agent_id=summary.id,
+            parent_agent_id=summary.parent_agent_id,
         )
         return summary
 

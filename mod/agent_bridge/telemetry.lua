@@ -88,6 +88,8 @@ function M.serialize_agent(agent, include_details)
 
   local record = {
     id = agent.agent_id,
+    parent_agent_id = agent.parent_agent_id,
+    role = agent.role or "engineer",
     color = agent.color,
     unit_number = unit_number,
     position = pos,

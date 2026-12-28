@@ -220,8 +220,18 @@ class _FakeLuaBackend:
             self.next_unit += 1
             color = self.palette[len(self.agents) % len(self.palette)]
             pos = params.get("position") or {"x": 0.0, "y": 0.0}
+            raw_parent = params.get("parent_agent_id")
+            parent_agent_id = raw_parent.strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
+            raw_role = params.get("role")
+            role = (
+                str(raw_role).strip()[:24]
+                if isinstance(raw_role, str) and raw_role.strip()
+                else "engineer"
+            )
             record = {
                 "id": agent_id,
+                "parent_agent_id": parent_agent_id,
+                "role": role,
                 "color": color,
                 "unit_number": self.next_unit,
                 "position": pos,
@@ -644,7 +654,7 @@ def test_sample_run_fixture_is_valid_multi_agent_replay(tmp_path: pathlib.Path) 
     logger = RunLogger(tmp_path, run_id="active_placeholder")
     index = logger.get_run_index("sample_run")
     assert index.event_count >= 40
-    assert index.agents == ["eng-1", "eng-2"]
+    assert index.agents == ["eng-1", "eng-2", "sub-1"]
     marker_kinds = {m.kind for m in index.markers}
     assert {"control", "agent_action", "agent_thought", "map_landmark", "error"}.issubset(marker_kinds)
 
@@ -652,6 +662,17 @@ def test_sample_run_fixture_is_valid_multi_agent_replay(tmp_path: pathlib.Path) 
     assert page.has_more is False
     returned_discrete = [e for e in page.events if e.kind != "telemetry"]
     assert len(returned_discrete) == len(index.markers)
+
+    telemetry_events = [e for e in page.events if e.kind == "telemetry"]
+    assert telemetry_events
+    latest_snap = TelemetrySnapshot.model_validate(telemetry_events[-1].payload)
+    by_id = {agent.id: agent for agent in latest_snap.agents}
+    assert by_id["eng-1"].parent_agent_id is None
+    assert by_id["eng-1"].role == "engineer"
+    assert by_id["eng-2"].parent_agent_id is None
+    assert by_id["eng-2"].role == "engineer"
+    assert by_id["sub-1"].parent_agent_id == "eng-1"
+    assert by_id["sub-1"].role == "miner"
 
 
 @pytest.mark.unit
@@ -842,6 +863,105 @@ def test_fastapi_rest_and_websocket_contract(tmp_path: pathlib.Path) -> None:
             deleted = client.delete("/api/agents/eng-1")
             assert deleted.status_code == 200
             assert deleted.json()["despawned"] is True
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2.0)
+
+
+@pytest.mark.unit
+def test_subagent_parent_id_and_role_roundtrip_and_reconcile(tmp_path: pathlib.Path) -> None:
+    backend = _FakeLuaBackend()
+
+    async def _start_mock_server() -> _MockRconServer:
+        srv = _MockRconServer(command_handler=backend.handle_command)
+        await srv.__aenter__()
+        return srv
+
+    import threading
+
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    srv_holder: list[_MockRconServer] = []
+
+    def _run_loop() -> None:
+        asyncio.set_event_loop(loop)
+        srv = loop.run_until_complete(_start_mock_server())
+        srv_holder.append(srv)
+        ready.set()
+        loop.run_forever()
+        loop.run_until_complete(srv.__aexit__(None, None, None))
+        loop.close()
+
+    thread = threading.Thread(target=_run_loop, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=2.0)
+    port = srv_holder[0].port
+
+    try:
+        rcon = PriorityRconClient(RconConfig("127.0.0.1", port, "secret", timeout_s=2.0))
+        logger = RunLogger(tmp_path / "runs")
+        broker = FactorioBroker(rcon, logger)
+        app = create_app(broker, start_poller=False)
+
+        with TestClient(app) as client:
+            root_resp = client.post("/api/agents", json={"agent_id": "eng-1", "starter_kit": "freeplay"})
+            assert root_resp.status_code == 201
+            root_body = root_resp.json()
+            assert root_body["id"] == "eng-1"
+            assert root_body["parent_agent_id"] is None
+            assert root_body["role"] == "engineer"
+
+            sub_resp = client.post(
+                "/api/agents",
+                json={
+                    "agent_id": "sub-1",
+                    "parent_agent_id": "eng-1",
+                    "role": "miner",
+                    "starter_kit": "freeplay",
+                },
+            )
+            assert sub_resp.status_code == 201
+            sub_body = sub_resp.json()
+            assert sub_body["id"] == "sub-1"
+            assert sub_body["parent_agent_id"] == "eng-1"
+            assert sub_body["role"] == "miner"
+
+            too_long_role = client.post(
+                "/api/agents",
+                json={"agent_id": "sub-2", "parent_agent_id": "eng-1", "role": "x" * 25},
+            )
+            assert too_long_role.status_code == 422
+
+            listed = client.get("/api/agents")
+            assert listed.status_code == 200
+            by_id = {item["id"]: item for item in listed.json()}
+            assert by_id["eng-1"]["parent_agent_id"] is None
+            assert by_id["eng-1"]["role"] == "engineer"
+            assert by_id["sub-1"]["parent_agent_id"] == "eng-1"
+            assert by_id["sub-1"]["role"] == "miner"
+
+            state = client.get("/api/agents/sub-1/state")
+            assert state.status_code == 200
+            assert state.json()["parent_agent_id"] == "eng-1"
+            assert state.json()["role"] == "miner"
+
+        async def _verify_reconcile() -> None:
+            rcon2 = PriorityRconClient(RconConfig("127.0.0.1", port, "secret", timeout_s=2.0))
+            broker2 = FactorioBroker(rcon2, RunLogger(tmp_path / "runs2"))
+            await broker2.start(start_poller=False)
+            try:
+                reconciled = await broker2.reconcile_from_lua()
+                reconciled_by_id = {agent.id: agent for agent in reconciled}
+                assert reconciled_by_id["eng-1"].parent_agent_id is None
+                assert reconciled_by_id["eng-1"].role == "engineer"
+                assert reconciled_by_id["sub-1"].parent_agent_id == "eng-1"
+                assert reconciled_by_id["sub-1"].role == "miner"
+                assert broker2.agents["sub-1"].parent_agent_id == "eng-1"
+                assert broker2.agents["sub-1"].role == "miner"
+            finally:
+                await broker2.stop()
+
+        asyncio.run(_verify_reconcile())
     finally:
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2.0)
