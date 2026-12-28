@@ -80,6 +80,7 @@ def test_ci_workflow_yaml_and_conventional_commit_regex() -> None:
     triggers = _workflow_triggers(workflow)
     assert "push" in triggers and "main" in triggers["push"]["branches"]
     assert "pull_request" in triggers and "main" in triggers["pull_request"]["branches"]
+    assert "edited" in triggers["pull_request"]["types"]
 
     jobs = workflow["jobs"]
     assert "unit-tests" in jobs
@@ -96,8 +97,14 @@ def test_ci_workflow_yaml_and_conventional_commit_regex() -> None:
     assert "pr-title" in jobs
     pr_title_job = jobs["pr-title"]
     assert "pull_request" in str(pr_title_job.get("if", ""))
-    pr_run_commands = "\n".join(str(step.get("run", "")) for step in pr_title_job["steps"])
+    pr_title_steps = pr_title_job["steps"]
+    pr_run_commands = "\n".join(str(step.get("run", "")) for step in pr_title_steps)
     assert CONVENTIONAL_COMMIT_RE in pr_run_commands
+    assert "github.event.pull_request.title" not in pr_run_commands
+    assert any(
+        "github.event.pull_request.title" in str(step.get("env", {}).get("PR_TITLE", ""))
+        for step in pr_title_steps
+    )
 
     for valid in (
         "feat(docs): add bilingual README and ADRs",
@@ -175,7 +182,7 @@ def test_adr_index_and_required_sections() -> None:
     assert index_path.is_file()
     index_text = index_path.read_text(encoding="utf-8")
 
-    adr_files = sorted(adr_dir.glob("000*.md"))
+    adr_files = sorted(adr_dir.glob("[0-9][0-9][0-9][0-9]-*.md"))
     assert len(adr_files) >= 5, f"expected at least 5 ADRs, found {len(adr_files)}"
 
     for adr_file in adr_files:
@@ -216,7 +223,7 @@ def test_governance_files_use_lf_line_endings() -> None:
         REPO_ROOT / "README.zh-CN.md",
         REPO_ROOT / "docs" / "adr" / "README.md",
         REPO_ROOT / "bridge" / "tests" / "test_repo_governance.py",
-        *sorted((REPO_ROOT / "docs" / "adr").glob("000*.md")),
+        *sorted((REPO_ROOT / "docs" / "adr").glob("[0-9][0-9][0-9][0-9]-*.md")),
     ]
     for path in tracked_files:
         raw = path.read_bytes()
