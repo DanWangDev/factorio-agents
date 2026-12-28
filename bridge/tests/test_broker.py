@@ -965,3 +965,93 @@ def test_subagent_parent_id_and_role_roundtrip_and_reconcile(tmp_path: pathlib.P
     finally:
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2.0)
+
+
+@pytest.mark.unit
+def test_run_logger_stride_pagination_matches_full_fetch(tmp_path: pathlib.Path) -> None:
+    async def _run() -> None:
+        logger = RunLogger(tmp_path, run_id="stride_page_test")
+        await logger.append("control", 10, {"action": "spawn_agent"}, agent_id="eng-1")
+        for i in range(1, 10):
+            await logger.append(
+                "telemetry",
+                10 + i * 30,
+                {"tick": 10 + i * 30, "agents": [{"id": "eng-1"}]},
+            )
+            if i in (3, 6):
+                await logger.append(
+                    "agent_action",
+                    10 + i * 30 + 1,
+                    {"action": f"step_{i}"},
+                    agent_id="eng-1",
+                )
+        await logger.append("error", 400, {"code": "COLLISION"}, agent_id="eng-1")
+
+        full = logger.get_run_events("stride_page_test", after_seq=0, limit=100, stride=3)
+        assert full.has_more is False
+
+        paged: list[EventEnvelope] = []
+        cursor = 0
+        pages = 0
+        while True:
+            page = logger.get_run_events("stride_page_test", after_seq=cursor, limit=2, stride=3)
+            paged.extend(page.events)
+            pages += 1
+            assert pages <= 20
+            if not page.has_more:
+                break
+            assert page.next_seq > cursor
+            cursor = page.next_seq
+
+        assert [e.seq for e in paged] == [e.seq for e in full.events]
+        assert [e.kind for e in paged] == [e.kind for e in full.events]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.unit
+def test_directive_returns_503_when_rcon_disconnected(tmp_path: pathlib.Path) -> None:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        unused_port = int(sock.getsockname()[1])
+
+    rcon = PriorityRconClient(RconConfig("127.0.0.1", unused_port, "secret", timeout_s=0.5))
+    broker = FactorioBroker(rcon, RunLogger(tmp_path / "runs"))
+    app = create_app(broker, start_poller=False)
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/agents/eng-1/directive",
+            json={"text": "Hold smelting", "pause": False},
+        )
+        assert resp.status_code == 503
+        body = resp.json()
+        assert body["ok"] is False
+        assert "code" in body["error"]
+
+    # Also verify reconcile_from_lua maps an unexpected mid-session RconError to HTTP 503.
+    class _BrokenRconClient(PriorityRconClient):
+        @property
+        def is_connected(self) -> bool:
+            return True
+
+        async def send_rpc(self, *args: Any, **kwargs: Any) -> Any:
+            raise RconDisconnectedError("Lost TCP peer")
+
+    broken_rcon = _BrokenRconClient(RconConfig("127.0.0.1", unused_port, "secret", timeout_s=0.5))
+    broken_broker = FactorioBroker(broken_rcon, RunLogger(tmp_path / "runs_broken"))
+    broken_broker._rcon_ok = True
+    broken_app = create_app(broken_broker, start_poller=False)
+
+    with TestClient(broken_app) as client:
+        resp2 = client.post(
+            "/api/agents/eng-2/directive",
+            json={"text": "Stop mining", "pause": False},
+        )
+        assert resp2.status_code == 503
+        body2 = resp2.json()
+        assert body2["ok"] is False
+        assert body2["error"]["code"] == "RCON_DISCONNECTED"
+        assert broken_broker.get_health().rcon_ok is False

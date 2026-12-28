@@ -6,6 +6,7 @@ import asyncio
 import collections
 import contextlib
 import json
+import logging
 import pathlib
 import re
 import time
@@ -40,6 +41,8 @@ WS_QUEUE_MAXSIZE = 64
 WS_SEND_TIMEOUT_S = 5.0
 WS_CLOSE_POLICY_VIOLATION = 1008
 SPARSE_INDEX_INTERVAL = 250
+
+logger = logging.getLogger(__name__)
 
 
 def now_ms() -> int:
@@ -317,6 +320,7 @@ class RunLogger:
         events: list[EventEnvelope] = []
         has_more = False
         telemetry_seen = 0
+        cursor_seq = after_seq
 
         with path.open("rb") as handle:
             handle.seek(start_offset)
@@ -338,19 +342,20 @@ class RunLogger:
                     keep = (telemetry_seen % stride) == 0
                     telemetry_seen += 1
                     if not keep:
+                        cursor_seq = env.seq
                         continue
 
                 if len(events) < limit:
                     events.append(env)
+                    cursor_seq = env.seq
                 else:
                     has_more = True
                     break
 
-        next_seq = events[-1].seq if events else after_seq
         return RunEventsPage(
             run_id=run_id,
             events=events,
-            next_seq=next_seq,
+            next_seq=cursor_seq,
             has_more=has_more,
         )
 
@@ -428,6 +433,7 @@ class WsClientManager:
         self._maxsize = maxsize
         self._send_timeout_s = send_timeout_s
         self._clients: dict[int, _WsClient] = {}
+        self._disconnect_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def client_count(self) -> int:
@@ -486,11 +492,19 @@ class WsClientManager:
             if not accepted:
                 to_evict.append(client)
         for client in to_evict:
-            asyncio.create_task(self.disconnect(client, close_code=WS_CLOSE_POLICY_VIOLATION))
+            self._clients.pop(id(client), None)
+            client.buffer.close()
+            task = asyncio.create_task(
+                self.disconnect(client, close_code=WS_CLOSE_POLICY_VIOLATION)
+            )
+            self._disconnect_tasks.add(task)
+            task.add_done_callback(self._disconnect_tasks.discard)
 
     async def close_all(self) -> None:
         for client in list(self._clients.values()):
             await self.disconnect(client)
+        if self._disconnect_tasks:
+            await asyncio.gather(*list(self._disconnect_tasks), return_exceptions=True)
 
 
 class FactorioBroker:
@@ -640,7 +654,12 @@ class FactorioBroker:
 
     async def reconcile_from_lua(self) -> list[AgentSummary]:
         """Hydrate bridge agent and pause state from authoritative Lua storage."""
-        resp = await self.rcon.send_rpc("list_agents", priority=PRIORITY_CONTROL)
+        try:
+            resp = await self.rcon.send_rpc("list_agents", priority=PRIORITY_CONTROL)
+        except RconError as exc:
+            self._rcon_ok = False
+            self._rcon_error = exc.to_error_detail()
+            raise BrokerError(503, self._rcon_error) from exc
         if not resp.ok:
             raise BrokerError(
                 502,
@@ -716,6 +735,10 @@ class FactorioBroker:
                     message="Telemetry RCON request timed out; socket closed for reconnect.",
                     hint="Check Factorio server responsiveness or autosave load.",
                 )
+            return None
+        except Exception:
+            self._missed_polls += 1
+            logger.exception("Unexpected error during telemetry poll")
             return None
 
     async def _telemetry_loop(self) -> None:
@@ -799,13 +822,14 @@ class FactorioBroker:
             agent_id=agent_id,
             priority=PRIORITY_CONTROL,
         )
-        self._agents.pop(agent_id, None)
+        removed = self._agents.pop(agent_id, None)
         self._directives.pop(agent_id, None)
         await self._emit(
             "control",
             {"action": "despawn_agent"},
             tick=resp.tick,
             agent_id=agent_id,
+            parent_agent_id=removed.parent_agent_id if removed else None,
         )
         return {"agent_id": agent_id, "despawned": True, "tick": resp.tick}
 
@@ -868,6 +892,7 @@ class FactorioBroker:
         pause: bool = False,
     ) -> DirectiveRecord:
         if agent_id not in self._agents:
+            await self.ensure_connected()
             await self.reconcile_from_lua()
         if agent_id not in self._agents:
             raise BrokerError(
@@ -985,11 +1010,11 @@ class FactorioBroker:
                     params={"thought": thought_text},
                     priority=PRIORITY_ACTION,
                 )
-            await self._emit(
-                "agent_thought",
-                {"thought": thought_text},
-                agent_id=agent_id,
-            )
+                await self._emit(
+                    "agent_thought",
+                    {"thought": thought_text},
+                    agent_id=agent_id,
+                )
 
         try:
             resp = await self._rpc_or_raise(

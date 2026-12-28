@@ -113,7 +113,10 @@ local function ensure_storage()
     end
   end
 
-  seed_existing_poles()
+  if not storage.poles_seeded then
+    seed_existing_poles()
+    storage.poles_seeded = true
+  end
 end
 
 local function make_ok(req_id, data)
@@ -487,7 +490,7 @@ local function dispatch_rpc(raw_param)
 end
 
 commands.add_command("agent_rpc", "Internal JSON RPC entrypoint for Agent Bridge (RCON only)", function(cmd)
-  if not rcon then
+  if cmd.player_index ~= nil or not rcon then
     return
   end
   local ok, resp = pcall(dispatch_rpc, cmd.parameter)
@@ -498,13 +501,17 @@ commands.add_command("agent_rpc", "Internal JSON RPC entrypoint for Agent Bridge
 end)
 
 script.on_init(function()
+  storage.poles_seeded = true
   ensure_storage()
+  seed_existing_poles()
   overlay.sync_all_overlays()
   overlay.refresh_all_guis()
 end)
 
 script.on_configuration_changed(function()
+  storage.poles_seeded = true
   ensure_storage()
+  seed_existing_poles()
   overlay.sync_all_overlays()
   overlay.refresh_all_guis()
 end)
@@ -547,7 +554,8 @@ local function handle_entity_removed(event, reason)
 end
 
 script.on_event(defines.events.on_built_entity, handle_entity_built)
-script.on_event(defines.events.on_script_raised_built, handle_entity_built)
+script.on_event(defines.events.on_robot_built_entity, handle_entity_built)
+script.on_event(defines.events.script_raised_built, handle_entity_built)
 
 script.on_event(defines.events.on_entity_died, function(event)
   handle_entity_removed(event, "died")
@@ -558,7 +566,7 @@ end)
 script.on_event(defines.events.on_robot_mined_entity, function(event)
   handle_entity_removed(event, "mined")
 end)
-script.on_event(defines.events.on_script_raised_destroy, function(event)
+script.on_event(defines.events.script_raised_destroy, function(event)
   handle_entity_removed(event, "destroyed")
 end)
 

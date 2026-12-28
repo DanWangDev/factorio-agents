@@ -554,6 +554,9 @@ local function exit_follow(player, spec)
   pcall(function()
     player.centered_on = nil
   end)
+  pcall(function()
+    player.exit_remote_view()
+  end)
   if spec.prev_character and spec.prev_character.valid and player.controller_type == defines.controllers.remote then
     pcall(function()
       player.set_controller({
