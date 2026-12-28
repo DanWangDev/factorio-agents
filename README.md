@@ -1,48 +1,153 @@
+English | [简体中文](README.zh-CN.md)
+
 # Factorio multi-agent project
 
-This project builds a reproducible single-agent and multi-agent setup that plays vanilla Factorio 2.0 (base game, no Space Age DLC) through the Factorio Lua runtime API, with a native in-game spectator overlay and a TypeScript Vite browser observability dashboard.
+This repository builds a reproducible single-agent and multi-agent platform for playing vanilla Factorio 2.0 base game (`2.1.28`, `DLC_SPACE_AGE=false`) through the Factorio Lua runtime API, with a native in-game spectator overlay and a TypeScript Vite browser observability dashboard.
 
-## Goal
+## System architecture
 
-Give one or more external AI agents a structured, deterministic interface to play Factorio 2.0 base game under hybrid rules (fair-play characters plus wide map inspection), while letting a human watch live inside Factorio with world-space overlays and monitor full factory and agent telemetry in a browser dashboard. Anyone with Docker, Python, and Node should be able to replay both live runs and recorded logs from this repository.
+External AI agents and scripted bots connect through a single-writer Python FastAPI broker rather than opening competing RCON sockets. The broker serializes TCP RCON commands to a companion Lua mod running inside a pinned Docker Factorio headless server, writes replayable JSONL logs, and broadcasts live telemetry to the browser dashboard.
 
-## Project status
+```mermaid
+flowchart TD
+    mcp_client["MCP Client (Claude, Cursor, Gemini)"] -->|"MCP stdio or HTTP"| mcp_server["MCP Server Wrapper (FastMCP, HTTP-only)"]
+    custom_bot["Custom Bot or Orchestrator (Python SDK)"] -->|"HTTP REST"| broker["FastAPI Bridge Broker (bridge/, port 8000)"]
+    mcp_server -->|"HTTP REST"| broker
 
-Phase 0 (investigation and multi-phase delivery plan) is complete, and `PR-1` (reproducible Docker Factorio 2.1.28 base-game server, RCON probe, reset and dev CLI, and unit tests) is implemented. All locked architectural choices live in [docs/plan.md](docs/plan.md#locked-decisions).
+    broker -->|"Serialized TCP RCON (127.0.0.1:27025 to 27015)"| factorio["Factorio 2.1.28 Headless Server (Docker, Base Game Only)"]
+    broker -->|"Atomic JSONL append"| runlog["Replayable Run Logs (runs/run_id.jsonl)"]
+    broker -->|"WebSocket and Paged REST (/ws/events, /api/runs)"| dashboard["Browser Observability UI (dashboard/, Vite port 5173)"]
 
-## Quickstart (PR-1)
+    subgraph factorio_box["Factorio 2.1.28 Runtime (DLC_SPACE_AGE=false)"]
+        factorio --- mod["Companion Lua Mod (mod/agent_bridge/)"]
+        mod --- tasks["on_tick Path Walker, Timed Miner, and RPC Dispatcher"]
+        mod --- overlay["Native Spectator Overlay (LuaRendering and LuaGui)"]
+    end
 
-Start the headless Factorio base-game server and verify RCON:
+    factorio -->|"LAN Multiplayer (UDP 34197)"| desktop["Human Factorio 2.1.28 Desktop Client (60 FPS Spectator)"]
+```
+
+### ASCII architecture overview
+
+```text
++-----------------------+    +------------------------+    +-----------------------------------+
+| MCP Client (LLM)      |    | Custom Bot / Loop      |    | Browser Observability Dashboard   |
++-----------+-----------+    +-----------+------------+    |  dashboard/ (TypeScript Vite)     |
+            | MCP (stdio/HTTP)           | HTTP / SDK      |  - Agent roster and live trace    |
+            v                            |                 |  - Production and power charts    |
++-----------------------+                |                 |  - 2D map and paged JSONL replay  |
+| MCP Server Wrapper    |----------------+                 |  - Pause and directive controls   |
+| (HTTP-only to broker) |                                  +-----------------+-----------------+
++-----------+-----------+                                                    ^
+            | HTTP REST (single broker, never a 2nd RCON socket)             | WS /ws/events + REST
+            v                                                                |
+          +------------------------------------------------------------------+
+          |   Python FastAPI Bridge Broker (bridge/, port 8000)              |
+          |   - Single serialized stdlib asyncio TCP RCON client             |---> runs/<run_id>.jsonl
+          |   - Priority queue (control > action > telemetry)                |
+          |   - Pause state, directive inbox, zone reservations              |
+          +--------------------------------+---------------------------------+
+                                           | TCP RCON (127.0.0.1:27025 -> 27015)
+                                           v
++------------------------------------------------------------------------------------------------+
+| Factorio 2.1.28 Headless Server (Docker, linux/amd64, DLC_SPACE_AGE=false, auto_pause=false)   |
+|   - Read-only /repo/server and /repo/mod copied into factorio_data via server/entrypoint.sh    |
+|   - Companion Lua Mod (mod/agent_bridge/): /agent_rpc, on_tick tasks, LuaRendering + LuaGui    |
++------------------------------------------+-----------------------------------------------------+
+                                           | UDP 34197 (LAN multiplayer)
+                                           v
+                         +-----------------------------------+
+                         | Human Factorio 2.1.28 Client      |
+                         | - Live 60 FPS world + annotations |
+                         | - PiP bot cam and remote follow   |
+                         +-----------------------------------+
+```
+
+## Key capabilities
+
+- **Reproducible base-game Docker runtime.** Pins `factoriotools/factorio:2.1.28` on `linux/amd64` with `DLC_SPACE_AGE=false`, `auto_pause: false`, deterministic seed `424242`, and `peaceful_mode: true`. Mounts `./server` and `./mod` read-only at `/repo/` so container UID `845` never modifies host files.
+- **Single-writer stdlib RCON broker.** Uses Python stdlib `asyncio` TCP RCON framing with support for payloads larger than 4 KB, priority scheduling (`control > action > telemetry`), immediate socket close on timeout, and `EmptyDictAsList` coercion for empty Lua tables.
+- **Hybrid fair-play character contract.** Agents control real `character` entities with collision-aware `request_path` movement, tick-timed mining, real crafting and building recipes, string directions (`"north"`, `"east"`, `"south"`, `"west"`), and structured wide map scans (`scan_resources`, `scan_entities`, `check_placement`).
+- **Dual spectator and observability views.** Combines a native 60 FPS in-game Factorio `LuaRendering` and `LuaGui` overlay (entity-anchored labels, path lines, `256x192` PiP camera, remote-view follow) with a Factorio Industrial Dark TypeScript Vite browser dashboard and `after_seq` paged JSONL replay.
+- **Multi-agent ready.** Supports N independent agents on one server with per-agent inventories, action attribution (`storage.entity_owners`), advisory or strict zone reservations with 120-second TTL expiry, and per-agent pause and operator directive workflows.
+
+## Quickstart
+
+Prerequisites: Docker Engine or Docker Desktop with Compose v2, and Python 3.11 or newer.
+
+1. Start the headless Factorio `2.1.28` base-game server and wait for RCON readiness:
 
 ```sh
 python scripts/dev.py up
+```
+
+2. Verify active mods (`base` only, zero DLC mods), tick advancement at 60 UPS, and RCON latency:
+
+```sh
 python scripts/probe_rcon.py
 ```
 
-Reset the deterministic save (`seed: 424242`, `peaceful_mode: true`), run diagnostics, or run unit tests:
+3. Run local diagnostics, reset the deterministic world save (`seed: 424242`), or run the zero-Docker unit test suite:
 
 ```sh
-python scripts/reset_world.py
 python scripts/dev.py doctor
+python scripts/reset_world.py
 python scripts/dev.py test
 ```
 
-See [docs/setup-server.md](docs/setup-server.md) for server configuration details, troubleshooting, and desktop client join steps.
+You can also invoke pytest directly:
 
-## Documentation
+```sh
+python -m pytest -m unit -v -W error
+```
 
-The documentation separates explanation from procedures so each file has one job.
+To join the running server from a desktop Factorio `2.1.28` client (with Space Age disabled), follow [docs/setup-server.md](docs/setup-server.md).
 
-- [docs/setup-server.md](docs/setup-server.md) gives step-by-step instructions to boot the headless Factorio server, probe RCON, reset the world, and join from a desktop client.
-- [docs/investigation.md](docs/investigation.md) explains how external agents communicate with Factorio 2.0, how native in-game overlays and factory telemetry work in Factorio 2.0, how the architecture fits multi-agent play, and what engine constraints shape the design.
-- [docs/plan.md](docs/plan.md) contains the locked decisions, unified architecture, shared data shapes, dependency graph, and box-by-box verification plan for `PR-1` through `PR-6`.
+## Roadmap
 
-## Local environment snapshot
+Delivery is organized into six phased pull requests (`PR-1` through `PR-6`) tracked in [docs/plan.md](docs/plan.md). `PR-3` and `PR-5` run in parallel once `PR-2` freezes the REST and WebSocket contract.
 
-Verified on this workstation during initial discovery:
+| Unit | Scope | Dependencies | Status |
+| :--- | :--- | :--- | :--- |
+| `PR-1` | Docker Factorio `2.1.28` base-game server, `server/entrypoint.sh`, deterministic seed, stdlib RCON probe, reset and dev CLI, unit tests | None | Complete |
+| `PR-2` | Companion Lua mod core (`mod/agent_bridge/`), native `LuaRendering` and `LuaGui` overlay, FastAPI broker, WebSocket bus, JSONL `RunLogger`, paged replay API, sample fixture | `PR-1` | Planned |
+| `PR-3` | Hybrid fair-play character actions (`move_to`, tick-timed `mine_nearest`, `craft_item`, `place_entity`), wide map scans, single-source Pydantic action registry, smelting bot verifier | `PR-2` | Planned |
+| `PR-4` | Async and sync Python SDK (`sdk.py`), HTTP-only `FastMCP` server (`mcp_server.py`), `examples/hello_bot.py`, MCP client docs, optional real-LLM smoke runner | `PR-3` | Planned |
+| `PR-5` | TypeScript Vite browser observability dashboard (`dashboard/`), Factorio Industrial Dark layout, `LiveMapCanvas`, `TelemetryCharts`, `AgentRoster`, Live vs. Replay mode isolation | `PR-2` | Planned |
+| `PR-6` | Multi-agent coordination (`say`, chart tags, zone reservations with 120s TTL), per-agent comparison panel, 2-agent iron and copper verifier, full replay tutorial | `PR-4`, `PR-5` | Planned |
 
-- Git `2.50.0.windows.2`
-- Python `3.14.0`
-- Node.js `v24.11.1`
-- Docker CLI `29.10.2` (daemon access was blocked inside the restricted shell, so container execution will be verified at the start of `PR-1`)
-- Local Steam Factorio path `C:\Program Files (x86)\Steam\steamapps\common\Factorio\bin\x64\factorio.exe` was not found (either installed elsewhere or absent)
+## Documentation and ADRs
+
+### Guides and specifications
+
+| Document | Type | Description |
+| :--- | :--- | :--- |
+| [docs/setup-server.md](docs/setup-server.md) | How-to | Boot the Docker base-game server, probe RCON, reset the save, and join from desktop Factorio. |
+| [docs/investigation.md](docs/investigation.md) | Explanation | Factorio 2.0 Lua API channels, native overlay mechanics, `LuaFlowStatistics` telemetry, and 2.0 engine gotchas. |
+| [docs/plan.md](docs/plan.md) | Reference | Locked decisions, core data shapes, REST and WebSocket contract, UI spec, and `PR-1` through `PR-6` checklists. |
+| [docs/test-plan.md](docs/test-plan.md) | Reference | Unit, live, performance, and optional LLM smoke test matrix across every delivery unit. |
+| [TODOS.md](TODOS.md) | Reference | Explicitly deferred items and the triggers that bring them into scope. |
+| [AGENTS.md](AGENTS.md) | Governance | Enforced branching, Conventional Commits, and strict zero-shared-context Dev, Review, and Testing agent rules. |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | How-to | Branch prefixes, Release Please semver mapping, ADR authoring steps, and local test commands. |
+
+### Architecture Decision Records
+
+All locked architectural decisions are indexed in [docs/adr/README.md](docs/adr/README.md):
+
+| ADR | Title | Status |
+| :--- | :--- | :--- |
+| [0001](docs/adr/0001-lua-rcon-bridge-architecture.md) | Lua companion mod and single-writer RCON bridge | Accepted |
+| [0002](docs/adr/0002-base-game-docker-runtime-and-entrypoint.md) | Base-game Docker runtime and read-only entrypoint copy | Accepted |
+| [0003](docs/adr/0003-hybrid-fair-play-and-async-tick-contract.md) | Hybrid fair-play character rules and async tick contract | Accepted |
+| [0004](docs/adr/0004-native-overlay-and-browser-observability.md) | Native Factorio overlay and TypeScript Vite browser observability | Accepted |
+| [0005](docs/adr/0005-release-please-and-isolated-agent-workflow.md) | Release Please automation and isolated three-agent workflow | Accepted |
+
+## Development workflow
+
+This repository enforces automated semantic releases and isolated multi-agent verification:
+
+1. **Feature branches and Conventional Commits.** Work on typed branches (`feat/<slug>`, `fix/<slug>`, `docs/<slug>`, `ci/<slug>`, `chore/<slug>`). GitHub Actions (`.github/workflows/ci.yml`) validates pull request titles against Conventional Commits and runs `pytest -m unit -v -W error` on Python 3.12.
+2. **Automated releases.** Merging Conventional Commits to `main` triggers Release Please (`.github/workflows/release-please.yml`) to maintain version bumps (`.release-please-manifest.json`, `release-please-config.json`) and `CHANGELOG.md`.
+3. **Strict zero-shared-context agent isolation.** Every pull request passes sequentially through three independent sessions with zero shared conversation history: a **Dev Agent** that implements the branch, a **Review Agent** that audits only `git diff main...HEAD` and repo docs, and a **Testing Agent** that runs unit, live, and performance checks independently and reports raw evidence.
+
+See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) for the complete protocol.
