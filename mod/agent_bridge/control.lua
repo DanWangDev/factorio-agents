@@ -1,0 +1,558 @@
+-- Agent Bridge companion mod entrypoint for Factorio 2.1 base game.
+-- All mutable state lives in `storage`; zero mutable file-local caches.
+
+local overlay = require("overlay")
+local telemetry = require("telemetry")
+
+local PALETTE = {
+  "#38BDF8",
+  "#F472B6",
+  "#FACC15",
+  "#A78BFA",
+  "#FB923C",
+  "#2DD4BF",
+}
+
+local FREEPLAY_KIT = {
+  { name = "iron-plate", count = 8 },
+  { name = "wood", count = 1 },
+  { name = "pistol", count = 1 },
+  { name = "firearm-magazine", count = 10 },
+  { name = "burner-mining-drill", count = 1 },
+  { name = "stone-furnace", count = 1 },
+}
+
+local MAX_LANDMARKS = 500
+local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function base64_decode(data)
+  local cleaned = tostring(data):gsub("[^" .. B64_CHARS .. "=]", "")
+  return (cleaned:gsub(".", function(x)
+    if x == "=" then
+      return ""
+    end
+    local idx = B64_CHARS:find(x, 1, true)
+    if not idx then
+      return ""
+    end
+    local r = ""
+    local f = idx - 1
+    for i = 6, 1, -1 do
+      r = r .. (f % 2 ^ i - f % 2 ^ (i - 1) > 0 and "1" or "0")
+    end
+    return r
+  end):gsub("%d%d%d?%d?%d?%d?%d?%d?", function(x)
+    if #x ~= 8 then
+      return ""
+    end
+    local c = 0
+    for i = 1, 8 do
+      c = c + (x:sub(i, i) == "1" and 2 ^ (8 - i) or 0)
+    end
+    return string.char(c)
+  end))
+end
+
+local function seed_existing_poles()
+  local surface = game.surfaces["nauvis"] or game.surfaces[1]
+  if not surface then
+    return
+  end
+  local poles = surface.find_entities_filtered({ type = "electric-pole" })
+  for _, pole in ipairs(poles) do
+    if pole and pole.valid and pole.unit_number then
+      storage.tracked_poles[pole.unit_number] = pole
+    end
+  end
+end
+
+local function ensure_storage()
+  storage.agents = storage.agents or {}
+  storage.spectators = storage.spectators or {}
+  storage.entity_owners = storage.entity_owners or {}
+  storage.tracked_poles = storage.tracked_poles or {}
+  storage.landmarks = storage.landmarks or {}
+  if storage.overlay_enabled == nil then
+    storage.overlay_enabled = true
+  end
+  if storage.next_color_index == nil then
+    storage.next_color_index = 1
+  end
+
+  for _, agent in pairs(storage.agents) do
+    agent.stats = agent.stats or { mined = 0, crafted = 0, placed = 0 }
+    agent.path_waypoints = agent.path_waypoints or {}
+    agent.render_objects = agent.render_objects or {}
+    agent.active_task = agent.active_task or { kind = "idle" }
+    if agent.paused == nil then
+      agent.paused = false
+    end
+    if agent.thought_summary == nil then
+      agent.thought_summary = ""
+    end
+    if agent.thought_tick == nil then
+      agent.thought_tick = 0
+    end
+  end
+
+  seed_existing_poles()
+end
+
+local function make_ok(req_id, data)
+  return {
+    req_id = req_id or "",
+    tick = game.tick,
+    ok = true,
+    data = data,
+    error = nil,
+  }
+end
+
+local function make_err(req_id, code, message, details, hint)
+  return {
+    req_id = req_id or "",
+    tick = game.tick,
+    ok = false,
+    data = nil,
+    error = {
+      code = code,
+      message = message,
+      details = details or {},
+      hint = hint or "",
+    },
+  }
+end
+
+local function pick_agent_color()
+  local used = {}
+  for _, agent in pairs(storage.agents) do
+    if agent.color then
+      used[agent.color] = true
+    end
+  end
+  for _, color in ipairs(PALETTE) do
+    if not used[color] then
+      return color
+    end
+  end
+  local idx = ((storage.next_color_index - 1) % #PALETTE) + 1
+  storage.next_color_index = idx + 1
+  return PALETTE[idx]
+end
+
+local function record_landmark(kind, name, pos, agent_id)
+  if not pos then
+    return
+  end
+  local landmarks = storage.landmarks
+  landmarks[#landmarks + 1] = {
+    kind = kind,
+    name = name,
+    x = math.floor((pos.x * 100) + 0.5) / 100,
+    y = math.floor((pos.y * 100) + 0.5) / 100,
+    agent_id = agent_id,
+    tick = game.tick,
+  }
+  while #landmarks > MAX_LANDMARKS do
+    table.remove(landmarks, 1)
+  end
+end
+
+local function remove_agent_record(agent_id, reason, destroy_entity)
+  local agent = storage.agents[agent_id]
+  if not agent then
+    return false
+  end
+  overlay.on_agent_removed(agent_id, reason)
+  if destroy_entity and agent.entity and agent.entity.valid then
+    agent.entity.destroy()
+  end
+  storage.agents[agent_id] = nil
+  overlay.sync_all_overlays()
+  overlay.refresh_all_guis()
+  return true
+end
+
+local function require_agent(req_id, agent_id)
+  if not agent_id or agent_id == "" then
+    return nil, make_err(req_id, "INVALID_PARAMS", "Missing agent_id", {}, "Provide agent_id in the RPC request.")
+  end
+  local agent = storage.agents[agent_id]
+  if not agent or not agent.entity or not agent.entity.valid then
+    if agent then
+      remove_agent_record(agent_id, "invalid_entity", false)
+    end
+    return nil, make_err(
+      req_id,
+      "AGENT_NOT_FOUND",
+      "Agent '" .. tostring(agent_id) .. "' does not exist",
+      { agent_id = agent_id },
+      "Spawn the agent via spawn_agent first."
+    )
+  end
+  return agent, nil
+end
+
+local function handle_ping(req)
+  return make_ok(req.req_id, {
+    pong = true,
+    mod = "agent_bridge",
+    version = script.active_mods["agent_bridge"] or "0.1.0",
+    factorio_version = script.active_mods["base"] or "",
+    active_mods = script.active_mods,
+    tick = game.tick,
+  })
+end
+
+local function handle_spawn_agent(req)
+  local params = req.params or {}
+  local agent_id = req.agent_id or params.agent_id
+  if type(agent_id) ~= "string" or agent_id == "" then
+    return make_err(req.req_id, "INVALID_PARAMS", "agent_id must be a non-empty string", {}, "Pass agent_id in request or params.")
+  end
+
+  local existing = storage.agents[agent_id]
+  if existing and existing.entity and existing.entity.valid then
+    return make_err(
+      req.req_id,
+      "AGENT_ALREADY_EXISTS",
+      "Agent '" .. agent_id .. "' already exists",
+      { agent_id = agent_id, unit_number = existing.entity.unit_number },
+      "Despawn the existing agent or choose a new agent_id."
+    )
+  elseif existing then
+    remove_agent_record(agent_id, "replaced", false)
+  end
+
+  local starter_kit = params.starter_kit or "freeplay"
+  if starter_kit ~= "freeplay" and starter_kit ~= "empty" then
+    return make_err(
+      req.req_id,
+      "INVALID_PARAMS",
+      "starter_kit must be 'freeplay' or 'empty'",
+      { starter_kit = starter_kit },
+      "Set starter_kit to 'freeplay' or 'empty'."
+    )
+  end
+
+  local surface = game.surfaces["nauvis"] or game.surfaces[1]
+  local force_name = params.force or "player"
+  local force = game.forces[force_name] or game.forces["player"]
+  local target_pos = params.position or { x = 0, y = 0 }
+  local spawn_pos = surface.find_non_colliding_position("character", target_pos, 32, 0.5) or target_pos
+
+  local entity = surface.create_entity({
+    name = "character",
+    position = spawn_pos,
+    force = force,
+  })
+  if not entity or not entity.valid then
+    return make_err(
+      req.req_id,
+      "SPAWN_FAILED",
+      "Failed to create character entity for agent '" .. agent_id .. "'",
+      { position = spawn_pos },
+      "Provide a clear spawn position away from water or cliffs."
+    )
+  end
+
+  local color = pick_agent_color()
+  entity.color = overlay.hex_to_color(color)
+
+  if starter_kit == "freeplay" then
+    for _, item in ipairs(FREEPLAY_KIT) do
+      entity.insert(item)
+    end
+  end
+
+  local agent = {
+    agent_id = agent_id,
+    color = color,
+    entity = entity,
+    unit_number = entity.unit_number,
+    force_name = force.name,
+    paused = false,
+    active_task = {
+      task_id = nil,
+      kind = "idle",
+      target = nil,
+      started_tick = game.tick,
+      eta_tick = nil,
+    },
+    path_waypoints = {},
+    thought_summary = "",
+    thought_tick = 0,
+    stats = { mined = 0, crafted = 0, placed = 0 },
+    render_objects = {},
+  }
+  storage.agents[agent_id] = agent
+
+  overlay.sync_all_overlays()
+  overlay.refresh_all_guis()
+
+  return make_ok(req.req_id, telemetry.serialize_agent(agent, true))
+end
+
+local function handle_despawn_agent(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local _, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  remove_agent_record(agent_id, "despawned", true)
+  return make_ok(req.req_id, { agent_id = agent_id, despawned = true })
+end
+
+local function handle_list_agents(req)
+  local ids = {}
+  for agent_id, _ in pairs(storage.agents) do
+    ids[#ids + 1] = agent_id
+  end
+  table.sort(ids)
+
+  local list = {}
+  for _, agent_id in ipairs(ids) do
+    local agent = storage.agents[agent_id]
+    if agent and agent.entity and agent.entity.valid then
+      list[#list + 1] = telemetry.serialize_agent(agent, true)
+    elseif agent then
+      remove_agent_record(agent_id, "invalid_entity", false)
+    end
+  end
+
+  return make_ok(req.req_id, {
+    overlay_enabled = storage.overlay_enabled == true,
+    agents = list,
+  })
+end
+
+local function handle_get_state(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  return make_ok(req.req_id, telemetry.serialize_agent(agent, true))
+end
+
+local function handle_set_agent_thought(req)
+  local params = req.params or {}
+  local agent_id = req.agent_id or params.agent_id
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  local sanitized = overlay.sanitize_thought(params.thought or "")
+  agent.thought_summary = sanitized
+  agent.thought_tick = game.tick
+  overlay.sync_all_overlays()
+  return make_ok(req.req_id, {
+    agent_id = agent_id,
+    thought_summary = sanitized,
+    thought_tick = agent.thought_tick,
+  })
+end
+
+local function handle_set_agent_paused(req)
+  local params = req.params or {}
+  local agent_id = req.agent_id or params.agent_id
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  if type(params.paused) ~= "boolean" then
+    return make_err(req.req_id, "INVALID_PARAMS", "paused must be a boolean", {}, "Pass { paused: true | false }.")
+  end
+  agent.paused = params.paused
+  overlay.sync_all_overlays()
+  overlay.refresh_all_guis()
+  return make_ok(req.req_id, {
+    agent_id = agent_id,
+    paused = agent.paused,
+  })
+end
+
+local function handle_set_overlay_enabled(req)
+  local params = req.params or {}
+  if type(params.enabled) ~= "boolean" then
+    return make_err(req.req_id, "INVALID_PARAMS", "enabled must be a boolean", {}, "Pass { enabled: true | false }.")
+  end
+  storage.overlay_enabled = params.enabled
+  overlay.sync_all_overlays()
+  overlay.refresh_all_guis()
+  return make_ok(req.req_id, {
+    enabled = storage.overlay_enabled,
+  })
+end
+
+local function handle_get_telemetry(req)
+  return make_ok(req.req_id, telemetry.collect())
+end
+
+local function handle_check_overlays(req)
+  return make_ok(req.req_id, overlay.check_all_overlays())
+end
+
+local ACTION_HANDLERS = {
+  ping = handle_ping,
+  spawn_agent = handle_spawn_agent,
+  despawn_agent = handle_despawn_agent,
+  list_agents = handle_list_agents,
+  get_state = handle_get_state,
+  set_agent_thought = handle_set_agent_thought,
+  set_agent_paused = handle_set_agent_paused,
+  set_overlay_enabled = handle_set_overlay_enabled,
+  get_telemetry = handle_get_telemetry,
+  check_overlays = handle_check_overlays,
+}
+
+local function dispatch_rpc(raw_param)
+  ensure_storage()
+
+  local payload_str = tostring(raw_param or ""):gsub("^%s+", ""):gsub("%s+$", "")
+  if payload_str:sub(1, 4) == "b64:" then
+    payload_str = base64_decode(payload_str:sub(5))
+  end
+
+  local req = helpers.json_to_table(payload_str)
+  if type(req) ~= "table" then
+    return make_err("", "INVALID_JSON", "Failed to decode /agent_rpc JSON payload", {}, "Send single-line JSON or b64:<base64> JSON.")
+  end
+
+  local action = req.action
+  if type(action) ~= "string" or action == "" then
+    return make_err(req.req_id, "INVALID_PARAMS", "Missing RPC action", {}, "Include a valid action field.")
+  end
+
+  local handler = ACTION_HANDLERS[action]
+  if not handler then
+    return make_err(
+      req.req_id,
+      "UNKNOWN_ACTION",
+      "Unknown RPC action: " .. action,
+      { action = action },
+      "Check supported agent_bridge RPC actions."
+    )
+  end
+
+  return handler(req)
+end
+
+commands.add_command("agent_rpc", "Internal JSON RPC entrypoint for Agent Bridge (RCON only)", function(cmd)
+  if not rcon then
+    return
+  end
+  local ok, resp = pcall(dispatch_rpc, cmd.parameter)
+  if not ok then
+    resp = make_err("", "LUA_RUNTIME_ERROR", tostring(resp), {}, "Inspect Factorio server logs for stack details.")
+  end
+  rcon.print(helpers.table_to_json(resp))
+end)
+
+script.on_init(function()
+  ensure_storage()
+  overlay.sync_all_overlays()
+  overlay.refresh_all_guis()
+end)
+
+script.on_configuration_changed(function()
+  ensure_storage()
+  overlay.sync_all_overlays()
+  overlay.refresh_all_guis()
+end)
+
+local function handle_entity_built(event)
+  ensure_storage()
+  local entity = event.entity or event.created_entity
+  if not entity or not entity.valid then
+    return
+  end
+  if entity.type == "electric-pole" and entity.unit_number then
+    storage.tracked_poles[entity.unit_number] = entity
+  end
+  local owner = entity.unit_number and storage.entity_owners[entity.unit_number] or nil
+  record_landmark("entity_placed", entity.name, entity.position, owner)
+end
+
+local function handle_entity_removed(event, reason)
+  ensure_storage()
+  local entity = event.entity
+  if not entity then
+    return
+  end
+  local unit_num = entity.valid and entity.unit_number or nil
+  if unit_num then
+    storage.entity_owners[unit_num] = nil
+    storage.tracked_poles[unit_num] = nil
+  end
+
+  local dead_ids = {}
+  for agent_id, agent in pairs(storage.agents) do
+    if agent.entity == entity or (unit_num and agent.unit_number == unit_num) then
+      dead_ids[#dead_ids + 1] = agent_id
+    end
+  end
+  table.sort(dead_ids)
+  for _, agent_id in ipairs(dead_ids) do
+    remove_agent_record(agent_id, reason, false)
+  end
+end
+
+script.on_event(defines.events.on_built_entity, handle_entity_built)
+script.on_event(defines.events.on_script_raised_built, handle_entity_built)
+
+script.on_event(defines.events.on_entity_died, function(event)
+  handle_entity_removed(event, "died")
+end)
+script.on_event(defines.events.on_player_mined_entity, function(event)
+  handle_entity_removed(event, "mined")
+end)
+script.on_event(defines.events.on_robot_mined_entity, function(event)
+  handle_entity_removed(event, "mined")
+end)
+script.on_event(defines.events.on_script_raised_destroy, function(event)
+  handle_entity_removed(event, "destroyed")
+end)
+
+script.on_event(defines.events.on_player_joined_game, function(event)
+  ensure_storage()
+  local player = game.get_player(event.player_index)
+  if player and player.valid then
+    overlay.render_player_gui(player)
+  end
+end)
+
+script.on_event(defines.events.on_gui_click, function(event)
+  ensure_storage()
+  overlay.handle_gui_click(event)
+end)
+
+script.on_event(defines.events.on_tick, function(event)
+  local tick = event.tick
+  if (tick % 6) == 0 then
+    overlay.update_pip_cameras()
+  end
+
+  if (tick % 10) == 0 then
+    local ids = {}
+    for agent_id, _ in pairs(storage.agents or {}) do
+      ids[#ids + 1] = agent_id
+    end
+    table.sort(ids)
+
+    local removed_any = false
+    for _, agent_id in ipairs(ids) do
+      local agent = storage.agents[agent_id]
+      if agent and (not agent.entity or not agent.entity.valid) then
+        remove_agent_record(agent_id, "invalid_entity", false)
+        removed_any = true
+      elseif agent and agent.thought_summary ~= "" and (tick - (agent.thought_tick or 0)) > 900 then
+        agent.thought_summary = ""
+      end
+    end
+
+    if not removed_any and #ids > 0 then
+      overlay.sync_all_overlays()
+    end
+  end
+end)

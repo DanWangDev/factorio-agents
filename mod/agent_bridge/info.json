@@ -1,0 +1,9 @@
+{
+  "name": "agent_bridge",
+  "version": "0.1.0",
+  "title": "Agent Bridge",
+  "author": "Factorio Multi-Agent",
+  "factorio_version": "2.1",
+  "dependencies": ["base >= 2.1"],
+  "description": "Structured RCON RPC bridge, compact telemetry snapshot collector, and native spectator overlay for external AI agents."
+}

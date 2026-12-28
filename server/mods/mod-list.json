@@ -5,6 +5,10 @@
       "enabled": true
     },
     {
+      "name": "agent_bridge",
+      "enabled": true
+    },
+    {
       "name": "elevated-rails",
       "enabled": false
     },
