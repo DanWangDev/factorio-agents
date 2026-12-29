@@ -880,6 +880,17 @@ def _create_factorio_21_lua_harness() -> Any:
           landmarks = {{}},
           next_task_seq = 0,
         }}
+        function make_recipe_proto(spec)
+          return setmetatable(spec, {{
+            __index = function(_, key)
+              if key == "category" then
+                error("LuaRecipePrototype doesn't contain key category.")
+              end
+              return nil
+            end,
+          }})
+        end
+
         prototypes = {{
           item = {{
             ["coal"] = {{ name = "coal" }},
@@ -888,18 +899,33 @@ def _create_factorio_21_lua_harness() -> Any:
             ["copper-plate"] = {{ name = "copper-plate" }},
             ["wood"] = {{ name = "wood" }},
             ["byproduct"] = {{ name = "byproduct" }},
+            ["firearm-magazine"] = {{ name = "firearm-magazine" }},
           }},
           recipe = {{
-            ["dual-craft"] = {{
+            ["dual-craft"] = make_recipe_proto({{
               name = "dual-craft",
-              category = "crafting",
+              categories = {{ "crafting" }},
               energy = 0.05,
               ingredients = {{ {{ name = "iron-ore", amount = 2 }} }},
               products = {{
                 {{ name = "iron-plate", amount = 1 }},
                 {{ name = "byproduct", amount = 1 }},
               }},
-            }},
+            }}),
+            ["iron-plate"] = make_recipe_proto({{
+              name = "iron-plate",
+              categories = {{ "smelting" }},
+              energy = 3.2,
+              ingredients = {{ {{ name = "iron-ore", amount = 1 }} }},
+              products = {{ {{ name = "iron-plate", amount = 1 }} }},
+            }}),
+            ["multi-cat-recipe"] = make_recipe_proto({{
+              name = "multi-cat-recipe",
+              categories = {{ "advanced-crafting", "hand-crafting" }},
+              energy = 0.5,
+              ingredients = {{ {{ name = "iron-plate", amount = 1 }} }},
+              products = {{ {{ name = "copper-plate", amount = 1 }} }},
+            }}),
           }},
           entity = {{}},
         }}
@@ -1418,3 +1444,165 @@ def test_lua_set_recipe_refunds_pickup_cleanup_rotate_research_mining_and_craft_
     assert result["tree_status"] == "completed"
     assert result["wood_total"] == 4
     assert result["total_flow_entries"] == 3  # 2 coal harvests + 1 tree wood harvest
+
+
+@pytest.mark.unit
+def test_lua_factorio_21_recipe_categories_ammo_inspect_take_guard_and_set_recipe_spill() -> None:
+    lua = _create_factorio_21_lua_harness()
+    result = lua.execute(
+        """
+        local spilled = {}
+        local char_inv = make_inv({ ["iron-ore"] = 4, ["iron-plate"] = 2 }, { ["iron-plate"] = 3 })
+        local turret_ammo = make_inv({ ["firearm-magazine"] = 10 })
+
+        local turret = {
+          valid = true,
+          unit_number = 401,
+          name = "gun-turret",
+          type = "ammo-turret",
+          position = { x = 1, y = 0 },
+          direction = defines.direction.north,
+          force = { name = "player" },
+          get_fuel_inventory = function() return nil end,
+          get_output_inventory = function() return nil end,
+          get_inventory = function(id)
+            if id == nil then error("get_inventory(nil)") end
+            if id == defines.inventory.turret_ammo then return turret_ammo end
+            return nil
+          end,
+          get_recipe = function() return nil end,
+        }
+
+        local assembler = {
+          valid = true,
+          unit_number = 402,
+          name = "assembling-machine-1",
+          type = "assembling-machine",
+          position = { x = 2, y = 0 },
+          direction = defines.direction.north,
+          prototype = { crafting_categories = { ["crafting"] = true, ["advanced-crafting"] = true } },
+          set_recipe = function(r)
+            -- Refund 5 iron-plate when char_inv only has room for 1 (cap 3, already has 2) -> spill 4
+            return { { name = "iron-plate", count = 5, quality = "normal" } }
+          end,
+          get_recipe = function() return { name = "dual-craft" } end,
+        }
+
+        local chest_inv = make_inv({ ["coal"] = 5 })
+        local chest = {
+          valid = true,
+          unit_number = 403,
+          name = "wooden-chest",
+          type = "container",
+          position = { x = 3, y = 0 },
+          direction = defines.direction.north,
+          force = { name = "player" },
+          get_fuel_inventory = function() return nil end,
+          get_output_inventory = function() return nil end,
+          get_inventory = function(id)
+            if id == defines.inventory.chest then return chest_inv end
+            return nil
+          end,
+        }
+
+        local all_ents = { turret, assembler, chest }
+        local surface = {
+          find_entities_filtered = function() return all_ents end,
+          spill_item_stack = function(opts)
+            spilled[#spilled + 1] = opts
+            return {}
+          end,
+        }
+
+        local force = {
+          name = "player",
+          recipes = {
+            ["dual-craft"] = { enabled = true },
+            ["iron-plate"] = { enabled = true },
+            ["multi-cat-recipe"] = { enabled = true },
+          },
+        }
+
+        local char = {
+          valid = true,
+          surface = surface,
+          force = force,
+          position = { x = 0, y = 0 },
+          reach_distance = 10,
+          prototype = { crafting_categories = { ["crafting"] = true, ["hand-crafting"] = true } },
+          can_reach_entity = function() return true end,
+          get_main_inventory = function() return char_inv end,
+          get_inventory = function(id)
+            if id == defines.inventory.character_main then return char_inv end
+            return nil
+          end,
+          get_craftable_count = function() return 1 end,
+          begin_crafting = function() return 0 end,
+        }
+
+        local agent = {
+          agent_id = "bot-1",
+          entity = char,
+          paused = false,
+          active_task = { kind = "idle", status = "idle" },
+          completed_tasks = {},
+          stats = { mined = 0, crafted = 0, placed = 0 },
+        }
+
+        -- 1. craft_item rejects smelting recipe cleanly using .categories (never indexing .category)
+        local _, smelt_err = actions.craft_item(agent, { recipe = "iron-plate", count = 1 })
+        -- 2. craft_item accepts multi-category recipe matching second category ("hand-crafting")
+        local multi_ok, multi_err = actions.craft_item(agent, { recipe = "multi-cat-recipe", count = 1 })
+        actions.cancel_active_task(agent, true)
+        -- 3. get_recipes works without indexing .category and filters across multi-category recipes
+        local all_rec = scan.get_recipes(agent, { limit = 20 })
+        local hand_rec = scan.get_recipes(agent, { category = "hand-crafting", limit = 20 })
+        -- 4. set_recipe rejects incompatible smelting recipe on assembling-machine-1 via .categories
+        local _, bad_rec_err = actions.set_recipe(agent, { unit_number = 402, recipe = "iron-plate" })
+        -- 5. set_recipe accepts compatible recipe and spills 4 overflow iron-plate when char_inv fills up
+        local ok_sr, sr_err = actions.set_recipe(agent, { unit_number = 402, recipe = "dual-craft" })
+        -- 6. inspect_entity includes ammo inventory for ammo-turret
+        local insp_turret, insp_err = scan.inspect_entity(agent, { unit_number = 401 })
+        -- 7. take_items guards invalid char_inv without throwing
+        char.get_main_inventory = function() return nil end
+        char.get_inventory = function() return nil end
+        local _, nil_inv_err = actions.take_items(agent, { unit_number = 403, item = "coal", count = 2 })
+
+        return {
+          smelt_code = smelt_err and smelt_err.code or "",
+          smelt_cat = smelt_err and smelt_err.details and smelt_err.details.category or "",
+          multi_err = multi_err,
+          multi_kind = multi_ok and multi_ok.kind or "",
+          all_rec_total = all_rec.total,
+          hand_rec_total = hand_rec.total,
+          hand_rec_first = hand_rec.recipes[1] and hand_rec.recipes[1].name or "",
+          bad_rec_code = bad_rec_err and bad_rec_err.code or "",
+          sr_err = sr_err,
+          sr_recipe = ok_sr and ok_sr.recipe or "",
+          char_plates_after_sr = char_inv.get_item_count("iron-plate"),
+          spilled_count = #spilled,
+          spilled_item = spilled[1] and spilled[1].stack and spilled[1].stack.name or "",
+          spilled_qty = spilled[1] and spilled[1].stack and spilled[1].stack.count or 0,
+          insp_err = insp_err,
+          turret_ammo_qty = insp_turret and insp_turret.inventories and insp_turret.inventories.ammo and insp_turret.inventories.ammo["firearm-magazine"] or -1,
+          nil_inv_code = nil_inv_err and nil_inv_err.code or "",
+        }
+        """
+    )
+    assert result["smelt_code"] == "CANNOT_HAND_CRAFT"
+    assert result["smelt_cat"] == "smelting"
+    assert result["multi_err"] is None
+    assert result["multi_kind"] == "crafting"
+    assert result["all_rec_total"] == 3
+    assert result["hand_rec_total"] == 1
+    assert result["hand_rec_first"] == "multi-cat-recipe"
+    assert result["bad_rec_code"] == "RECIPE_NOT_SUPPORTED"
+    assert result["sr_err"] is None
+    assert result["sr_recipe"] == "dual-craft"
+    assert result["char_plates_after_sr"] == 3  # 2 initial + 1 fit into cap=3
+    assert result["spilled_count"] == 1
+    assert result["spilled_item"] == "iron-plate"
+    assert result["spilled_qty"] == 4  # 5 returned - 1 inserted = 4 spilled
+    assert result["insp_err"] is None
+    assert result["turret_ammo_qty"] == 10
+    assert result["nil_inv_code"] == "INVENTORY_FULL"

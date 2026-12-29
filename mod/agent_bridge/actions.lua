@@ -571,13 +571,13 @@ function M.craft_item(agent, params)
     }
   end
 
-  local categories = char.prototype.crafting_categories or {}
-  local cat = recipe_proto.category or "crafting"
-  if not categories[cat] then
+  if not scan.entity_supports_recipe(char.prototype, recipe_proto) then
+    local cats = scan.get_recipe_categories(recipe_proto)
+    local cat = cats[1] or "crafting"
     return nil, {
       code = "CANNOT_HAND_CRAFT",
       message = "Recipe '" .. recipe_name .. "' (category '" .. cat .. "') cannot be hand-crafted",
-      details = { recipe = recipe_name, category = cat },
+      details = { recipe = recipe_name, category = cat, categories = cats },
       hint = "Craft this item inside an appropriate machine such as a furnace or assembling machine.",
     }
   end
@@ -1168,6 +1168,14 @@ function M.take_items(agent, params)
 
   local to_take = math.min(count, avail)
   local char_inv = get_char_inv(char)
+  if not char_inv or not char_inv.valid then
+    return nil, {
+      code = "INVENTORY_FULL",
+      message = "Character inventory is unavailable; could not take '" .. tostring(item) .. "'",
+      details = { item = item, requested = to_take },
+      hint = "Verify agent character state via get_state.",
+    }
+  end
   local added = char_inv.insert({ name = item, count = to_take })
   if added <= 0 then
     return nil, {
@@ -1186,6 +1194,33 @@ function M.take_items(agent, params)
     taken = added,
     remaining_in_target = src_inv.get_item_count(item),
   }, nil
+end
+
+local function return_or_spill_stack(char, char_inv, stack)
+  local want = stack.count or 0
+  if want <= 0 then
+    return
+  end
+  local inserted = 0
+  if char_inv and char_inv.valid then
+    inserted = char_inv.insert(stack)
+  end
+  local overflow = want - inserted
+  if overflow > 0 and char.surface and char.surface.spill_item_stack then
+    local spill_stack = { name = stack.name, count = overflow }
+    if stack.quality ~= nil then
+      spill_stack.quality = stack.quality
+    end
+    pcall(function()
+      char.surface.spill_item_stack({
+        position = char.position,
+        stack = spill_stack,
+        enable_looted = true,
+        force = char.force,
+        allow_belts = false,
+      })
+    end)
+  end
 end
 
 function M.set_recipe(agent, params)
@@ -1230,6 +1265,25 @@ function M.set_recipe(agent, params)
         hint = "Research the prerequisite technology first.",
       }
     end
+    local recipe_proto = prototypes.recipe[recipe_name]
+    if recipe_proto and target.prototype and target.prototype.crafting_categories then
+      if not scan.entity_supports_recipe(target.prototype, recipe_proto) then
+        local cats = scan.get_recipe_categories(recipe_proto)
+        local cat = cats[1] or "crafting"
+        return nil, {
+          code = "RECIPE_NOT_SUPPORTED",
+          message = "Entity '" .. target.name .. "' does not support recipe '" .. recipe_name .. "' (category '" .. cat .. "')",
+          details = {
+            unit_number = target.unit_number,
+            target_name = target.name,
+            recipe = recipe_name,
+            category = cat,
+            categories = cats,
+          },
+          hint = "Ensure the machine supports this recipe category (furnaces auto-select smelting recipes).",
+        }
+      end
+    end
   else
     recipe_name = nil
   end
@@ -1246,20 +1300,18 @@ function M.set_recipe(agent, params)
     }
   end
 
-  -- Return any spilled items from previous recipe to character inventory (Factorio 2.0/2.1 array + 1.1 dict fallback).
+  -- Return any spilled items from previous recipe to character inventory, spilling overflow on ground (Factorio 2.0/2.1 array + 1.1 dict fallback).
   if type(returned) == "table" then
     local char_inv = get_char_inv(char)
-    if char_inv and char_inv.valid then
-      for k, v in pairs(returned) do
-        if type(v) == "table" and type(v.name) == "string" and type(v.count) == "number" and v.count > 0 then
-          local stack = { name = v.name, count = v.count }
-          if v.quality ~= nil then
-            stack.quality = v.quality
-          end
-          char_inv.insert(stack)
-        elseif type(k) == "string" and type(v) == "number" and v > 0 then
-          char_inv.insert({ name = k, count = v })
+    for k, v in pairs(returned) do
+      if type(v) == "table" and type(v.name) == "string" and type(v.count) == "number" and v.count > 0 then
+        local stack = { name = v.name, count = v.count }
+        if v.quality ~= nil then
+          stack.quality = v.quality
         end
+        return_or_spill_stack(char, char_inv, stack)
+      elseif type(k) == "string" and type(v) == "number" and v > 0 then
+        return_or_spill_stack(char, char_inv, { name = k, count = v })
       end
     end
   end

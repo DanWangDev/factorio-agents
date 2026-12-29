@@ -1043,12 +1043,13 @@ class FactorioBroker:
         task_id: str,
         initial_data: dict[str, Any],
         *,
+        initial_tick: int,
         timeout_s: float,
     ) -> tuple[int, dict[str, Any]]:
         """Poll get_task_status asynchronously until terminal state, pause, or soft timeout."""
         pause_event = self._pause_events.setdefault(agent_id, asyncio.Event())
         deadline = time.monotonic() + timeout_s
-        latest_tick = self._last_tick
+        latest_tick = initial_tick
         latest_status = TaskStatusResult(
             task_id=task_id,
             kind=str(initial_data.get("kind") or action),
@@ -1261,6 +1262,7 @@ class FactorioBroker:
                 action,
                 str(resp.data["task_id"]),
                 resp.data,
+                initial_tick=resp.tick,
                 timeout_s=timeout_s,
             )
         elif spec is not None:

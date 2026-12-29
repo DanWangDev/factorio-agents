@@ -217,6 +217,30 @@ function M.get_ammo_inventory_safe(target)
   return M.get_inventory_safe(target, inv_defs.turret_ammo)
 end
 
+function M.get_recipe_categories(recipe_proto)
+  if not recipe_proto then
+    return { "crafting" }
+  end
+  local cats = recipe_proto.categories
+  if type(cats) == "table" and #cats > 0 then
+    return cats
+  end
+  return { "crafting" }
+end
+
+function M.entity_supports_recipe(entity_proto, recipe_proto)
+  local supported = entity_proto and entity_proto.crafting_categories
+  if type(supported) ~= "table" then
+    return false
+  end
+  for _, cat in ipairs(M.get_recipe_categories(recipe_proto)) do
+    if supported[cat] then
+      return true
+    end
+  end
+  return false
+end
+
 function M.resolve_entity(surface, char, params)
   if params.unit_number ~= nil then
     local target_unit = tonumber(params.unit_number)
@@ -543,6 +567,10 @@ function M.inspect_entity(agent, params)
   if chest_inv then
     inventories.chest = read_inv_map(chest_inv)
   end
+  local ammo_inv = M.get_ammo_inventory_safe(target)
+  if ammo_inv then
+    inventories.ammo = read_inv_map(ammo_inv)
+  end
 
   local recipe_name = nil
   local ok_rec, rec = pcall(function() return target.get_recipe() end)
@@ -687,10 +715,20 @@ function M.get_recipes(agent, params)
     local rec = force.recipes[rname]
     local proto = prototypes.recipe[rname]
     if rec and proto then
-      local cat = proto.category or "crafting"
+      local cats = M.get_recipe_categories(proto)
+      local cat = cats[1] or "crafting"
       local ok = true
-      if category_filter and cat ~= category_filter then
-        ok = false
+      if category_filter then
+        local cat_match = false
+        for _, c in ipairs(cats) do
+          if c == category_filter then
+            cat_match = true
+            break
+          end
+        end
+        if not cat_match then
+          ok = false
+        end
       end
       if ok and search and not string.find(string.lower(rname), search, 1, true) then
         ok = false
