@@ -1,4 +1,5 @@
 import type {
+  AgentActivityMetrics,
   AgentDirectiveSummary,
   AgentSummary,
   AgentTreeNode,
@@ -12,6 +13,8 @@ import type {
   HealthStatus,
   Position,
   ProductionSample,
+  ReservationArea,
+  ReservationRecord,
   TelemetrySnapshot,
 } from "../types/events";
 import { resolveAgentColor } from "../types/events";
@@ -41,6 +44,8 @@ export interface ReconstructedState {
   snapshot: TelemetrySnapshot | null;
   agentTree: AgentTreeNode[];
   trails: Record<string, Position[]>;
+  reservations: ReservationRecord[];
+  activityByAgent: Record<string, AgentActivityMetrics>;
   series: ProductionSample[];
   markers: DiscreteEventMarker[];
   anomalies: AnomalyItem[];
@@ -57,6 +62,7 @@ export function createEmptyTelemetrySnapshot(): TelemetrySnapshot {
     overlay_enabled: true,
     agents: [],
     landmarks: [],
+    reservations: [],
     production: {
       items_produced_total: {},
       items_consumed_total: {},
@@ -126,9 +132,54 @@ export function normalizeAgentSummary(raw: Partial<AgentSummary>, idx = 0): Agen
       crafted: raw.stats?.crafted ?? 0,
       placed: raw.stats?.placed ?? 0,
     },
+    owned_entities: typeof raw.owned_entities === "number" ? raw.owned_entities : 0,
     unacknowledged_directives: typeof raw.unacknowledged_directives === "number"
       ? raw.unacknowledged_directives
       : 0,
+  };
+}
+
+export function normalizeReservationRecord(raw: unknown): ReservationRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.reservation_id !== "string" || typeof obj.agent_id !== "string") {
+    return null;
+  }
+  let area: ReservationArea | null = null;
+  if (obj.area && typeof obj.area === "object" && !Array.isArray(obj.area)) {
+    const a = obj.area as Record<string, unknown>;
+    const lt = a.left_top as Record<string, unknown> | undefined;
+    const rb = a.right_bottom as Record<string, unknown> | undefined;
+    if (
+      lt &&
+      rb &&
+      typeof lt.x === "number" &&
+      typeof lt.y === "number" &&
+      typeof rb.x === "number" &&
+      typeof rb.y === "number"
+    ) {
+      area = {
+        left_top: { x: Math.min(lt.x, rb.x), y: Math.min(lt.y, rb.y) },
+        right_bottom: { x: Math.max(lt.x, rb.x), y: Math.max(lt.y, rb.y) },
+      };
+    }
+  }
+  return {
+    reservation_id: obj.reservation_id,
+    agent_id: obj.agent_id,
+    label: typeof obj.label === "string" && obj.label.length > 0 ? obj.label : "zone",
+    color: resolveAgentColor({
+      id: obj.agent_id,
+      color: typeof obj.color === "string" ? obj.color : null,
+    }),
+    area,
+    task_key: typeof obj.task_key === "string" && obj.task_key.length > 0 ? obj.task_key : null,
+    strict: Boolean(obj.strict),
+    ttl_s: typeof obj.ttl_s === "number" ? obj.ttl_s : 120,
+    created_ts_ms: typeof obj.created_ts_ms === "number" ? obj.created_ts_ms : 0,
+    expires_ts_ms: typeof obj.expires_ts_ms === "number" ? obj.expires_ts_ms : 0,
   };
 }
 
@@ -138,6 +189,14 @@ export function extractTelemetrySnapshot(payload: Record<string, unknown>, fallb
     normalizeAgentSummary((item ?? {}) as Partial<AgentSummary>, idx),
   );
   const rawLandmarks = Array.isArray(payload.landmarks) ? payload.landmarks : [];
+  const rawReservations = Array.isArray(payload.reservations) ? payload.reservations : [];
+  const reservations: ReservationRecord[] = [];
+  for (const item of rawReservations) {
+    const norm = normalizeReservationRecord(item);
+    if (norm) {
+      reservations.push(norm);
+    }
+  }
   const rawProd = (payload.production ?? {}) as Partial<TelemetrySnapshot["production"]>;
   const rawPower = (payload.power ?? {}) as Partial<TelemetrySnapshot["power"]>;
   const rawResearch = (payload.research ?? {}) as Partial<TelemetrySnapshot["research"]>;
@@ -149,6 +208,7 @@ export function extractTelemetrySnapshot(payload: Record<string, unknown>, fallb
     overlay_enabled: typeof payload.overlay_enabled === "boolean" ? payload.overlay_enabled : true,
     agents,
     landmarks: rawLandmarks as TelemetrySnapshot["landmarks"],
+    reservations,
     production: {
       items_produced_total: rawProd.items_produced_total ?? {},
       items_consumed_total: rawProd.items_consumed_total ?? {},
@@ -209,6 +269,12 @@ export function describeEvent(event: EventEnvelope): string {
       const kind = typeof payload.kind === "string" ? payload.kind : "landmark";
       const name = typeof payload.name === "string" ? payload.name : "";
       return name ? `${kind}: ${name}` : kind;
+    }
+    case "reservation": {
+      const action = typeof payload.action === "string" ? payload.action : "updated";
+      const resObj = payload.reservation as Record<string, unknown> | undefined;
+      const label = resObj && typeof resObj.label === "string" ? resObj.label : "";
+      return label ? `zone ${action}: ${label}` : `zone ${action}`;
     }
     case "telemetry":
       return `telemetry @ tick ${event.tick}`;
@@ -570,6 +636,8 @@ export function reconstructStateAtIndex(
       snapshot: null,
       agentTree: [],
       trails: {},
+      reservations: [],
+      activityByAgent: {},
       series: [],
       markers: timeline.markers,
       anomalies: [],
@@ -584,11 +652,12 @@ export function reconstructStateAtIndex(
   const cursorEvent = timeline.events[clampedIdx];
 
   const telPos = findLastLe(timeline.telemetryIndices, clampedIdx);
+  const snapEventIdx = telPos >= 0 ? timeline.telemetryIndices[telPos] : -1;
   let snapshot: TelemetrySnapshot | null = null;
   const trails: Record<string, Position[]> = {};
 
   if (telPos >= 0) {
-    const snapEvent = timeline.events[timeline.telemetryIndices[telPos]];
+    const snapEvent = timeline.events[snapEventIdx];
     snapshot = extractTelemetrySnapshot(snapEvent.payload, snapEvent.tick);
 
     const trailStartPos = Math.max(0, telPos - MAX_TRAIL_STEPS + 1);
@@ -625,9 +694,70 @@ export function reconstructStateAtIndex(
   const directivesByAgent: Record<string, AgentDirectiveSummary> = {};
   const latestThoughtByAgent: Record<string, string> = {};
   const anomalies: AnomalyItem[] = [];
+  const activityCounts: Record<string, { actions: number; errors: number }> = {};
+
+  const reservationMap = new Map<string, ReservationRecord>();
+  if (snapshot) {
+    for (const res of snapshot.reservations) {
+      reservationMap.set(res.reservation_id, res);
+    }
+  }
 
   const discretePos = findLastLe(timeline.discreteIndices, clampedIdx);
   const scanStart = Math.max(0, discretePos - 500);
+
+  // Accumulate per-agent action/error counts and replay reservation events cleanly.
+  for (let d = 0; d <= discretePos; d += 1) {
+    const evIdx = timeline.discreteIndices[d];
+    const ev = timeline.events[evIdx];
+    if (ev.agent_id && (ev.kind === "agent_action" || ev.kind === "error")) {
+      let counts = activityCounts[ev.agent_id];
+      if (!counts) {
+        counts = { actions: 0, errors: 0 };
+        activityCounts[ev.agent_id] = counts;
+      }
+      if (ev.kind === "agent_action") {
+        counts.actions += 1;
+      } else {
+        counts.errors += 1;
+      }
+    }
+
+    if (ev.kind === "reservation" && (snapEventIdx < 0 || evIdx > snapEventIdx)) {
+      const action = typeof ev.payload.action === "string" ? ev.payload.action : "";
+      if (action === "created" || action === "renewed") {
+        const norm = normalizeReservationRecord(ev.payload.reservation);
+        if (norm) {
+          reservationMap.set(norm.reservation_id, norm);
+        }
+      } else if (action === "released" || action === "expired") {
+        const rid =
+          typeof ev.payload.reservation_id === "string"
+            ? ev.payload.reservation_id
+            : (ev.payload.reservation &&
+                typeof (ev.payload.reservation as Record<string, unknown>).reservation_id === "string"
+                ? ((ev.payload.reservation as Record<string, unknown>).reservation_id as string)
+                : null);
+        if (rid) {
+          reservationMap.delete(rid);
+        }
+      }
+    }
+  }
+
+  const activityByAgent: Record<string, AgentActivityMetrics> = {};
+  for (const [aid, counts] of Object.entries(activityCounts)) {
+    const totalOps = counts.actions + counts.errors;
+    activityByAgent[aid] = {
+      actionCount: counts.actions,
+      errorCount: counts.errors,
+      errorRate: totalOps > 0 ? counts.errors / totalOps : 0,
+    };
+  }
+
+  const reservations = Array.from(reservationMap.values()).sort(
+    (a, b) => a.created_ts_ms - b.created_ts_ms || a.reservation_id.localeCompare(b.reservation_id),
+  );
 
   for (let d = scanStart; d <= discretePos; d += 1) {
     const ev = timeline.events[timeline.discreteIndices[d]];
@@ -704,6 +834,7 @@ export function reconstructStateAtIndex(
       ev.kind !== "agent_thought" &&
       ev.kind !== "control" &&
       ev.kind !== "map_landmark" &&
+      ev.kind !== "reservation" &&
       anomalies.length < 6
     ) {
       anomalies.push({
@@ -752,6 +883,8 @@ export function reconstructStateAtIndex(
     snapshot,
     agentTree,
     trails,
+    reservations,
+    activityByAgent,
     series,
     markers: timeline.markers,
     anomalies,

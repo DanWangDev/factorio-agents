@@ -180,6 +180,7 @@ export function App() {
             mode={stream.mode}
             agents={agents}
             landmarks={snapshot?.landmarks ?? []}
+            reservations={stream.state.reservations}
             trails={stream.state.trails}
             selectedAgentId={selectedAgentId}
             onSelectAgent={setSelectedAgentId}
@@ -212,6 +213,9 @@ export function App() {
             series={stream.state.series}
             power={snapshot?.power ?? null}
             agents={agents}
+            agentTree={stream.state.agentTree}
+            reservations={stream.state.reservations}
+            activityByAgent={stream.state.activityByAgent}
             selectedAgentId={selectedAgentId}
             onSelectAgent={setSelectedAgentId}
           />

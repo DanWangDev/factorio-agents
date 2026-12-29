@@ -11,7 +11,8 @@ export type KnownEventKind =
   | "agent_thought"
   | "control"
   | "error"
-  | "map_landmark";
+  | "map_landmark"
+  | "reservation";
 
 export type EventKind = KnownEventKind | (string & {});
 
@@ -86,7 +87,32 @@ export interface AgentSummary {
   inventory: Record<string, number>;
   crafting_queue: CraftingQueueItem[];
   stats: AgentStats;
+  owned_entities: number;
   unacknowledged_directives: number;
+}
+
+export interface ReservationArea {
+  left_top: Position;
+  right_bottom: Position;
+}
+
+export interface ReservationRecord {
+  reservation_id: string;
+  agent_id: string;
+  label: string;
+  color: string;
+  area: ReservationArea | null;
+  task_key: string | null;
+  strict: boolean;
+  ttl_s: number;
+  created_ts_ms: number;
+  expires_ts_ms: number;
+}
+
+export interface AgentActivityMetrics {
+  actionCount: number;
+  errorCount: number;
+  errorRate: number;
 }
 
 export interface Landmark {
@@ -134,6 +160,7 @@ export interface TelemetrySnapshot {
   overlay_enabled: boolean;
   agents: AgentSummary[];
   landmarks: Landmark[];
+  reservations: ReservationRecord[];
   production: ProductionStats;
   power: PowerStats;
   research: ResearchStats;

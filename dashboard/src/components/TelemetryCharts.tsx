@@ -1,6 +1,14 @@
 import { forwardRef, useMemo, useState } from "react";
 import { OKABE_ITO_PALETTE } from "../types/events";
-import type { AgentSummary, PowerStats, ProductionSample } from "../types/events";
+import type {
+  AgentActivityMetrics,
+  AgentSummary,
+  AgentTreeNode,
+  PowerStats,
+  ProductionSample,
+  ReservationRecord,
+} from "../types/events";
+import { AgentComparison } from "./AgentComparison";
 
 type AnalyticsTab = "telemetry" | "comparison";
 type RateMetric = "produced" | "consumed";
@@ -15,9 +23,13 @@ interface TelemetryChartsProps {
   series: ProductionSample[];
   power: PowerStats | null;
   agents: AgentSummary[];
+  agentTree?: AgentTreeNode[];
+  reservations?: ReservationRecord[];
+  activityByAgent?: Record<string, AgentActivityMetrics>;
   selectedAgentId: string | null;
   onSelectAgent: (agentId: string) => void;
   initialHiddenItems?: Record<string, boolean>;
+  initialTab?: AnalyticsTab;
 }
 
 const WINDOW_MS: Record<TimeWindow, number | null> = {
@@ -43,10 +55,21 @@ function formatJoules(joules: number): string {
 
 export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps>(
   function TelemetryCharts(
-    { series, power, agents, selectedAgentId, onSelectAgent, initialHiddenItems },
+    {
+      series,
+      power,
+      agents,
+      agentTree = [],
+      reservations = [],
+      activityByAgent = {},
+      selectedAgentId,
+      onSelectAgent,
+      initialHiddenItems,
+      initialTab = "telemetry",
+    },
     filterInputRef,
   ) {
-    const [activeTab, setActiveTab] = useState<AnalyticsTab>("telemetry");
+    const [activeTab, setActiveTab] = useState<AnalyticsTab>(initialTab);
     const [metric, setMetric] = useState<RateMetric>("produced");
     const [timeWindow, setTimeWindow] = useState<TimeWindow>("5m");
     const [itemFilter, setItemFilter] = useState("");
@@ -370,60 +393,14 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
             </div>
           </div>
         ) : (
-          <div className="comparison-placeholder" role="tabpanel" aria-label="Agent comparison">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span className="panel-title">Per-Agent Activity Summary</span>
-              <span className="badge">PR-6 Comparison &amp; Zone Reservations Dock</span>
-            </div>
-            {agents.length === 0 ? (
-              <div className="empty-state-box">
-                Spawn multiple agents to compare mining, crafting, and placement attribution.
-              </div>
-            ) : (
-              <table className="comparison-table mono">
-                <thead>
-                  <tr>
-                    <th>Agent</th>
-                    <th>Role</th>
-                    <th>Parent</th>
-                    <th>Mined</th>
-                    <th>Crafted</th>
-                    <th>Placed</th>
-                    <th>Task</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {agents.map((agent) => (
-                    <tr
-                      key={agent.id}
-                      className={selectedAgentId === agent.id ? "is-selected" : ""}
-                      onClick={() => onSelectAgent(agent.id)}
-                      style={{ cursor: "pointer" }}
-                    >
-                      <td>
-                        <span
-                          className="agent-swatch"
-                          style={{
-                            backgroundColor: agent.color,
-                            display: "inline-block",
-                            marginRight: "6px",
-                            verticalAlign: "middle",
-                          }}
-                        />
-                        {agent.id}
-                      </td>
-                      <td>{agent.role}</td>
-                      <td>{agent.parent_agent_id ?? "—"}</td>
-                      <td>{agent.stats.mined}</td>
-                      <td>{agent.stats.crafted}</td>
-                      <td>{agent.stats.placed}</td>
-                      <td>{agent.paused ? "paused" : agent.active_task.kind}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
+          <AgentComparison
+            agents={agents}
+            agentTree={agentTree}
+            reservations={reservations}
+            activityByAgent={activityByAgent}
+            selectedAgentId={selectedAgentId}
+            onSelectAgent={onSelectAgent}
+          />
         )}
       </section>
     );

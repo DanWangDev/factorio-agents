@@ -6,6 +6,7 @@ import type {
   DiscreteEventMarker,
   Landmark,
   Position,
+  ReservationRecord,
   RunIndex,
 } from "../types/events";
 
@@ -13,6 +14,7 @@ interface LiveMapCanvasProps {
   mode: DashboardMode;
   agents: AgentSummary[];
   landmarks: Landmark[];
+  reservations?: ReservationRecord[];
   trails: Record<string, Position[]>;
   selectedAgentId: string | null;
   onSelectAgent: (agentId: string | null) => void;
@@ -60,6 +62,8 @@ function markerKindClass(kind: string): string {
       return "kind-agent_action";
     case "map_landmark":
       return "kind-map_landmark";
+    case "reservation":
+      return "kind-reservation";
     default:
       return "kind-other";
   }
@@ -69,6 +73,7 @@ export function LiveMapCanvas({
   mode,
   agents,
   landmarks,
+  reservations = [],
   trails,
   selectedAgentId,
   onSelectAgent,
@@ -97,6 +102,7 @@ export function LiveMapCanvas({
   const [camera, setCamera] = useState<CameraState>(DEFAULT_CAMERA);
   const [lockSelected, setLockSelected] = useState(false);
   const [showDelegationLines, setShowDelegationLines] = useState(true);
+  const [showZones, setShowZones] = useState(true);
   const [hoverWorld, setHoverWorld] = useState<Position | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [viewportSize, setViewportSize] = useState({ width: 800, height: 420 });
@@ -146,6 +152,11 @@ export function LiveMapCanvas({
     for (const lm of landmarks) {
       points.push({ x: lm.x, y: lm.y });
     }
+    for (const res of reservations) {
+      if (res.area) {
+        points.push(res.area.left_top, res.area.right_bottom);
+      }
+    }
     if (points.length === 0) {
       const autoScale = Math.max(
         MIN_SCALE,
@@ -175,7 +186,7 @@ export function LiveMapCanvas({
       cy: (minY + maxY) / 2,
       scale: nextScale,
     });
-  }, [agents, landmarks, viewportSize.height, viewportSize.width]);
+  }, [agents, landmarks, reservations, viewportSize.height, viewportSize.width]);
 
   // Trigger Fit All when parent fires fitSignal (e.g., 'f' hotkey)
   useEffect(() => {
@@ -287,6 +298,52 @@ export function LiveMapCanvas({
     ctx.fillStyle = "rgba(232, 155, 45, 0.72)";
     ctx.font = '10px "JetBrains Mono", Consolas, monospace';
     ctx.fillText("(0,0)", origin.x + 6, origin.y - 4);
+
+    // Zone reservation rectangles (Y-down world coordinates)
+    if (showZones && reservations.length > 0) {
+      for (const res of reservations) {
+        if (!res.area) continue;
+        const lt = worldToScreen(res.area.left_top.x, res.area.left_top.y, camera);
+        const rb = worldToScreen(res.area.right_bottom.x, res.area.right_bottom.y, camera);
+        const rectW = rb.x - lt.x;
+        const rectH = rb.y - lt.y;
+        if (rb.x < -20 || lt.x > width + 20 || rb.y < -20 || lt.y > height + 20) {
+          continue;
+        }
+
+        const isSelectedOwner = selectedAgentId === res.agent_id;
+        ctx.save();
+        ctx.fillStyle = res.color;
+        ctx.globalAlpha = isSelectedOwner ? 0.18 : 0.11;
+        ctx.fillRect(lt.x, lt.y, rectW, rectH);
+
+        ctx.globalAlpha = isSelectedOwner ? 0.95 : 0.8;
+        ctx.strokeStyle = res.color;
+        ctx.lineWidth = res.strict ? 2 : 1.5;
+        if (!res.strict) {
+          ctx.setLineDash([6, 4]);
+        }
+        ctx.strokeRect(lt.x, lt.y, rectW, rectH);
+        ctx.setLineDash([]);
+
+        const tagLabel = res.strict
+          ? `[LOCK] ${res.agent_id}: ${res.label}`
+          : `${res.agent_id}: ${res.label}`;
+        ctx.font = '600 10px "JetBrains Mono", Consolas, monospace';
+        const labelW = ctx.measureText(tagLabel).width + 8;
+        const labelH = 15;
+        const lx = Math.round(lt.x + 3);
+        const ly = Math.round(lt.y + 3);
+
+        ctx.globalAlpha = 0.85;
+        ctx.fillStyle = "#141619";
+        ctx.fillRect(lx, ly, labelW, labelH);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = res.color;
+        ctx.fillText(tagLabel, lx + 4, ly + 11);
+        ctx.restore();
+      }
+    }
 
     // Spatial landmarks (resource patches & placed entities)
     for (const lm of landmarks) {
@@ -481,9 +538,11 @@ export function LiveMapCanvas({
     agents,
     camera,
     landmarks,
+    reservations,
     screenToWorld,
     selectedAgentId,
     showDelegationLines,
+    showZones,
     trails,
     viewportSize,
     worldToScreen,
@@ -630,6 +689,15 @@ export function LiveMapCanvas({
               title="Show dashed parent-to-subagent delegation lines"
             >
               Delegation Lines
+            </button>
+            <button
+              type="button"
+              className={showZones ? "btn-active" : ""}
+              aria-pressed={showZones}
+              onClick={() => setShowZones((v) => !v)}
+              title="Show active multi-agent zone reservation rectangles"
+            >
+              Zones ({reservations.filter((r) => r.area !== null).length})
             </button>
           </div>
 
