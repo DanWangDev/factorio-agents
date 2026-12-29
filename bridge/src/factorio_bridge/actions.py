@@ -156,9 +156,9 @@ class InsertItemsParams(TargetEntityParams):
 class TakeItemsParams(TargetEntityParams):
     item: str = Field(min_length=1, description="Item prototype name to withdraw.")
     count: int = Field(default=50, ge=1, le=10000, description="Max items to withdraw.")
-    inventory: Literal["auto", "output", "fuel", "input", "chest"] = Field(
+    inventory: Literal["auto", "output", "fuel", "input", "chest", "ammo"] = Field(
         default="auto",
-        description="Source inventory slot kind ('auto' checks output, chest, fuel, then input).",
+        description="Source inventory slot kind ('auto' checks output, chest, fuel, input, then ammo).",
     )
 
 

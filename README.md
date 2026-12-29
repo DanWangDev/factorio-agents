@@ -110,9 +110,9 @@ Delivery is organized into six phased pull requests (`PR-1` through `PR-6`) trac
 | Unit | Scope | Dependencies | Status |
 | :--- | :--- | :--- | :--- |
 | `PR-1` | Docker Factorio `2.1.28` base-game server, `server/entrypoint.sh`, deterministic seed, stdlib RCON probe, reset and dev CLI, unit tests | None | Complete |
-| `PR-2` | Companion Lua mod core (`mod/agent_bridge/`), native `LuaRendering` and `LuaGui` overlay, FastAPI broker, WebSocket bus, JSONL `RunLogger`, paged replay API, sample fixture | `PR-1` | Planned |
-| `PR-3` | Hybrid fair-play character actions (`move_to`, tick-timed `mine_nearest`, `craft_item`, `place_entity`), wide map scans, single-source Pydantic action registry, smelting bot verifier | `PR-2` | Planned |
-| `PR-4` | Async and sync Python SDK (`sdk.py`), HTTP-only `FastMCP` server (`mcp_server.py`), `examples/hello_bot.py`, MCP client docs, optional real-LLM smoke runner | `PR-3` | Planned |
+| `PR-2` | Companion Lua mod core (`mod/agent_bridge/`), native `LuaRendering` and `LuaGui` overlay, FastAPI broker, WebSocket bus, JSONL `RunLogger`, paged replay API, sample fixture | `PR-1` | Complete |
+| `PR-3` | Hybrid fair-play character actions (`move_to`, tick-timed `mine_nearest`, `craft_item`, `place_entity`), wide map scans, single-source Pydantic action registry, smelting bot verifier | `PR-2` | Complete |
+| `PR-4` | Async and sync Python SDK (`sdk.py`), HTTP-only `FastMCP` server (`mcp_server.py`), `examples/hello_bot.py`, MCP client docs, optional real-LLM smoke runner | `PR-3` | In progress |
 | `PR-5` | TypeScript Vite browser observability dashboard (`dashboard/`), Factorio Industrial Dark layout, `LiveMapCanvas`, `TelemetryCharts`, `AgentRoster`, Live vs. Replay mode isolation | `PR-2` | Planned |
 | `PR-6` | Multi-agent coordination (`say`, chart tags, zone reservations with 120s TTL), per-agent comparison panel, 2-agent iron and copper verifier, full replay tutorial | `PR-4`, `PR-5` | Planned |
 
@@ -123,6 +123,8 @@ Delivery is organized into six phased pull requests (`PR-1` through `PR-6`) trac
 | Document | Type | Description |
 | :--- | :--- | :--- |
 | [docs/setup-server.md](docs/setup-server.md) | How-to | Boot the Docker base-game server, probe RCON, reset the save, and join from desktop Factorio. |
+| [docs/mcp-usage.md](docs/mcp-usage.md) | How-to | Configure `factorio-mcp` for Claude Desktop, Cursor, Gemini CLI, and streamable HTTP, plus `factorio://guide`. |
+| [docs/reference.md](docs/reference.md) | Reference | REST API endpoints, `WS /ws/events` contract, MCP tool catalog, and structured error codes. |
 | [docs/investigation.md](docs/investigation.md) | Explanation | Factorio 2.0 Lua API channels, native overlay mechanics, `LuaFlowStatistics` telemetry, and 2.0 engine gotchas. |
 | [docs/plan.md](docs/plan.md) | Reference | Locked decisions, core data shapes, REST and WebSocket contract, UI spec, and `PR-1` through `PR-6` checklists. |
 | [docs/test-plan.md](docs/test-plan.md) | Reference | Unit, live, performance, and optional LLM smoke test matrix across every delivery unit. |
@@ -141,6 +143,7 @@ All locked architectural decisions are indexed in [docs/adr/README.md](docs/adr/
 | [0003](docs/adr/0003-hybrid-fair-play-and-async-tick-contract.md) | Hybrid fair-play character rules and async tick contract | Accepted |
 | [0004](docs/adr/0004-native-overlay-and-browser-observability.md) | Native Factorio overlay and TypeScript Vite browser observability | Accepted |
 | [0005](docs/adr/0005-release-please-and-isolated-agent-workflow.md) | Release Please automation and isolated three-agent workflow | Accepted |
+| [0006](docs/adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md) | Tiered control frequency and policy-agnostic broker | Accepted |
 
 ## Development workflow
 

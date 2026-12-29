@@ -13,7 +13,7 @@ dependencies = [
     "pydantic>=2.10",
     "httpx>=0.27",
     "websockets>=13",
-    "mcp>=1.0",
+    "mcp>=1.2,<2",
 ]
 
 [project.optional-dependencies]
@@ -22,9 +22,15 @@ dev = [
     "pytest-asyncio>=0.24",
     "pyyaml>=6",
 ]
+llm = [
+    "openai>=1.50",
+    "anthropic>=0.40",
+    "google-genai>=1.0",
+]
 
 [project.scripts]
 factorio-bridge = "factorio_bridge.app:main"
+factorio-mcp = "factorio_bridge.mcp_server:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -317,6 +317,12 @@ function M.cancel_active_task(agent, record_cancelled)
   }
 end
 
+local NATURAL_MINABLE_TYPES = {
+  resource = true,
+  tree = true,
+  ["simple-entity"] = true,
+}
+
 local function find_nearest_minable(char, params)
   local surface = char.surface
   local radius = math.min(32, math.max(1, tonumber(params.radius) or 10))
@@ -324,11 +330,13 @@ local function find_nearest_minable(char, params)
     position = char.position,
     radius = radius,
   }
+  local explicit_name = false
   if type(params.resource) == "string" and params.resource ~= "" then
     filter.type = "resource"
     filter.name = params.resource
   elseif type(params.name) == "string" and params.name ~= "" then
     filter.name = params.name
+    explicit_name = true
   else
     filter.type = "resource"
   end
@@ -336,22 +344,42 @@ local function find_nearest_minable(char, params)
   local candidates = surface.find_entities_filtered(filter)
   local best = nil
   local best_dist = math.huge
+  local non_natural = nil
+  local non_natural_dist = math.huge
   for _, ent in ipairs(candidates) do
     if ent and ent.valid and ent ~= char and ent.minable then
       local d = distance_2d(char.position, ent.position)
-      if d < best_dist then
-        best_dist = d
-        best = ent
+      if NATURAL_MINABLE_TYPES[ent.type] then
+        if d < best_dist then
+          best_dist = d
+          best = ent
+        end
+      elseif explicit_name and d < non_natural_dist then
+        non_natural_dist = d
+        non_natural = ent
       end
     end
   end
-  return best, best_dist
+  return best, best_dist, non_natural
 end
 
 function M.mine_nearest(agent, params)
   local char = agent.entity
   local count = math.min(100, math.max(1, math.floor(tonumber(params.count) or 1)))
-  local target, dist = find_nearest_minable(char, params)
+  local target, dist, non_natural = find_nearest_minable(char, params)
+
+  if not target and non_natural then
+    return nil, {
+      code = "INVALID_TARGET",
+      message = "Cannot mine non-natural entity '" .. non_natural.name .. "' (type '" .. tostring(non_natural.type) .. "') via mine_nearest",
+      details = {
+        name = non_natural.name,
+        type = non_natural.type,
+        unit_number = non_natural.unit_number,
+      },
+      hint = "Use pick_up_entity to deconstruct player or agent-built buildings; mine_nearest only harvests natural resources, trees, and rocks.",
+    }
+  end
 
   if not target then
     local wanted = params.resource or params.name or "resource"
@@ -360,6 +388,15 @@ function M.mine_nearest(agent, params)
       message = "No minable '" .. tostring(wanted) .. "' found within radius " .. tostring(params.radius or 10),
       details = { resource = params.resource, name = params.name, radius = params.radius or 10 },
       hint = "Call scan_resources to locate a patch and move_to its nearest_tile first.",
+    }
+  end
+
+  if not NATURAL_MINABLE_TYPES[target.type] then
+    return nil, {
+      code = "INVALID_TARGET",
+      message = "Cannot mine non-natural entity '" .. target.name .. "' (type '" .. tostring(target.type) .. "') via mine_nearest",
+      details = { name = target.name, type = target.type, unit_number = target.unit_number },
+      hint = "Use pick_up_entity to deconstruct player or agent-built buildings; mine_nearest only harvests natural resources, trees, and rocks.",
     }
   end
 
@@ -1089,9 +1126,11 @@ local function resolve_inventory_for_take(target, inv_kind, item)
     return scan.get_input_inventory(target)
   elseif inv_kind == "chest" then
     return scan.get_chest_inventory_safe(target)
+  elseif inv_kind == "ammo" then
+    return scan.get_ammo_inventory_safe(target)
   end
 
-  -- Auto: densely collect non-nil valid inventories in priority order (output, chest, fuel, input).
+  -- Auto: densely collect non-nil valid inventories in priority order (output, chest, fuel, input, ammo).
   local candidates = {}
   local function add_candidate(inv)
     if inv and inv.valid then
@@ -1102,6 +1141,7 @@ local function resolve_inventory_for_take(target, inv_kind, item)
   add_candidate(scan.get_chest_inventory_safe(target))
   add_candidate(scan.get_fuel_inventory_safe(target))
   add_candidate(scan.get_input_inventory(target))
+  add_candidate(scan.get_ammo_inventory_safe(target))
 
   for _, inv in ipairs(candidates) do
     if inv.get_item_count(item) > 0 then

@@ -823,12 +823,29 @@ class FactorioBroker:
                 pass
         return [self._annotate_agent(a) for a in self._agents.values()]
 
+    async def get_telemetry(self, *, fresh: bool = False) -> TelemetrySnapshot:
+        """Return latest cached telemetry snapshot, or fetch one on demand over RCON."""
+        if not fresh and self._last_telemetry is not None:
+            for agent in self._last_telemetry.agents:
+                self._annotate_agent(agent)
+            return self._last_telemetry
+        resp = await self._rpc_or_raise("get_telemetry", priority=PRIORITY_TELEMETRY)
+        snap = TelemetrySnapshot.model_validate(resp.data if isinstance(resp.data, dict) else {})
+        snap.ups = self._last_ups
+        for agent in snap.agents:
+            self._annotate_agent(agent)
+        self._last_telemetry = snap
+        self._last_tick = max(self._last_tick, snap.tick)
+        self._overlay_enabled = snap.overlay_enabled
+        return snap
+
     async def spawn_agent(
         self,
         agent_id: str,
         *,
         parent_agent_id: str | None = None,
         role: str = "engineer",
+        color: str | None = None,
         starter_kit: str = "freeplay",
         position: Position | None = None,
         force: str = "player",
@@ -840,6 +857,8 @@ class FactorioBroker:
         }
         if parent_agent_id is not None:
             params["parent_agent_id"] = parent_agent_id
+        if color is not None:
+            params["color"] = color
         if position is not None:
             params["position"] = {"x": position.x, "y": position.y}
         resp = await self._rpc_or_raise(

@@ -1,0 +1,2211 @@
+"""HTTP-only async and sync Python SDKs for the Factorio 2.1 FastAPI bridge broker.
+
+This module communicates exclusively over HTTP REST and WebSockets (`WS /ws/events`)
+with the single-writer FastAPI broker (see ADR-0001 and ADR-0004). It never opens a
+direct RCON socket to Factorio.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import AsyncIterator, Callable
+from typing import Any, Literal
+from urllib.parse import quote, urlparse, urlunparse
+
+import httpx
+import websockets
+from websockets.exceptions import WebSocketException
+
+from factorio_bridge.actions import Direction
+from factorio_bridge.models import Position
+
+DEFAULT_BROKER_URL = "http://127.0.0.1:8000"
+BROKER_UNREACHABLE_HINT = (
+    "Start the stack with python scripts/dev.py up and ensure the FastAPI broker is running."
+)
+
+TakeInventoryKind = Literal["auto", "output", "fuel", "input", "chest", "ammo"]
+InsertInventoryKind = Literal["auto", "fuel", "input", "chest", "ammo"]
+
+
+class FactorioApiError(Exception):
+    """Structured error returned by the Factorio bridge broker or HTTP transport."""
+
+    def __init__(
+        self,
+        *,
+        status_code: int,
+        code: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+        hint: str = "",
+    ) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.details: dict[str, Any] = details if isinstance(details, dict) else {}
+        self.hint = hint
+
+    def to_error_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "code": self.code,
+            "message": self.message,
+        }
+        if self.details:
+            payload["details"] = self.details
+        if self.hint:
+            payload["hint"] = self.hint
+        return payload
+
+    def to_response_dict(self) -> dict[str, Any]:
+        return {"ok": False, "error": self.to_error_dict()}
+
+
+def _normalize_base_url(base_url: str | None) -> str:
+    raw = (base_url or os.environ.get("FACTORIO_BROKER_URL") or DEFAULT_BROKER_URL).strip()
+    return raw.rstrip("/")
+
+
+def _http_to_ws_url(base_url: str, path: str = "/ws/events") -> str:
+    parsed = urlparse(base_url)
+    scheme = "wss" if parsed.scheme == "https" else "ws"
+    base_path = parsed.path.rstrip("/")
+    return urlunparse((scheme, parsed.netloc, f"{base_path}{path}", "", "", ""))
+
+
+def _broker_unreachable_error(base_url: str, exc: Exception) -> FactorioApiError:
+    return FactorioApiError(
+        status_code=503,
+        code="BROKER_UNREACHABLE",
+        message=f"Cannot reach Factorio broker at {base_url}: {exc}",
+        details={"broker_url": base_url},
+        hint=BROKER_UNREACHABLE_HINT,
+    )
+
+
+def _broker_timeout_error(base_url: str, exc: Exception) -> FactorioApiError:
+    return FactorioApiError(
+        status_code=504,
+        code="BROKER_TIMEOUT",
+        message=f"Request to Factorio broker at {base_url} timed out: {exc}",
+        details={"broker_url": base_url},
+        hint="Increase timeout_s or poll get_task_status asynchronously.",
+    )
+
+
+def _parse_error_response(response: httpx.Response) -> FactorioApiError:
+    status = response.status_code
+    try:
+        body = response.json()
+    except ValueError:
+        text = response.text.strip() or response.reason_phrase or f"HTTP {status}"
+        return FactorioApiError(
+            status_code=status,
+            code=f"HTTP_{status}",
+            message=text,
+            hint="Inspect FastAPI broker logs for details.",
+        )
+
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict) and err.get("code"):
+            return FactorioApiError(
+                status_code=status,
+                code=str(err["code"]),
+                message=str(err.get("message") or f"HTTP {status}"),
+                details=err.get("details") if isinstance(err.get("details"), dict) else {},
+                hint=str(err.get("hint") or ""),
+            )
+        detail = body.get("detail")
+        if isinstance(detail, dict) and detail.get("code"):
+            return FactorioApiError(
+                status_code=status,
+                code=str(detail["code"]),
+                message=str(detail.get("message") or f"HTTP {status}"),
+                details=detail.get("details") if isinstance(detail.get("details"), dict) else {},
+                hint=str(detail.get("hint") or ""),
+            )
+        if isinstance(detail, list) and detail:
+            first = detail[0] if isinstance(detail[0], dict) else {}
+            loc = ".".join(str(p) for p in first.get("loc", ()))
+            msg = str(first.get("msg") or "Validation error")
+            return FactorioApiError(
+                status_code=status,
+                code="INVALID_PARAMS",
+                message=f"{loc}: {msg}" if loc else msg,
+                details={"errors": detail},
+                hint="Check request parameters against the broker API schema.",
+            )
+        if isinstance(detail, str):
+            return FactorioApiError(
+                status_code=status,
+                code=f"HTTP_{status}",
+                message=detail,
+            )
+
+    return FactorioApiError(
+        status_code=status,
+        code=f"HTTP_{status}",
+        message=f"Broker returned HTTP {status}",
+    )
+
+
+def _quote_segment(value: str, *, name: str = "path segment") -> str:
+    """Validate and percent-encode a single URL path segment."""
+    if not isinstance(value, str) or not value.strip() or value in (".", ".."):
+        raise FactorioApiError(
+            status_code=400,
+            code="INVALID_PARAMS",
+            message=f"{name} must be a non-empty path segment.",
+            details={"field": name},
+            hint=f"Provide a valid {name}.",
+        )
+    return quote(value, safe="")
+
+
+def _strip_none(mapping: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in mapping.items() if value is not None}
+
+
+def _compute_action_timeout(default_timeout_s: float, params: dict[str, Any] | None) -> float:
+    if not params:
+        return default_timeout_s
+    if params.get("await_completion", True):
+        raw_t = params.get("timeout_s")
+        if isinstance(raw_t, (int, float)):
+            return max(default_timeout_s, float(raw_t) + 10.0)
+    return default_timeout_s
+
+
+def _build_spawn_payload(
+    agent_id: str,
+    *,
+    parent_agent_id: str | None = None,
+    role: str = "engineer",
+    color: str | None = None,
+    starter_kit: Literal["freeplay", "empty"] = "freeplay",
+    position: dict[str, float] | Position | None = None,
+    force: str = "player",
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "agent_id": agent_id,
+        "role": role,
+        "starter_kit": starter_kit,
+        "force": force,
+    }
+    if parent_agent_id is not None:
+        payload["parent_agent_id"] = parent_agent_id
+    if color is not None:
+        payload["color"] = color
+    if position is not None:
+        if isinstance(position, Position):
+            payload["position"] = {"x": position.x, "y": position.y}
+        else:
+            payload["position"] = {"x": float(position["x"]), "y": float(position["y"])}
+    return payload
+
+
+class AgentHandle:
+    """Async handle bound to a single spawned Factorio agent."""
+
+    def __init__(
+        self,
+        client: FactorioAgentClient,
+        agent_id: str,
+        *,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
+        self.client = client
+        self.agent_id = agent_id
+        self.summary = summary
+
+    async def get_state(self) -> dict[str, Any]:
+        return await self.client.get_state(self.agent_id)
+
+    async def remove(self) -> dict[str, Any]:
+        return await self.client.remove_agent(self.agent_id)
+
+    async def pause(self) -> dict[str, Any]:
+        return await self.client.pause_agent(self.agent_id)
+
+    async def resume(self) -> dict[str, Any]:
+        return await self.client.resume_agent(self.agent_id)
+
+    async def send_directive(self, text: str, *, pause: bool = False) -> dict[str, Any]:
+        return await self.client.send_directive(self.agent_id, text, pause=pause)
+
+    async def acknowledge_directive(
+        self,
+        directive_id: str,
+        *,
+        status: Literal["acknowledged", "failed"] = "acknowledged",
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.acknowledge_directive(
+            self.agent_id,
+            directive_id,
+            status=status,
+            note=note,
+        )
+
+    async def set_thought(self, thought: str) -> dict[str, Any]:
+        return await self.client.set_thought(self.agent_id, thought)
+
+    async def call_action(
+        self,
+        action: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.call_action(self.agent_id, action, params)
+
+    async def move_to(
+        self,
+        x: float,
+        y: float,
+        *,
+        radius: float = 1.0,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.move_to(
+            self.agent_id,
+            x,
+            y,
+            radius=radius,
+            await_completion=await_completion,
+            timeout_s=timeout_s,
+            thought=thought,
+        )
+
+    async def mine_nearest(
+        self,
+        *,
+        resource: str | None = None,
+        name: str | None = None,
+        count: int = 1,
+        radius: float = 10.0,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.mine_nearest(
+            self.agent_id,
+            resource=resource,
+            name=name,
+            count=count,
+            radius=radius,
+            await_completion=await_completion,
+            timeout_s=timeout_s,
+            thought=thought,
+        )
+
+    async def craft_item(
+        self,
+        recipe: str,
+        *,
+        count: int = 1,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.craft_item(
+            self.agent_id,
+            recipe,
+            count=count,
+            await_completion=await_completion,
+            timeout_s=timeout_s,
+            thought=thought,
+        )
+
+    async def place_entity(
+        self,
+        name: str,
+        x: float,
+        y: float,
+        *,
+        direction: Direction = "north",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.place_entity(
+            self.agent_id,
+            name,
+            x,
+            y,
+            direction=direction,
+            thought=thought,
+        )
+
+    async def rotate_entity(
+        self,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        direction: Direction | None = None,
+        reverse: bool = False,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.rotate_entity(
+            self.agent_id,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            direction=direction,
+            reverse=reverse,
+            thought=thought,
+        )
+
+    async def pick_up_entity(
+        self,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.pick_up_entity(
+            self.agent_id,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
+    async def insert_items(
+        self,
+        item: str,
+        *,
+        count: int = 1,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        inventory: InsertInventoryKind = "auto",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.insert_items(
+            self.agent_id,
+            item,
+            count=count,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            inventory=inventory,
+            thought=thought,
+        )
+
+    async def take_items(
+        self,
+        item: str,
+        *,
+        count: int = 50,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        inventory: TakeInventoryKind = "auto",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.take_items(
+            self.agent_id,
+            item,
+            count=count,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            inventory=inventory,
+            thought=thought,
+        )
+
+    async def set_recipe(
+        self,
+        *,
+        recipe: str | None = None,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.set_recipe(
+            self.agent_id,
+            recipe=recipe,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
+    async def set_research(
+        self,
+        technology: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.set_research(self.agent_id, technology, thought=thought)
+
+    async def cancel_task(self, *, thought: str | None = None) -> dict[str, Any]:
+        return await self.client.cancel_task(self.agent_id, thought=thought)
+
+    async def get_task_status(
+        self,
+        *,
+        task_id: str | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.get_task_status(
+            self.agent_id,
+            task_id=task_id,
+            thought=thought,
+        )
+
+    async def wait_ticks(
+        self,
+        *,
+        ticks: int = 60,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.wait_ticks(
+            self.agent_id,
+            ticks=ticks,
+            await_completion=await_completion,
+            timeout_s=timeout_s,
+            thought=thought,
+        )
+
+    async def scan_resources(
+        self,
+        *,
+        radius: float = 48.0,
+        resource: str | None = None,
+        limit: int = 10,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.scan_resources(
+            self.agent_id,
+            radius=radius,
+            resource=resource,
+            limit=limit,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
+    find_resources = scan_resources
+
+    async def scan_entities(
+        self,
+        *,
+        radius: float = 32.0,
+        name: str | None = None,
+        type: str | None = None,
+        force: str | None = None,
+        limit: int = 25,
+        offset: int = 0,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.scan_entities(
+            self.agent_id,
+            radius=radius,
+            name=name,
+            type=type,
+            force=force,
+            limit=limit,
+            offset=offset,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
+    async def inspect_entity(
+        self,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.inspect_entity(
+            self.agent_id,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
+    async def check_placement(
+        self,
+        name: str,
+        x: float,
+        y: float,
+        *,
+        direction: Direction = "north",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.check_placement(
+            self.agent_id,
+            name,
+            x,
+            y,
+            direction=direction,
+            thought=thought,
+        )
+
+    async def get_recipes(
+        self,
+        *,
+        category: str | None = None,
+        craftable_only: bool = False,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.get_recipes(
+            self.agent_id,
+            category=category,
+            craftable_only=craftable_only,
+            search=search,
+            limit=limit,
+            offset=offset,
+            thought=thought,
+        )
+
+    async def get_technologies(
+        self,
+        *,
+        researchable_only: bool = True,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.get_technologies(
+            self.agent_id,
+            researchable_only=researchable_only,
+            search=search,
+            limit=limit,
+            offset=offset,
+            thought=thought,
+        )
+
+
+class FactorioAgentClient:
+    """Async HTTP-only client for the Factorio FastAPI bridge broker."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        *,
+        timeout_s: float = 30.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.base_url = _normalize_base_url(base_url)
+        self._timeout_s = timeout_s
+        self._owns_client = client is None
+        self._client = (
+            client
+            if client is not None
+            else httpx.AsyncClient(
+                base_url=self.base_url,
+                timeout=timeout_s,
+                transport=transport,
+            )
+        )
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def __aenter__(self) -> FactorioAgentClient:
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        await self.aclose()
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> Any:
+        request_kwargs: dict[str, Any] = {
+            "json": json_body,
+            "params": params,
+        }
+        if timeout_s is not None:
+            request_kwargs["timeout"] = timeout_s
+        try:
+            response = await self._client.request(method, path, **request_kwargs)
+        except (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+        ) as exc:
+            raise _broker_unreachable_error(self.base_url, exc) from exc
+        except httpx.TimeoutException as exc:
+            raise _broker_timeout_error(self.base_url, exc) from exc
+        except httpx.HTTPError as exc:
+            raise _broker_unreachable_error(self.base_url, exc) from exc
+
+        if response.status_code >= 400:
+            raise _parse_error_response(response)
+        return response.json()
+
+    def agent(self, agent_id: str) -> AgentHandle:
+        """Return a scoped handle for an existing agent without making an HTTP call."""
+        return AgentHandle(self, agent_id)
+
+    async def get_health(self) -> dict[str, Any]:
+        return await self._request("GET", "/api/health")
+
+    async def get_telemetry(self, *, fresh: bool = False) -> dict[str, Any]:
+        return await self._request("GET", "/api/telemetry", params={"fresh": str(fresh).lower()})
+
+    async def reset_world(self) -> dict[str, Any]:
+        return await self._request("POST", "/api/reset")
+
+    async def toggle_overlay(self, enabled: bool) -> dict[str, Any]:
+        return await self._request("POST", "/api/overlay", json_body={"enabled": enabled})
+
+    async def list_agents(self) -> list[dict[str, Any]]:
+        return await self._request("GET", "/api/agents")
+
+    async def spawn_agent(
+        self,
+        agent_id: str,
+        *,
+        parent_agent_id: str | None = None,
+        role: str = "engineer",
+        color: str | None = None,
+        starter_kit: Literal["freeplay", "empty"] = "freeplay",
+        position: dict[str, float] | Position | None = None,
+        force: str = "player",
+    ) -> AgentHandle:
+        payload = _build_spawn_payload(
+            agent_id,
+            parent_agent_id=parent_agent_id,
+            role=role,
+            color=color,
+            starter_kit=starter_kit,
+            position=position,
+            force=force,
+        )
+        summary = await self._request("POST", "/api/agents", json_body=payload)
+        return AgentHandle(self, agent_id, summary=summary)
+
+    async def remove_agent(self, agent_id: str) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        return await self._request("DELETE", f"/api/agents/{aid}")
+
+    despawn_agent = remove_agent
+
+    async def get_state(self, agent_id: str) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        return await self._request("GET", f"/api/agents/{aid}/state")
+
+    async def pause_agent(self, agent_id: str) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        return await self._request("POST", f"/api/agents/{aid}/pause")
+
+    async def resume_agent(self, agent_id: str) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        return await self._request("POST", f"/api/agents/{aid}/resume")
+
+    async def send_directive(
+        self,
+        agent_id: str,
+        text: str,
+        *,
+        pause: bool = False,
+    ) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        return await self._request(
+            "POST",
+            f"/api/agents/{aid}/directive",
+            json_body={"text": text, "pause": pause},
+        )
+
+    async def acknowledge_directive(
+        self,
+        agent_id: str,
+        directive_id: str,
+        *,
+        status: Literal["acknowledged", "failed"] = "acknowledged",
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        did = _quote_segment(directive_id, name="directive_id")
+        body: dict[str, Any] = {"status": status}
+        if note is not None:
+            body["note"] = note
+        return await self._request(
+            "POST",
+            f"/api/agents/{aid}/directives/{did}/ack",
+            json_body=body,
+        )
+
+    async def set_thought(self, agent_id: str, thought: str) -> dict[str, Any]:
+        return await self.call_action(agent_id, "set_agent_thought", {"thought": thought})
+
+    async def list_runs(self) -> list[dict[str, Any]]:
+        return await self._request("GET", "/api/runs")
+
+    async def get_run_index(self, run_id: str) -> dict[str, Any]:
+        rid = _quote_segment(run_id, name="run_id")
+        return await self._request("GET", f"/api/runs/{rid}/index")
+
+    async def get_run_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 500,
+        stride: int = 1,
+    ) -> dict[str, Any]:
+        rid = _quote_segment(run_id, name="run_id")
+        return await self._request(
+            "GET",
+            f"/api/runs/{rid}/events",
+            params={"after_seq": after_seq, "limit": limit, "stride": stride},
+        )
+
+    async def call_action(
+        self,
+        agent_id: str,
+        action: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        act = _quote_segment(action, name="action")
+        body = params or {}
+        req_timeout = _compute_action_timeout(self._timeout_s, body)
+        override_timeout = req_timeout if req_timeout > self._timeout_s else None
+        return await self._request(
+            "POST",
+            f"/api/agents/{aid}/actions/{act}",
+            json_body=body,
+            timeout_s=override_timeout,
+        )
+
+    async def stream_events(
+        self,
+        *,
+        after_seq: int | None = None,
+        run_id: str | None = None,
+        ws_connect: Callable[[str], Any] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Yield live `EventEnvelope` dicts from `WS /ws/events` with optional `after_seq` catch-up."""
+        last_seq = after_seq if after_seq is not None else -1
+        ws_url = _http_to_ws_url(self.base_url, "/ws/events")
+        connector = ws_connect if ws_connect is not None else websockets.connect
+
+        try:
+            async with connector(ws_url) as ws:
+                if after_seq is not None:
+                    target_run = run_id
+                    if target_run is None:
+                        health = await self.get_health()
+                        raw_run = health.get("run_id")
+                        target_run = str(raw_run) if raw_run else None
+                    if target_run:
+                        cursor = after_seq
+                        while True:
+                            page = await self.get_run_events(
+                                target_run, after_seq=cursor, limit=500, stride=1
+                            )
+                            events = page.get("events", [])
+                            for item in events:
+                                if isinstance(item, dict):
+                                    seq = int(item.get("seq", 0))
+                                    if seq > last_seq:
+                                        last_seq = seq
+                                        yield item
+                            if not page.get("has_more"):
+                                break
+                            next_seq = int(page.get("next_seq", cursor))
+                            if next_seq <= cursor:
+                                break
+                            cursor = next_seq
+
+                async for raw_frame in ws:
+                    if isinstance(raw_frame, bytes):
+                        raw_frame = raw_frame.decode("utf-8")
+                    try:
+                        event = json.loads(raw_frame)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    seq_val = event.get("seq")
+                    if isinstance(seq_val, int):
+                        if seq_val <= last_seq:
+                            continue
+                        last_seq = seq_val
+                    yield event
+        except (OSError, WebSocketException) as exc:
+            raise _broker_unreachable_error(ws_url, exc) from exc
+
+    # --- Typed wrappers for all 19 ACTION_REGISTRY actions ---
+
+    async def move_to(
+        self,
+        agent_id: str,
+        x: float,
+        y: float,
+        *,
+        radius: float = 1.0,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "x": x,
+                "y": y,
+                "radius": radius,
+                "await_completion": await_completion,
+                "timeout_s": timeout_s,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "move_to", params)
+
+    async def mine_nearest(
+        self,
+        agent_id: str,
+        *,
+        resource: str | None = None,
+        name: str | None = None,
+        count: int = 1,
+        radius: float = 10.0,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "resource": resource,
+                "name": name,
+                "count": count,
+                "radius": radius,
+                "await_completion": await_completion,
+                "timeout_s": timeout_s,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "mine_nearest", params)
+
+    async def craft_item(
+        self,
+        agent_id: str,
+        recipe: str,
+        *,
+        count: int = 1,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "recipe": recipe,
+                "count": count,
+                "await_completion": await_completion,
+                "timeout_s": timeout_s,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "craft_item", params)
+
+    async def place_entity(
+        self,
+        agent_id: str,
+        name: str,
+        x: float,
+        y: float,
+        *,
+        direction: Direction = "north",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "name": name,
+                "x": x,
+                "y": y,
+                "direction": direction,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "place_entity", params)
+
+    async def rotate_entity(
+        self,
+        agent_id: str,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        direction: Direction | None = None,
+        reverse: bool = False,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "unit_number": unit_number,
+                "x": x,
+                "y": y,
+                "direction": direction,
+                "reverse": reverse,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "rotate_entity", params)
+
+    async def pick_up_entity(
+        self,
+        agent_id: str,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {"unit_number": unit_number, "x": x, "y": y, "thought": thought}
+        )
+        return await self.call_action(agent_id, "pick_up_entity", params)
+
+    async def insert_items(
+        self,
+        agent_id: str,
+        item: str,
+        *,
+        count: int = 1,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        inventory: InsertInventoryKind = "auto",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "item": item,
+                "count": count,
+                "unit_number": unit_number,
+                "x": x,
+                "y": y,
+                "inventory": inventory,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "insert_items", params)
+
+    async def take_items(
+        self,
+        agent_id: str,
+        item: str,
+        *,
+        count: int = 50,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        inventory: TakeInventoryKind = "auto",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "item": item,
+                "count": count,
+                "unit_number": unit_number,
+                "x": x,
+                "y": y,
+                "inventory": inventory,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "take_items", params)
+
+    async def set_recipe(
+        self,
+        agent_id: str,
+        *,
+        recipe: str | None = None,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "unit_number": unit_number,
+                "x": x,
+                "y": y,
+                "thought": thought,
+            }
+        )
+        params["recipe"] = recipe
+        return await self.call_action(agent_id, "set_recipe", params)
+
+    async def set_research(
+        self,
+        agent_id: str,
+        technology: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none({"technology": technology, "thought": thought})
+        return await self.call_action(agent_id, "set_research", params)
+
+    async def cancel_task(
+        self,
+        agent_id: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.call_action(agent_id, "cancel_task", _strip_none({"thought": thought}))
+
+    async def get_task_status(
+        self,
+        agent_id: str,
+        *,
+        task_id: str | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none({"task_id": task_id, "thought": thought})
+        return await self.call_action(agent_id, "get_task_status", params)
+
+    async def wait_ticks(
+        self,
+        agent_id: str,
+        *,
+        ticks: int = 60,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "ticks": ticks,
+                "await_completion": await_completion,
+                "timeout_s": timeout_s,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "wait_ticks", params)
+
+    async def scan_resources(
+        self,
+        agent_id: str,
+        *,
+        radius: float = 48.0,
+        resource: str | None = None,
+        limit: int = 10,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "radius": radius,
+                "resource": resource,
+                "limit": limit,
+                "x": x,
+                "y": y,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "scan_resources", params)
+
+    find_resources = scan_resources
+
+    async def scan_entities(
+        self,
+        agent_id: str,
+        *,
+        radius: float = 32.0,
+        name: str | None = None,
+        type: str | None = None,
+        force: str | None = None,
+        limit: int = 25,
+        offset: int = 0,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "radius": radius,
+                "name": name,
+                "type": type,
+                "force": force,
+                "limit": limit,
+                "offset": offset,
+                "x": x,
+                "y": y,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "scan_entities", params)
+
+    async def inspect_entity(
+        self,
+        agent_id: str,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {"unit_number": unit_number, "x": x, "y": y, "thought": thought}
+        )
+        return await self.call_action(agent_id, "inspect_entity", params)
+
+    async def check_placement(
+        self,
+        agent_id: str,
+        name: str,
+        x: float,
+        y: float,
+        *,
+        direction: Direction = "north",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "name": name,
+                "x": x,
+                "y": y,
+                "direction": direction,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "check_placement", params)
+
+    async def get_recipes(
+        self,
+        agent_id: str,
+        *,
+        category: str | None = None,
+        craftable_only: bool = False,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "category": category,
+                "craftable_only": craftable_only,
+                "search": search,
+                "limit": limit,
+                "offset": offset,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "get_recipes", params)
+
+    async def get_technologies(
+        self,
+        agent_id: str,
+        *,
+        researchable_only: bool = True,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "researchable_only": researchable_only,
+                "search": search,
+                "limit": limit,
+                "offset": offset,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "get_technologies", params)
+
+
+class SyncAgentHandle:
+    """Synchronous handle bound to a single spawned Factorio agent."""
+
+    def __init__(
+        self,
+        client: SyncFactorioAgentClient,
+        agent_id: str,
+        *,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
+        self.client = client
+        self.agent_id = agent_id
+        self.summary = summary
+
+    def get_state(self) -> dict[str, Any]:
+        return self.client.get_state(self.agent_id)
+
+    def remove(self) -> dict[str, Any]:
+        return self.client.remove_agent(self.agent_id)
+
+    def pause(self) -> dict[str, Any]:
+        return self.client.pause_agent(self.agent_id)
+
+    def resume(self) -> dict[str, Any]:
+        return self.client.resume_agent(self.agent_id)
+
+    def send_directive(self, text: str, *, pause: bool = False) -> dict[str, Any]:
+        return self.client.send_directive(self.agent_id, text, pause=pause)
+
+    def acknowledge_directive(
+        self,
+        directive_id: str,
+        *,
+        status: Literal["acknowledged", "failed"] = "acknowledged",
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.acknowledge_directive(
+            self.agent_id,
+            directive_id,
+            status=status,
+            note=note,
+        )
+
+    def set_thought(self, thought: str) -> dict[str, Any]:
+        return self.client.set_thought(self.agent_id, thought)
+
+    def call_action(
+        self,
+        action: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self.client.call_action(self.agent_id, action, params)
+
+    def move_to(
+        self,
+        x: float,
+        y: float,
+        *,
+        radius: float = 1.0,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.move_to(
+            self.agent_id,
+            x,
+            y,
+            radius=radius,
+            await_completion=await_completion,
+            timeout_s=timeout_s,
+            thought=thought,
+        )
+
+    def mine_nearest(
+        self,
+        *,
+        resource: str | None = None,
+        name: str | None = None,
+        count: int = 1,
+        radius: float = 10.0,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.mine_nearest(
+            self.agent_id,
+            resource=resource,
+            name=name,
+            count=count,
+            radius=radius,
+            await_completion=await_completion,
+            timeout_s=timeout_s,
+            thought=thought,
+        )
+
+    def craft_item(
+        self,
+        recipe: str,
+        *,
+        count: int = 1,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.craft_item(
+            self.agent_id,
+            recipe,
+            count=count,
+            await_completion=await_completion,
+            timeout_s=timeout_s,
+            thought=thought,
+        )
+
+    def place_entity(
+        self,
+        name: str,
+        x: float,
+        y: float,
+        *,
+        direction: Direction = "north",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.place_entity(
+            self.agent_id,
+            name,
+            x,
+            y,
+            direction=direction,
+            thought=thought,
+        )
+
+    def rotate_entity(
+        self,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        direction: Direction | None = None,
+        reverse: bool = False,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.rotate_entity(
+            self.agent_id,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            direction=direction,
+            reverse=reverse,
+            thought=thought,
+        )
+
+    def pick_up_entity(
+        self,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.pick_up_entity(
+            self.agent_id,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
+    def insert_items(
+        self,
+        item: str,
+        *,
+        count: int = 1,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        inventory: InsertInventoryKind = "auto",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.insert_items(
+            self.agent_id,
+            item,
+            count=count,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            inventory=inventory,
+            thought=thought,
+        )
+
+    def take_items(
+        self,
+        item: str,
+        *,
+        count: int = 50,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        inventory: TakeInventoryKind = "auto",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.take_items(
+            self.agent_id,
+            item,
+            count=count,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            inventory=inventory,
+            thought=thought,
+        )
+
+    def set_recipe(
+        self,
+        *,
+        recipe: str | None = None,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.set_recipe(
+            self.agent_id,
+            recipe=recipe,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
+    def set_research(
+        self,
+        technology: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.set_research(self.agent_id, technology, thought=thought)
+
+    def cancel_task(self, *, thought: str | None = None) -> dict[str, Any]:
+        return self.client.cancel_task(self.agent_id, thought=thought)
+
+    def get_task_status(
+        self,
+        *,
+        task_id: str | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.get_task_status(
+            self.agent_id,
+            task_id=task_id,
+            thought=thought,
+        )
+
+    def wait_ticks(
+        self,
+        *,
+        ticks: int = 60,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.wait_ticks(
+            self.agent_id,
+            ticks=ticks,
+            await_completion=await_completion,
+            timeout_s=timeout_s,
+            thought=thought,
+        )
+
+    def scan_resources(
+        self,
+        *,
+        radius: float = 48.0,
+        resource: str | None = None,
+        limit: int = 10,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.scan_resources(
+            self.agent_id,
+            radius=radius,
+            resource=resource,
+            limit=limit,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
+    find_resources = scan_resources
+
+    def scan_entities(
+        self,
+        *,
+        radius: float = 32.0,
+        name: str | None = None,
+        type: str | None = None,
+        force: str | None = None,
+        limit: int = 25,
+        offset: int = 0,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.scan_entities(
+            self.agent_id,
+            radius=radius,
+            name=name,
+            type=type,
+            force=force,
+            limit=limit,
+            offset=offset,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
+    def inspect_entity(
+        self,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.inspect_entity(
+            self.agent_id,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
+    def check_placement(
+        self,
+        name: str,
+        x: float,
+        y: float,
+        *,
+        direction: Direction = "north",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.check_placement(
+            self.agent_id,
+            name,
+            x,
+            y,
+            direction=direction,
+            thought=thought,
+        )
+
+    def get_recipes(
+        self,
+        *,
+        category: str | None = None,
+        craftable_only: bool = False,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.get_recipes(
+            self.agent_id,
+            category=category,
+            craftable_only=craftable_only,
+            search=search,
+            limit=limit,
+            offset=offset,
+            thought=thought,
+        )
+
+    def get_technologies(
+        self,
+        *,
+        researchable_only: bool = True,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.get_technologies(
+            self.agent_id,
+            researchable_only=researchable_only,
+            search=search,
+            limit=limit,
+            offset=offset,
+            thought=thought,
+        )
+
+
+class SyncFactorioAgentClient:
+    """Synchronous HTTP-only client for scripted bots and quick experiments."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        *,
+        timeout_s: float = 30.0,
+        transport: httpx.BaseTransport | None = None,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self.base_url = _normalize_base_url(base_url)
+        self._timeout_s = timeout_s
+        self._owns_client = client is None
+        self._client = (
+            client
+            if client is not None
+            else httpx.Client(
+                base_url=self.base_url,
+                timeout=timeout_s,
+                transport=transport,
+            )
+        )
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> SyncFactorioAgentClient:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> Any:
+        request_kwargs: dict[str, Any] = {
+            "json": json_body,
+            "params": params,
+        }
+        if timeout_s is not None:
+            request_kwargs["timeout"] = timeout_s
+        try:
+            response = self._client.request(method, path, **request_kwargs)
+        except (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+        ) as exc:
+            raise _broker_unreachable_error(self.base_url, exc) from exc
+        except httpx.TimeoutException as exc:
+            raise _broker_timeout_error(self.base_url, exc) from exc
+        except httpx.HTTPError as exc:
+            raise _broker_unreachable_error(self.base_url, exc) from exc
+
+        if response.status_code >= 400:
+            raise _parse_error_response(response)
+        return response.json()
+
+    def agent(self, agent_id: str) -> SyncAgentHandle:
+        """Return a scoped sync handle for an existing agent without making an HTTP call."""
+        return SyncAgentHandle(self, agent_id)
+
+    def get_health(self) -> dict[str, Any]:
+        return self._request("GET", "/api/health")
+
+    def get_telemetry(self, *, fresh: bool = False) -> dict[str, Any]:
+        return self._request("GET", "/api/telemetry", params={"fresh": str(fresh).lower()})
+
+    def reset_world(self) -> dict[str, Any]:
+        return self._request("POST", "/api/reset")
+
+    def toggle_overlay(self, enabled: bool) -> dict[str, Any]:
+        return self._request("POST", "/api/overlay", json_body={"enabled": enabled})
+
+    def list_agents(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/api/agents")
+
+    def spawn_agent(
+        self,
+        agent_id: str,
+        *,
+        parent_agent_id: str | None = None,
+        role: str = "engineer",
+        color: str | None = None,
+        starter_kit: Literal["freeplay", "empty"] = "freeplay",
+        position: dict[str, float] | Position | None = None,
+        force: str = "player",
+    ) -> SyncAgentHandle:
+        payload = _build_spawn_payload(
+            agent_id,
+            parent_agent_id=parent_agent_id,
+            role=role,
+            color=color,
+            starter_kit=starter_kit,
+            position=position,
+            force=force,
+        )
+        summary = self._request("POST", "/api/agents", json_body=payload)
+        return SyncAgentHandle(self, agent_id, summary=summary)
+
+    def remove_agent(self, agent_id: str) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        return self._request("DELETE", f"/api/agents/{aid}")
+
+    despawn_agent = remove_agent
+
+    def get_state(self, agent_id: str) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        return self._request("GET", f"/api/agents/{aid}/state")
+
+    def pause_agent(self, agent_id: str) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        return self._request("POST", f"/api/agents/{aid}/pause")
+
+    def resume_agent(self, agent_id: str) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        return self._request("POST", f"/api/agents/{aid}/resume")
+
+    def send_directive(
+        self,
+        agent_id: str,
+        text: str,
+        *,
+        pause: bool = False,
+    ) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        return self._request(
+            "POST",
+            f"/api/agents/{aid}/directive",
+            json_body={"text": text, "pause": pause},
+        )
+
+    def acknowledge_directive(
+        self,
+        agent_id: str,
+        directive_id: str,
+        *,
+        status: Literal["acknowledged", "failed"] = "acknowledged",
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        did = _quote_segment(directive_id, name="directive_id")
+        body: dict[str, Any] = {"status": status}
+        if note is not None:
+            body["note"] = note
+        return self._request(
+            "POST",
+            f"/api/agents/{aid}/directives/{did}/ack",
+            json_body=body,
+        )
+
+    def set_thought(self, agent_id: str, thought: str) -> dict[str, Any]:
+        return self.call_action(agent_id, "set_agent_thought", {"thought": thought})
+
+    def list_runs(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/api/runs")
+
+    def get_run_index(self, run_id: str) -> dict[str, Any]:
+        rid = _quote_segment(run_id, name="run_id")
+        return self._request("GET", f"/api/runs/{rid}/index")
+
+    def get_run_events(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 500,
+        stride: int = 1,
+    ) -> dict[str, Any]:
+        rid = _quote_segment(run_id, name="run_id")
+        return self._request(
+            "GET",
+            f"/api/runs/{rid}/events",
+            params={"after_seq": after_seq, "limit": limit, "stride": stride},
+        )
+
+    def call_action(
+        self,
+        agent_id: str,
+        action: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        act = _quote_segment(action, name="action")
+        body = params or {}
+        req_timeout = _compute_action_timeout(self._timeout_s, body)
+        override_timeout = req_timeout if req_timeout > self._timeout_s else None
+        return self._request(
+            "POST",
+            f"/api/agents/{aid}/actions/{act}",
+            json_body=body,
+            timeout_s=override_timeout,
+        )
+
+    # --- Typed wrappers for all 19 ACTION_REGISTRY actions ---
+
+    def move_to(
+        self,
+        agent_id: str,
+        x: float,
+        y: float,
+        *,
+        radius: float = 1.0,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "x": x,
+                "y": y,
+                "radius": radius,
+                "await_completion": await_completion,
+                "timeout_s": timeout_s,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "move_to", params)
+
+    def mine_nearest(
+        self,
+        agent_id: str,
+        *,
+        resource: str | None = None,
+        name: str | None = None,
+        count: int = 1,
+        radius: float = 10.0,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "resource": resource,
+                "name": name,
+                "count": count,
+                "radius": radius,
+                "await_completion": await_completion,
+                "timeout_s": timeout_s,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "mine_nearest", params)
+
+    def craft_item(
+        self,
+        agent_id: str,
+        recipe: str,
+        *,
+        count: int = 1,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "recipe": recipe,
+                "count": count,
+                "await_completion": await_completion,
+                "timeout_s": timeout_s,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "craft_item", params)
+
+    def place_entity(
+        self,
+        agent_id: str,
+        name: str,
+        x: float,
+        y: float,
+        *,
+        direction: Direction = "north",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "name": name,
+                "x": x,
+                "y": y,
+                "direction": direction,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "place_entity", params)
+
+    def rotate_entity(
+        self,
+        agent_id: str,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        direction: Direction | None = None,
+        reverse: bool = False,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "unit_number": unit_number,
+                "x": x,
+                "y": y,
+                "direction": direction,
+                "reverse": reverse,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "rotate_entity", params)
+
+    def pick_up_entity(
+        self,
+        agent_id: str,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {"unit_number": unit_number, "x": x, "y": y, "thought": thought}
+        )
+        return self.call_action(agent_id, "pick_up_entity", params)
+
+    def insert_items(
+        self,
+        agent_id: str,
+        item: str,
+        *,
+        count: int = 1,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        inventory: InsertInventoryKind = "auto",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "item": item,
+                "count": count,
+                "unit_number": unit_number,
+                "x": x,
+                "y": y,
+                "inventory": inventory,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "insert_items", params)
+
+    def take_items(
+        self,
+        agent_id: str,
+        item: str,
+        *,
+        count: int = 50,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        inventory: TakeInventoryKind = "auto",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "item": item,
+                "count": count,
+                "unit_number": unit_number,
+                "x": x,
+                "y": y,
+                "inventory": inventory,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "take_items", params)
+
+    def set_recipe(
+        self,
+        agent_id: str,
+        *,
+        recipe: str | None = None,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "unit_number": unit_number,
+                "x": x,
+                "y": y,
+                "thought": thought,
+            }
+        )
+        params["recipe"] = recipe
+        return self.call_action(agent_id, "set_recipe", params)
+
+    def set_research(
+        self,
+        agent_id: str,
+        technology: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none({"technology": technology, "thought": thought})
+        return self.call_action(agent_id, "set_research", params)
+
+    def cancel_task(
+        self,
+        agent_id: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.call_action(agent_id, "cancel_task", _strip_none({"thought": thought}))
+
+    def get_task_status(
+        self,
+        agent_id: str,
+        *,
+        task_id: str | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none({"task_id": task_id, "thought": thought})
+        return self.call_action(agent_id, "get_task_status", params)
+
+    def wait_ticks(
+        self,
+        agent_id: str,
+        *,
+        ticks: int = 60,
+        await_completion: bool = True,
+        timeout_s: float = 20.0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "ticks": ticks,
+                "await_completion": await_completion,
+                "timeout_s": timeout_s,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "wait_ticks", params)
+
+    def scan_resources(
+        self,
+        agent_id: str,
+        *,
+        radius: float = 48.0,
+        resource: str | None = None,
+        limit: int = 10,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "radius": radius,
+                "resource": resource,
+                "limit": limit,
+                "x": x,
+                "y": y,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "scan_resources", params)
+
+    find_resources = scan_resources
+
+    def scan_entities(
+        self,
+        agent_id: str,
+        *,
+        radius: float = 32.0,
+        name: str | None = None,
+        type: str | None = None,
+        force: str | None = None,
+        limit: int = 25,
+        offset: int = 0,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "radius": radius,
+                "name": name,
+                "type": type,
+                "force": force,
+                "limit": limit,
+                "offset": offset,
+                "x": x,
+                "y": y,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "scan_entities", params)
+
+    def inspect_entity(
+        self,
+        agent_id: str,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {"unit_number": unit_number, "x": x, "y": y, "thought": thought}
+        )
+        return self.call_action(agent_id, "inspect_entity", params)
+
+    def check_placement(
+        self,
+        agent_id: str,
+        name: str,
+        x: float,
+        y: float,
+        *,
+        direction: Direction = "north",
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "name": name,
+                "x": x,
+                "y": y,
+                "direction": direction,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "check_placement", params)
+
+    def get_recipes(
+        self,
+        agent_id: str,
+        *,
+        category: str | None = None,
+        craftable_only: bool = False,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "category": category,
+                "craftable_only": craftable_only,
+                "search": search,
+                "limit": limit,
+                "offset": offset,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "get_recipes", params)
+
+    def get_technologies(
+        self,
+        agent_id: str,
+        *,
+        researchable_only: bool = True,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "researchable_only": researchable_only,
+                "search": search,
+                "limit": limit,
+                "offset": offset,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "get_technologies", params)

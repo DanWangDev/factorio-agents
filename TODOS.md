@@ -19,3 +19,10 @@ Items deferred during `/autoplan` review (CEO, Design, DX, and Eng phases). Each
 - **Publishing packages to PyPI or npm.** Local `uv sync` and `npm ci` replay is sufficient for v1.
 - **Non-Python client SDKs (Go, Rust, TypeScript).** The frozen FastAPI REST API and MCP server already support any language or client.
 - **Lua static linter (`luacheck`) in CI.** Optional local syntax check; add to GitHub Actions once the repo has CI configured.
+
+## Control architectures and evaluation (Phase 2)
+
+See [ADR 0006](docs/adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md) for the locked three-tier control-frequency boundary.
+
+- **PR-7: World interrupts, batch RPC, and 60 Hz reflexes.** Additive `EventEnvelope.kind = "world_event"` push events, non-blocking `batch` RPC for `2`–`15 Hz` fast-loop policies, and in-Lua survival reflexes.
+- **PR-8: Pluggable controller benchmark, DB sink, and evaluator.** Standardized milestone scoring harness, optional SQLite/DuckDB analytics sink over `runs/*.jsonl`, and side-by-side comparison of scripted, fast-loop, and strategic LLM/committee controllers.
