@@ -11,7 +11,7 @@ import json
 import os
 from collections.abc import AsyncIterator, Callable
 from typing import Any, Literal
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import quote, urlparse, urlunparse
 
 import httpx
 import websockets
@@ -150,6 +150,19 @@ def _parse_error_response(response: httpx.Response) -> FactorioApiError:
         code=f"HTTP_{status}",
         message=f"Broker returned HTTP {status}",
     )
+
+
+def _quote_segment(value: str, *, name: str = "path segment") -> str:
+    """Validate and percent-encode a single URL path segment."""
+    if not isinstance(value, str) or not value.strip() or value in (".", ".."):
+        raise FactorioApiError(
+            status_code=400,
+            code="INVALID_PARAMS",
+            message=f"{name} must be a non-empty path segment.",
+            details={"field": name},
+            hint=f"Provide a valid {name}.",
+        )
+    return quote(value, safe="")
 
 
 def _strip_none(mapping: dict[str, Any]) -> dict[str, Any]:
@@ -693,18 +706,22 @@ class FactorioAgentClient:
         return AgentHandle(self, agent_id, summary=summary)
 
     async def remove_agent(self, agent_id: str) -> dict[str, Any]:
-        return await self._request("DELETE", f"/api/agents/{agent_id}")
+        aid = _quote_segment(agent_id, name="agent_id")
+        return await self._request("DELETE", f"/api/agents/{aid}")
 
     despawn_agent = remove_agent
 
     async def get_state(self, agent_id: str) -> dict[str, Any]:
-        return await self._request("GET", f"/api/agents/{agent_id}/state")
+        aid = _quote_segment(agent_id, name="agent_id")
+        return await self._request("GET", f"/api/agents/{aid}/state")
 
     async def pause_agent(self, agent_id: str) -> dict[str, Any]:
-        return await self._request("POST", f"/api/agents/{agent_id}/pause")
+        aid = _quote_segment(agent_id, name="agent_id")
+        return await self._request("POST", f"/api/agents/{aid}/pause")
 
     async def resume_agent(self, agent_id: str) -> dict[str, Any]:
-        return await self._request("POST", f"/api/agents/{agent_id}/resume")
+        aid = _quote_segment(agent_id, name="agent_id")
+        return await self._request("POST", f"/api/agents/{aid}/resume")
 
     async def send_directive(
         self,
@@ -713,9 +730,10 @@ class FactorioAgentClient:
         *,
         pause: bool = False,
     ) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
         return await self._request(
             "POST",
-            f"/api/agents/{agent_id}/directive",
+            f"/api/agents/{aid}/directive",
             json_body={"text": text, "pause": pause},
         )
 
@@ -727,12 +745,14 @@ class FactorioAgentClient:
         status: Literal["acknowledged", "failed"] = "acknowledged",
         note: str | None = None,
     ) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        did = _quote_segment(directive_id, name="directive_id")
         body: dict[str, Any] = {"status": status}
         if note is not None:
             body["note"] = note
         return await self._request(
             "POST",
-            f"/api/agents/{agent_id}/directives/{directive_id}/ack",
+            f"/api/agents/{aid}/directives/{did}/ack",
             json_body=body,
         )
 
@@ -743,7 +763,8 @@ class FactorioAgentClient:
         return await self._request("GET", "/api/runs")
 
     async def get_run_index(self, run_id: str) -> dict[str, Any]:
-        return await self._request("GET", f"/api/runs/{run_id}/index")
+        rid = _quote_segment(run_id, name="run_id")
+        return await self._request("GET", f"/api/runs/{rid}/index")
 
     async def get_run_events(
         self,
@@ -753,9 +774,10 @@ class FactorioAgentClient:
         limit: int = 500,
         stride: int = 1,
     ) -> dict[str, Any]:
+        rid = _quote_segment(run_id, name="run_id")
         return await self._request(
             "GET",
-            f"/api/runs/{run_id}/events",
+            f"/api/runs/{rid}/events",
             params={"after_seq": after_seq, "limit": limit, "stride": stride},
         )
 
@@ -765,12 +787,14 @@ class FactorioAgentClient:
         action: str,
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        act = _quote_segment(action, name="action")
         body = params or {}
         req_timeout = _compute_action_timeout(self._timeout_s, body)
         override_timeout = req_timeout if req_timeout > self._timeout_s else None
         return await self._request(
             "POST",
-            f"/api/agents/{agent_id}/actions/{action}",
+            f"/api/agents/{aid}/actions/{act}",
             json_body=body,
             timeout_s=override_timeout,
         )
@@ -784,35 +808,37 @@ class FactorioAgentClient:
     ) -> AsyncIterator[dict[str, Any]]:
         """Yield live `EventEnvelope` dicts from `WS /ws/events` with optional `after_seq` catch-up."""
         last_seq = after_seq if after_seq is not None else -1
-
-        if after_seq is not None:
-            target_run = run_id
-            if target_run is None:
-                health = await self.get_health()
-                raw_run = health.get("run_id")
-                target_run = str(raw_run) if raw_run else None
-            if target_run:
-                cursor = after_seq
-                while True:
-                    page = await self.get_run_events(target_run, after_seq=cursor, limit=500, stride=1)
-                    events = page.get("events", [])
-                    for item in events:
-                        if isinstance(item, dict):
-                            seq = int(item.get("seq", 0))
-                            if seq > last_seq:
-                                last_seq = seq
-                                yield item
-                    if not page.get("has_more"):
-                        break
-                    next_seq = int(page.get("next_seq", cursor))
-                    if next_seq <= cursor:
-                        break
-                    cursor = next_seq
-
         ws_url = _http_to_ws_url(self.base_url, "/ws/events")
         connector = ws_connect if ws_connect is not None else websockets.connect
+
         try:
             async with connector(ws_url) as ws:
+                if after_seq is not None:
+                    target_run = run_id
+                    if target_run is None:
+                        health = await self.get_health()
+                        raw_run = health.get("run_id")
+                        target_run = str(raw_run) if raw_run else None
+                    if target_run:
+                        cursor = after_seq
+                        while True:
+                            page = await self.get_run_events(
+                                target_run, after_seq=cursor, limit=500, stride=1
+                            )
+                            events = page.get("events", [])
+                            for item in events:
+                                if isinstance(item, dict):
+                                    seq = int(item.get("seq", 0))
+                                    if seq > last_seq:
+                                        last_seq = seq
+                                        yield item
+                            if not page.get("has_more"):
+                                break
+                            next_seq = int(page.get("next_seq", cursor))
+                            if next_seq <= cursor:
+                                break
+                            cursor = next_seq
+
                 async for raw_frame in ws:
                     if isinstance(raw_frame, bytes):
                         raw_frame = raw_frame.decode("utf-8")
@@ -1711,18 +1737,22 @@ class SyncFactorioAgentClient:
         return SyncAgentHandle(self, agent_id, summary=summary)
 
     def remove_agent(self, agent_id: str) -> dict[str, Any]:
-        return self._request("DELETE", f"/api/agents/{agent_id}")
+        aid = _quote_segment(agent_id, name="agent_id")
+        return self._request("DELETE", f"/api/agents/{aid}")
 
     despawn_agent = remove_agent
 
     def get_state(self, agent_id: str) -> dict[str, Any]:
-        return self._request("GET", f"/api/agents/{agent_id}/state")
+        aid = _quote_segment(agent_id, name="agent_id")
+        return self._request("GET", f"/api/agents/{aid}/state")
 
     def pause_agent(self, agent_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/api/agents/{agent_id}/pause")
+        aid = _quote_segment(agent_id, name="agent_id")
+        return self._request("POST", f"/api/agents/{aid}/pause")
 
     def resume_agent(self, agent_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/api/agents/{agent_id}/resume")
+        aid = _quote_segment(agent_id, name="agent_id")
+        return self._request("POST", f"/api/agents/{aid}/resume")
 
     def send_directive(
         self,
@@ -1731,9 +1761,10 @@ class SyncFactorioAgentClient:
         *,
         pause: bool = False,
     ) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
         return self._request(
             "POST",
-            f"/api/agents/{agent_id}/directive",
+            f"/api/agents/{aid}/directive",
             json_body={"text": text, "pause": pause},
         )
 
@@ -1745,12 +1776,14 @@ class SyncFactorioAgentClient:
         status: Literal["acknowledged", "failed"] = "acknowledged",
         note: str | None = None,
     ) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        did = _quote_segment(directive_id, name="directive_id")
         body: dict[str, Any] = {"status": status}
         if note is not None:
             body["note"] = note
         return self._request(
             "POST",
-            f"/api/agents/{agent_id}/directives/{directive_id}/ack",
+            f"/api/agents/{aid}/directives/{did}/ack",
             json_body=body,
         )
 
@@ -1761,7 +1794,8 @@ class SyncFactorioAgentClient:
         return self._request("GET", "/api/runs")
 
     def get_run_index(self, run_id: str) -> dict[str, Any]:
-        return self._request("GET", f"/api/runs/{run_id}/index")
+        rid = _quote_segment(run_id, name="run_id")
+        return self._request("GET", f"/api/runs/{rid}/index")
 
     def get_run_events(
         self,
@@ -1771,9 +1805,10 @@ class SyncFactorioAgentClient:
         limit: int = 500,
         stride: int = 1,
     ) -> dict[str, Any]:
+        rid = _quote_segment(run_id, name="run_id")
         return self._request(
             "GET",
-            f"/api/runs/{run_id}/events",
+            f"/api/runs/{rid}/events",
             params={"after_seq": after_seq, "limit": limit, "stride": stride},
         )
 
@@ -1783,12 +1818,14 @@ class SyncFactorioAgentClient:
         action: str,
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        aid = _quote_segment(agent_id, name="agent_id")
+        act = _quote_segment(action, name="action")
         body = params or {}
         req_timeout = _compute_action_timeout(self._timeout_s, body)
         override_timeout = req_timeout if req_timeout > self._timeout_s else None
         return self._request(
             "POST",
-            f"/api/agents/{agent_id}/actions/{action}",
+            f"/api/agents/{aid}/actions/{act}",
             json_body=body,
             timeout_s=override_timeout,
         )

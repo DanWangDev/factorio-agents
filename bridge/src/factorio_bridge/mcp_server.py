@@ -12,6 +12,7 @@ import contextlib
 import inspect
 import json
 import os
+import re
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
@@ -29,6 +30,7 @@ from factorio_bridge.sdk import (
 
 MAX_MCP_RESPONSE_BYTES = 1950
 MAX_THOUGHT_CHARS = 48
+SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 ADMIN_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -154,8 +156,33 @@ def _trim_large_lists(obj: Any, max_items: int) -> Any:
     return obj
 
 
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    ellipsis = "..."
+    if max_bytes <= len(ellipsis):
+        return raw[:max_bytes].decode("utf-8", errors="ignore")
+    clipped = raw[: max_bytes - len(ellipsis)].decode("utf-8", errors="ignore")
+    return clipped + ellipsis
+
+
+def _validate_identifier(value: str, *, field_name: str) -> str:
+    if not isinstance(value, str) or not SAFE_IDENTIFIER_RE.fullmatch(value):
+        raise FactorioApiError(
+            status_code=400,
+            code="INVALID_PARAMS",
+            message=f"Invalid {field_name}: must match ^[A-Za-z0-9_-]{{1,64}}$.",
+            details={"field": field_name, "value": str(value)[:80]},
+            hint=f"Use 1-64 ASCII letters, digits, underscores, or hyphens for {field_name}.",
+        )
+    return value
+
+
 def format_mcp_response(payload: dict[str, Any], *, max_bytes: int = MAX_MCP_RESPONSE_BYTES) -> str:
-    """Serialize response as compact JSON, trimming list tails if ever above `max_bytes`."""
+    """Serialize response as compact JSON, trimming list tails and oversized errors to `max_bytes`."""
     encoded = _dump_compact(payload)
     if len(encoded.encode("utf-8")) <= max_bytes:
         return encoded
@@ -175,7 +202,51 @@ def format_mcp_response(payload: dict[str, Any], *, max_bytes: int = MAX_MCP_RES
     if "tick" in payload:
         fallback["tick"] = payload["tick"]
     if "error" in payload and payload["error"]:
-        fallback["error"] = payload["error"]
+        err = payload["error"]
+        fallback["error"] = err
+        encoded = _dump_compact(fallback)
+        if len(encoded.encode("utf-8")) <= max_bytes:
+            return encoded
+
+        if isinstance(err, dict):
+            code = str(err.get("code", "ERROR"))[:64]
+            message = str(err.get("message", ""))
+            hint = str(err.get("hint", "")) if err.get("hint") else ""
+
+            capped_err: dict[str, Any] = {"code": code, "message": message}
+            if hint:
+                capped_err["hint"] = hint
+            if err.get("details"):
+                capped_err["details"] = {"truncated": True}
+            fallback["error"] = capped_err
+            encoded = _dump_compact(fallback)
+            if len(encoded.encode("utf-8")) <= max_bytes:
+                return encoded
+
+            capped_err.pop("details", None)
+            if hint:
+                capped_err["hint"] = _truncate_utf8(hint, max(32, max_bytes // 4))
+                fallback["error"] = capped_err
+                encoded = _dump_compact(fallback)
+                if len(encoded.encode("utf-8")) <= max_bytes:
+                    return encoded
+                capped_err.pop("hint", None)
+
+            skeleton = _dump_compact({**fallback, "error": {"code": code, "message": ""}})
+            budget = max(0, max_bytes - len(skeleton.encode("utf-8")))
+            while True:
+                capped_err["message"] = _truncate_utf8(message, budget)
+                fallback["error"] = capped_err
+                encoded = _dump_compact(fallback)
+                over = len(encoded.encode("utf-8")) - max_bytes
+                if over <= 0 or budget == 0:
+                    return encoded
+                budget = max(0, budget - max(over, 16))
+        else:
+            skeleton = _dump_compact({**fallback, "error": ""})
+            budget = max(0, max_bytes - len(skeleton.encode("utf-8")))
+            fallback["error"] = _truncate_utf8(str(err), budget)
+            return _dump_compact(fallback)
     return _dump_compact(fallback)
 
 
@@ -297,15 +368,15 @@ class McpSessionState:
     default_agent_id: str | None = None
 
     def resolve_agent_id(self, explicit: str | None) -> str:
-        chosen = (explicit or self.default_agent_id or "").strip()
-        if not chosen:
+        raw = explicit if explicit is not None else self.default_agent_id
+        if raw is None or raw == "":
             raise FactorioApiError(
                 status_code=400,
                 code="NO_AGENT_BOUND",
                 message="No agent_id provided and no session default agent is bound.",
                 hint="Call spawn_agent first, pass agent_id explicitly, or set FACTORIO_AGENT_ID.",
             )
-        return chosen
+        return _validate_identifier(raw, field_name="agent_id")
 
 
 class _ClientPool:
@@ -490,6 +561,17 @@ def create_mcp_server(
         y: Annotated[float | None, Field(description="Optional spawn Y coordinate.")] = None,
     ) -> str:
         try:
+            _validate_identifier(agent_id, field_name="agent_id")
+            if parent_agent_id is not None:
+                _validate_identifier(parent_agent_id, field_name="parent_agent_id")
+            if (x is None) != (y is None):
+                raise FactorioApiError(
+                    status_code=400,
+                    code="INVALID_PARAMS",
+                    message="Both x and y must be provided together when specifying a spawn position.",
+                    details={"x": x, "y": y},
+                    hint="Provide both x and y, or omit both.",
+                )
             position = {"x": x, "y": y} if (x is not None and y is not None) else None
             handle = await pool.get().spawn_agent(
                 agent_id,
@@ -630,9 +712,10 @@ def create_mcp_server(
     ) -> str:
         try:
             target = session.resolve_agent_id(agent_id)
+            validated_directive_id = _validate_identifier(directive_id, field_name="directive_id")
             record = await pool.get().acknowledge_directive(
                 target,
-                directive_id,
+                validated_directive_id,
                 status=status,
                 note=note,
             )

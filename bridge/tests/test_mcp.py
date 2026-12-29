@@ -34,6 +34,7 @@ from factorio_bridge.mcp_server import (
     MAX_THOUGHT_CHARS,
     build_arg_parser,
     create_mcp_server,
+    format_mcp_response,
     generate_default_thought,
 )
 from factorio_bridge.models import RpcResponse
@@ -1057,6 +1058,346 @@ def test_mcp_cli_arg_parser_defaults_and_flags() -> None:
     assert custom.broker_url == "http://127.0.0.1:8123"
     assert custom.agent_id == "bot-9"
     assert custom.expose_admin_tools is True
+
+
+# --- PR-4 Review Fix-Round Regression & Coverage Tests ---
+
+
+@pytest.mark.unit
+def test_sdk_quotes_path_segments_and_blocks_admin_path_injection(tmp_path: pathlib.Path) -> None:
+    """Verify SDK percent-encodes all path parameters and cannot hit admin routes via injection."""
+    seen_urls: list[tuple[str, str]] = []
+
+    def _capture_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append((request.method, str(request.url)))
+        return httpx.Response(200, json={"ok": True})
+
+    async def _run_mock_checks() -> None:
+        async with FactorioAgentClient(
+            "http://testserver",
+            transport=httpx.MockTransport(_capture_handler),
+        ) as client:
+            await client.get_state("eng-1/pause?")
+            await client.call_action("eng-1/resume#", "move_to", {"x": 1, "y": 2})
+            await client.call_action("../reset?", "../pause?", {})
+            await client.acknowledge_directive("eng-1", "../../pause?")
+            await client.get_run_index("../agents?")
+            await client.get_run_events("../agents#")
+
+            for bad in ("", "   ", ".", ".."):
+                with pytest.raises(FactorioApiError) as exc_info:
+                    await client.get_state(bad)
+                assert exc_info.value.code == "INVALID_PARAMS"
+
+    asyncio.run(_run_mock_checks())
+
+    with SyncFactorioAgentClient(
+        "http://testserver",
+        transport=httpx.MockTransport(_capture_handler),
+    ) as sync_client:
+        sync_client.get_state("eng-1/pause?")
+        sync_client.call_action("eng-1/resume#", "move_to", {"x": 1, "y": 2})
+        sync_client.acknowledge_directive("eng-1", "../../pause?")
+        sync_client.get_run_index("../agents?")
+        for bad in ("", "   ", ".", ".."):
+            with pytest.raises(FactorioApiError) as sync_exc:
+                sync_client.get_state(bad)
+            assert sync_exc.value.code == "INVALID_PARAMS"
+
+    assert seen_urls == [
+        ("GET", "http://testserver/api/agents/eng-1%2Fpause%3F/state"),
+        ("POST", "http://testserver/api/agents/eng-1%2Fresume%23/actions/move_to"),
+        ("POST", "http://testserver/api/agents/..%2Freset%3F/actions/..%2Fpause%3F"),
+        ("POST", "http://testserver/api/agents/eng-1/directives/..%2F..%2Fpause%3F/ack"),
+        ("GET", "http://testserver/api/runs/..%2Fagents%3F/index"),
+        ("GET", "http://testserver/api/runs/..%2Fagents%23/events?after_seq=0&limit=500&stride=1"),
+        ("GET", "http://testserver/api/agents/eng-1%2Fpause%3F/state"),
+        ("POST", "http://testserver/api/agents/eng-1%2Fresume%23/actions/move_to"),
+        ("POST", "http://testserver/api/agents/eng-1/directives/..%2F..%2Fpause%3F/ack"),
+        ("GET", "http://testserver/api/runs/..%2Fagents%3F/index"),
+    ]
+
+    # End-to-end against real ASGI broker: injected payloads must never pause/resume/reset
+    async def _run_asgi_checks() -> None:
+        async with _in_process_broker_app(tmp_path) as (app, broker, backend):
+            transport = httpx.ASGITransport(app=app)
+            async with FactorioAgentClient("http://testserver", transport=transport) as client:
+                await client.spawn_agent("eng-1")
+                initial_run_id = (await client.get_health())["run_id"]
+
+                for bad_id in ("eng-1/pause?", "eng-1/resume#", "../reset?"):
+                    with pytest.raises(FactorioApiError):
+                        await client.call_action(bad_id, "move_to", {"x": 1.0, "y": 1.0})
+                    with pytest.raises(FactorioApiError):
+                        await client.get_state(bad_id)
+
+                with pytest.raises(FactorioApiError):
+                    await client.acknowledge_directive("eng-1", "../../pause?")
+
+                assert backend.agents["eng-1"]["paused"] is False
+                assert (await client.get_health())["run_id"] == initial_run_id
+
+                # Pause eng-1 and ensure resume injection cannot unpause it
+                await broker.pause_agent("eng-1")
+                with pytest.raises(FactorioApiError):
+                    await client.call_action("eng-1/resume#", "get_task_status", {})
+                assert backend.agents["eng-1"]["paused"] is True
+
+    asyncio.run(_run_asgi_checks())
+
+
+@pytest.mark.unit
+def test_mcp_rejects_path_injection_in_agent_id_and_directive_id(tmp_path: pathlib.Path) -> None:
+    """Verify MCP (expose_admin_tools=False) blocks path-injection IDs before calling broker."""
+
+    async def _run() -> None:
+        async with _in_process_broker_app(tmp_path) as (app, broker, backend):
+            transport = httpx.ASGITransport(app=app)
+            srv = create_mcp_server(
+                broker_url="http://testserver",
+                expose_admin_tools=False,
+                transport=transport,
+            )
+            try:
+                spawned, _ = _extract_mcp_json(await srv.call_tool("spawn_agent", {"agent_id": "eng-1"}))
+                assert spawned["ok"] is True
+                initial_run_id = broker.run_logger.run_id
+                rpc_count_before = len(backend.rpc_log)
+
+                malicious_ids = ["eng-1/pause?", "eng-1/resume#", "../reset?", "..", "bad id"]
+                for bad_id in malicious_ids:
+                    for tool_name, args in (
+                        ("get_agent_state", {"agent_id": bad_id}),
+                        ("remove_agent", {"agent_id": bad_id}),
+                        ("move_to", {"agent_id": bad_id, "x": 1.0, "y": 1.0}),
+                        ("spawn_agent", {"agent_id": bad_id}),
+                    ):
+                        reply, _ = _extract_mcp_json(await srv.call_tool(tool_name, args))
+                        assert reply["ok"] is False, f"{tool_name}({bad_id!r}) should fail"
+                        assert reply["error"]["code"] == "INVALID_PARAMS"
+
+                for bad_dir in ("../pause?", "dir-1/ack#", "../../reset?", "..", "bad dir"):
+                    reply, _ = _extract_mcp_json(
+                        await srv.call_tool("acknowledge_directive", {"directive_id": bad_dir})
+                    )
+                    assert reply["ok"] is False
+                    assert reply["error"]["code"] == "INVALID_PARAMS"
+
+                # Zero broker/Lua calls occurred for any rejected payload
+                assert len(backend.rpc_log) == rpc_count_before
+                assert backend.agents["eng-1"]["paused"] is False
+                assert broker.run_logger.run_id == initial_run_id
+
+                # Even when paused, MCP injection cannot resume eng-1
+                await broker.pause_agent("eng-1")
+                rpc_after_pause = len(backend.rpc_log)
+                res, _ = _extract_mcp_json(
+                    await srv.call_tool("get_task_status", {"agent_id": "eng-1/resume#"})
+                )
+                assert res["ok"] is False
+                assert res["error"]["code"] == "INVALID_PARAMS"
+                assert len(backend.rpc_log) == rpc_after_pause
+                assert backend.agents["eng-1"]["paused"] is True
+            finally:
+                await srv._factorio_close()  # type: ignore[attr-defined]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.unit
+def test_sdk_stream_events_does_not_drop_event_emitted_during_http_catchup(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify WS connects before HTTP catch-up so events emitted mid-catch-up are never dropped."""
+
+    async def _run() -> None:
+        async with _in_process_broker_app(tmp_path) as (app, broker, _backend):
+            # Seq 1 (spawn) and seq 2 (overlay=False) are already logged before streaming starts.
+            await broker.spawn_agent("ws-gap-1")
+            await broker.set_overlay_enabled(False)
+
+            injected = False
+
+            class _InjectDuringCatchupTransport(httpx.ASGITransport):
+                async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                    nonlocal injected
+                    response = await super().handle_async_request(request)
+                    if not injected and request.url.path.endswith("/events"):
+                        injected = True
+                        # Emit seq 3 *after* the HTTP catch-up page was serialized, while
+                        # stream_events is still in the HTTP catch-up phase.
+                        await broker.set_overlay_enabled(True)
+                    return response
+
+            transport = _InjectDuringCatchupTransport(app=app)
+            async with FactorioAgentClient("http://testserver", transport=transport) as client:
+                collected: list[dict[str, Any]] = []
+
+                def _asgi_ws_connect(url: str) -> _AsgiWebSocket:
+                    return _AsgiWebSocket(app, url)
+
+                async with contextlib.aclosing(
+                    client.stream_events(after_seq=1, ws_connect=_asgi_ws_connect)
+                ) as stream:
+                    async for ev in stream:
+                        collected.append(ev)
+                        if len(collected) == 2:
+                            # Emit seq 4 live after seq 3 arrived from buffered WS queue.
+                            await broker.set_overlay_enabled(False)
+                        if len(collected) >= 3:
+                            break
+
+            assert injected is True
+            assert [ev["seq"] for ev in collected] == [2, 3, 4]
+            assert collected[1]["payload"]["enabled"] is True
+            assert collected[2]["payload"]["enabled"] is False
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
+
+
+@pytest.mark.unit
+def test_mcp_spawn_agent_rejects_half_specified_coordinates(tmp_path: pathlib.Path) -> None:
+    """Verify spawn_agent returns INVALID_PARAMS when only one of x or y is provided."""
+
+    async def _run() -> None:
+        async with _in_process_broker_app(tmp_path) as (app, _broker, backend):
+            transport = httpx.ASGITransport(app=app)
+            srv = create_mcp_server(broker_url="http://testserver", transport=transport)
+            try:
+                only_x, _ = _extract_mcp_json(
+                    await srv.call_tool("spawn_agent", {"agent_id": "half-x", "x": 10.0})
+                )
+                assert only_x["ok"] is False
+                assert only_x["error"]["code"] == "INVALID_PARAMS"
+                assert "Provide both x and y, or omit both." in only_x["error"]["hint"]
+                assert "half-x" not in backend.agents
+                assert srv._factorio_session.default_agent_id is None  # type: ignore[attr-defined]
+
+                only_y, _ = _extract_mcp_json(
+                    await srv.call_tool("spawn_agent", {"agent_id": "half-y", "y": -4.0})
+                )
+                assert only_y["ok"] is False
+                assert only_y["error"]["code"] == "INVALID_PARAMS"
+                assert "Provide both x and y, or omit both." in only_y["error"]["hint"]
+                assert "half-y" not in backend.agents
+
+                both, _ = _extract_mcp_json(
+                    await srv.call_tool(
+                        "spawn_agent",
+                        {"agent_id": "full-xy", "x": 10.0, "y": -4.0},
+                    )
+                )
+                assert both["ok"] is True
+                assert both["position"] == {"x": 10.0, "y": -4.0}
+                assert srv._factorio_session.default_agent_id == "full-xy"  # type: ignore[attr-defined]
+            finally:
+                await srv._factorio_close()  # type: ignore[attr-defined]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.unit
+def test_format_mcp_response_truncates_large_lists_and_oversized_errors() -> None:
+    """Verify format_mcp_response enforces MAX_MCP_RESPONSE_BYTES for lists and error envelopes."""
+    large_list_payload = {
+        "ok": True,
+        "tick": 420,
+        "data": {
+            "entities": [
+                {"unit_number": i, "name": "iron-chest", "note": "x" * 100}
+                for i in range(40)
+            ]
+        },
+    }
+    encoded_list = format_mcp_response(large_list_payload)
+    assert len(encoded_list.encode("utf-8")) <= MAX_MCP_RESPONSE_BYTES
+    parsed_list = json.loads(encoded_list)
+    assert parsed_list["ok"] is True
+    assert parsed_list["truncated"] is True
+    assert len(parsed_list["data"]["entities"]) < 40
+
+    huge_details_error = {
+        "ok": False,
+        "error": {
+            "code": "INVALID_PARAMS",
+            "message": "Schema validation failed.",
+            "details": {"blob": "A" * 5000, "extra": list(range(500))},
+            "hint": "Fix the invalid parameters and retry.",
+        },
+    }
+    encoded_details = format_mcp_response(huge_details_error)
+    assert len(encoded_details.encode("utf-8")) <= MAX_MCP_RESPONSE_BYTES
+    parsed_details = json.loads(encoded_details)
+    assert parsed_details["ok"] is False
+    assert parsed_details["truncated"] is True
+    assert parsed_details["error"]["code"] == "INVALID_PARAMS"
+    assert parsed_details["error"]["details"] == {"truncated": True}
+
+    huge_msg_error = {
+        "ok": False,
+        "error": {
+            "code": "BROKER_ERROR",
+            "message": "B" * 4000,
+            "details": {"nested": "D" * 4000},
+            "hint": "C" * 4000,
+        },
+    }
+    encoded_msg = format_mcp_response(huge_msg_error)
+    assert len(encoded_msg.encode("utf-8")) <= MAX_MCP_RESPONSE_BYTES
+    parsed_msg = json.loads(encoded_msg)
+    assert parsed_msg["ok"] is False
+    assert parsed_msg["truncated"] is True
+    assert parsed_msg["error"]["code"] == "BROKER_ERROR"
+
+
+@pytest.mark.unit
+def test_sdk_set_thought_async_and_sync_clients_and_handles(tmp_path: pathlib.Path) -> None:
+    """Verify set_thought() works on both async and sync clients and handles."""
+
+    async def _run_async() -> None:
+        async with _in_process_broker_app(tmp_path / "async") as (app, _broker, backend):
+            transport = httpx.ASGITransport(app=app)
+            async with FactorioAgentClient("http://testserver", transport=transport) as client:
+                handle = await client.spawn_agent("think-async")
+                res1 = await client.set_thought("think-async", "Planning iron line")
+                assert res1["ok"] is True
+                assert res1["data"]["thought_summary"] == "Planning iron line"
+
+                res2 = await handle.set_thought("Building stone furnaces")
+                assert res2["ok"] is True
+                assert res2["data"]["thought_summary"] == "Building stone furnaces"
+
+                assert backend.thoughts == [
+                    ("think-async", "Planning iron line"),
+                    ("think-async", "Building stone furnaces"),
+                ]
+
+    asyncio.run(_run_async())
+
+    backend = _FakeLuaBackend()
+    rcon = _FakeRconClient(backend)
+    broker = FactorioBroker(
+        rcon,  # type: ignore[arg-type]
+        RunLogger(tmp_path / "sync" / "runs", run_id="think-sync-run"),
+        poll_interval_s=10.0,
+        task_poll_interval_s=0.01,
+    )
+    app = create_app(broker, start_poller=False)
+    with TestClient(app) as tc:
+        with SyncFactorioAgentClient("http://testserver", client=tc) as sync_client:
+            handle = sync_client.spawn_agent("think-sync")
+            res1 = sync_client.set_thought("think-sync", "Checking coal supply")
+            assert res1["ok"] is True
+            assert res1["data"]["thought_summary"] == "Checking coal supply"
+
+            res2 = handle.set_thought("Refueling drills")
+            assert res2["ok"] is True
+            assert res2["data"]["thought_summary"] == "Refueling drills"
+
+            assert backend.thoughts == [
+                ("think-sync", "Checking coal supply"),
+                ("think-sync", "Refueling drills"),
+            ]
 
 
 # --- PR-3 Review Follow-up Hardening Tests ---

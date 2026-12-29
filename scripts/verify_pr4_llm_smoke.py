@@ -34,6 +34,13 @@ SYSTEM_PROMPT = (
 )
 
 
+def _safe_parse_json(raw_text: str) -> Any:
+    try:
+        return json.loads(raw_text)
+    except json.JSONDecodeError:
+        return {"raw": raw_text}
+
+
 def _detect_provider(requested: str | None) -> tuple[str | None, str | None]:
     candidates = [
         ("openai", "OPENAI_API_KEY"),
@@ -199,7 +206,7 @@ async def _run_gemini_loop(
             parts.append(
                 types.Part.from_function_response(
                     name=call.name,
-                    response={"result": json.loads(out_text)},
+                    response={"result": _safe_parse_json(out_text)},
                 )
             )
         contents.append(types.Content(role="user", parts=parts))
@@ -220,22 +227,37 @@ async def _run_smoke(provider: str, api_key: str, broker_url: str, max_turns: in
     async with stdio_client(params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
+            # Clean up any leftover llm-1 from an earlier interrupted run (ignore 404/not-found).
+            try:
+                await session.call_tool("remove_agent", {"agent_id": "llm-1"})
+            except Exception:
+                pass
+
             tools = (await session.list_tools()).tools
-            if provider == "openai":
-                trace = await _run_openai_loop(session, tools, api_key, max_turns)
-            elif provider == "anthropic":
-                trace = await _run_anthropic_loop(session, tools, api_key, max_turns)
-            else:
-                trace = await _run_gemini_loop(session, tools, api_key, max_turns)
-            state_res = await session.call_tool("get_agent_state", {"agent_id": "llm-1"})
-            state_data = json.loads(state_res.content[0].text if state_res.content else "{}")
-            await session.call_tool("remove_agent", {"agent_id": "llm-1"})
-            return {
-                "provider": provider,
-                "turns": len(trace),
-                "iron_ore": int(state_data.get("inventory", {}).get("iron-ore", 0)),
-                "trace": trace,
-            }
+            try:
+                if provider == "openai":
+                    trace = await _run_openai_loop(session, tools, api_key, max_turns)
+                elif provider == "anthropic":
+                    trace = await _run_anthropic_loop(session, tools, api_key, max_turns)
+                else:
+                    trace = await _run_gemini_loop(session, tools, api_key, max_turns)
+                state_res = await session.call_tool("get_agent_state", {"agent_id": "llm-1"})
+                raw_state = state_res.content[0].text if state_res.content else "{}"
+                parsed_state = _safe_parse_json(raw_state)
+                state_data = parsed_state if isinstance(parsed_state, dict) else {}
+                inventory = state_data.get("inventory")
+                iron_ore = int(inventory.get("iron-ore", 0)) if isinstance(inventory, dict) else 0
+                return {
+                    "provider": provider,
+                    "turns": len(trace),
+                    "iron_ore": iron_ore,
+                    "trace": trace,
+                }
+            finally:
+                try:
+                    await session.call_tool("remove_agent", {"agent_id": "llm-1"})
+                except Exception:
+                    pass
 
 
 def main(argv: list[str] | None = None) -> int:
