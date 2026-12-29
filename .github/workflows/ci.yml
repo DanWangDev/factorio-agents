@@ -25,7 +25,10 @@ jobs:
           python-version: "3.12"
 
       - name: Install unit test dependencies
-        run: python -m pip install --upgrade pip && pip install fastapi uvicorn pydantic httpx websockets mcp pytest pytest-asyncio pyyaml
+        run: python -m pip install --upgrade pip && pip install fastapi uvicorn pydantic httpx websockets "mcp>=1.2,<2" pytest pytest-asyncio pyyaml ruff
+
+      - name: Run ruff lint
+        run: ruff check bridge scripts examples
 
       - name: Run unit tests
         run: pytest -m unit -v -W error
