@@ -3,6 +3,9 @@
 
 local overlay = require("overlay")
 local telemetry = require("telemetry")
+local pathing = require("pathing")
+local actions = require("actions")
+local scan = require("scan")
 
 local PALETTE = {
   "#38BDF8",
@@ -87,6 +90,11 @@ local function ensure_storage()
   storage.entity_owners = storage.entity_owners or {}
   storage.tracked_poles = storage.tracked_poles or {}
   storage.landmarks = storage.landmarks or {}
+  storage.path_requests = storage.path_requests or {}
+  storage.path_retries = storage.path_retries or {}
+  if storage.next_task_seq == nil then
+    storage.next_task_seq = 0
+  end
   if storage.overlay_enabled == nil then
     storage.overlay_enabled = true
   end
@@ -98,7 +106,9 @@ local function ensure_storage()
     agent.stats = agent.stats or { mined = 0, crafted = 0, placed = 0 }
     agent.path_waypoints = agent.path_waypoints or {}
     agent.render_objects = agent.render_objects or {}
-    agent.active_task = agent.active_task or { kind = "idle" }
+    agent.active_task = agent.active_task or { kind = "idle", status = "idle" }
+    agent.completed_tasks = agent.completed_tasks or {}
+    agent.completed_task_order = agent.completed_task_order or {}
     if agent.paused == nil then
       agent.paused = false
     end
@@ -184,7 +194,8 @@ local function remove_agent_record(agent_id, reason, destroy_entity)
   if not agent then
     return false
   end
-  overlay.on_agent_removed(agent_id, reason)
+  pathing.clear_agent_requests(agent_id, nil)
+  overlay.on_agent_removed(agent_id, reason, true)
   if destroy_entity and agent.entity and agent.entity.valid then
     agent.entity.destroy()
   end
@@ -326,10 +337,13 @@ local function handle_spawn_agent(req)
     active_task = {
       task_id = nil,
       kind = "idle",
+      status = "idle",
       target = nil,
       started_tick = game.tick,
       eta_tick = nil,
     },
+    completed_tasks = {},
+    completed_task_order = {},
     path_waypoints = {},
     thought_summary = "",
     thought_tick = 0,
@@ -444,6 +458,235 @@ local function handle_check_overlays(req)
   return make_ok(req.req_id, overlay.check_all_overlays())
 end
 
+local function require_unpaused_agent(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return nil, err
+  end
+  if agent.paused then
+    return nil, make_err(
+      req.req_id,
+      "AGENT_PAUSED",
+      "Agent '" .. agent.agent_id .. "' is currently paused",
+      { agent_id = agent.agent_id, action = req.action },
+      "Resume the agent via POST /api/agents/{id}/resume before dispatching actions."
+    )
+  end
+  return agent, nil
+end
+
+local function wrap_action_result(req_id, data, err_obj)
+  if err_obj then
+    return make_err(req_id, err_obj.code or "ACTION_FAILED", err_obj.message or "Action failed", err_obj.details, err_obj.hint)
+  end
+  return make_ok(req_id, data)
+end
+
+local function handle_move_to(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local params = req.params or {}
+  local x = tonumber(params.x)
+  local y = tonumber(params.y)
+  if x == nil or y == nil then
+    return make_err(req.req_id, "INVALID_PARAMS", "move_to requires numeric x and y", params, "Pass numeric { x, y } coordinates.")
+  end
+  local radius = tonumber(params.radius) or 1.0
+  if radius < 0.2 then
+    radius = 0.2
+  elseif radius > 16.0 then
+    radius = 16.0
+  end
+  actions.cancel_active_task(agent, true)
+  local data = pathing.start_move_to(agent, { x = x, y = y }, radius)
+  overlay.sync_all_overlays()
+  return make_ok(req.req_id, data)
+end
+
+local function handle_mine_nearest(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = actions.mine_nearest(agent, req.params or {})
+  if not act_err then
+    overlay.sync_all_overlays()
+  end
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
+local function handle_craft_item(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = actions.craft_item(agent, req.params or {})
+  if not act_err then
+    overlay.sync_all_overlays()
+  end
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
+local function handle_place_entity(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = actions.place_entity(agent, req.params or {})
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
+local function handle_rotate_entity(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = actions.rotate_entity(agent, req.params or {})
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
+local function handle_pick_up_entity(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = actions.pick_up_entity(agent, req.params or {})
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
+local function handle_insert_items(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = actions.insert_items(agent, req.params or {})
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
+local function handle_take_items(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = actions.take_items(agent, req.params or {})
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
+local function handle_set_recipe(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = actions.set_recipe(agent, req.params or {})
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
+local function handle_set_research(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = actions.set_research(agent, req.params or {})
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
+local function handle_cancel_task(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  local data = actions.cancel_active_task(agent, true)
+  overlay.sync_all_overlays()
+  return make_ok(req.req_id, data)
+end
+
+local function handle_get_task_status(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  return make_ok(req.req_id, actions.get_task_status(agent, req.params or {}))
+end
+
+local function handle_wait_ticks(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = actions.wait_ticks(agent, req.params or {})
+  if not act_err then
+    overlay.sync_all_overlays()
+  end
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
+local function handle_scan_resources(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  return make_ok(req.req_id, scan.scan_resources(agent, req.params or {}))
+end
+
+local function handle_scan_entities(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  return make_ok(req.req_id, scan.scan_entities(agent, req.params or {}))
+end
+
+local function handle_inspect_entity(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  local data, err_code, err_msg = scan.inspect_entity(agent, req.params or {})
+  if err_code then
+    return make_err(req.req_id, err_code, err_msg, req.params or {}, "Call scan_entities to locate a valid unit_number or position.")
+  end
+  return make_ok(req.req_id, data)
+end
+
+local function handle_check_placement(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  local data, err_code, err_msg = scan.check_placement(agent, req.params or {})
+  if err_code then
+    return make_err(req.req_id, err_code, err_msg, req.params or {}, "Provide a valid entity name, numeric coordinates, and cardinal string direction.")
+  end
+  return make_ok(req.req_id, data)
+end
+
+local function handle_get_recipes(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  return make_ok(req.req_id, scan.get_recipes(agent, req.params or {}))
+end
+
+local function handle_get_technologies(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  return make_ok(req.req_id, scan.get_technologies(agent, req.params or {}))
+end
+
 local ACTION_HANDLERS = {
   ping = handle_ping,
   spawn_agent = handle_spawn_agent,
@@ -455,6 +698,26 @@ local ACTION_HANDLERS = {
   set_overlay_enabled = handle_set_overlay_enabled,
   get_telemetry = handle_get_telemetry,
   check_overlays = handle_check_overlays,
+  -- PR-3 hybrid fair-play character actions & bounded inspection
+  move_to = handle_move_to,
+  mine_nearest = handle_mine_nearest,
+  craft_item = handle_craft_item,
+  place_entity = handle_place_entity,
+  rotate_entity = handle_rotate_entity,
+  pick_up_entity = handle_pick_up_entity,
+  insert_items = handle_insert_items,
+  take_items = handle_take_items,
+  set_recipe = handle_set_recipe,
+  set_research = handle_set_research,
+  cancel_task = handle_cancel_task,
+  get_task_status = handle_get_task_status,
+  wait_ticks = handle_wait_ticks,
+  scan_resources = handle_scan_resources,
+  scan_entities = handle_scan_entities,
+  inspect_entity = handle_inspect_entity,
+  check_placement = handle_check_placement,
+  get_recipes = handle_get_recipes,
+  get_technologies = handle_get_technologies,
 }
 
 local function dispatch_rpc(raw_param)
@@ -522,6 +785,9 @@ local function handle_entity_built(event)
   if not entity or not entity.valid then
     return
   end
+  if entity.unit_number and storage.pending_build_agent_id then
+    storage.entity_owners[entity.unit_number] = storage.pending_build_agent_id
+  end
   if entity.type == "electric-pole" and entity.unit_number then
     storage.tracked_poles[entity.unit_number] = entity
   end
@@ -583,8 +849,16 @@ script.on_event(defines.events.on_gui_click, function(event)
   overlay.handle_gui_click(event)
 end)
 
+script.on_event(defines.events.on_script_path_request_finished, function(event)
+  ensure_storage()
+  pathing.on_path_finished(event)
+end)
+
 script.on_event(defines.events.on_tick, function(event)
   local tick = event.tick
+  pathing.on_tick(tick)
+  actions.on_tick(tick)
+
   if (tick % 6) == 0 then
     overlay.update_pip_cameras()
   end

@@ -1,0 +1,1438 @@
+-- Fair-play character actions and on_tick task stepper for Factorio 2.1 base game.
+-- All mutable state lives in `storage`; zero mutable file-local caches.
+
+local overlay = require("overlay")
+local pathing = require("pathing")
+local scan = require("scan")
+
+local M = {}
+
+local CRAFT_PROBE_TICKS = 10
+
+local function round2(value)
+  return math.floor((value * 100) + 0.5) / 100
+end
+
+local function distance_2d(a, b)
+  local dx = a.x - b.x
+  local dy = a.y - b.y
+  return math.sqrt(dx * dx + dy * dy)
+end
+
+local function sorted_agent_ids()
+  local ids = {}
+  for agent_id, _ in pairs(storage.agents or {}) do
+    ids[#ids + 1] = agent_id
+  end
+  table.sort(ids)
+  return ids
+end
+
+local function next_task_id(agent_id)
+  storage.next_task_seq = (storage.next_task_seq or 0) + 1
+  return agent_id .. "-t" .. tostring(storage.next_task_seq)
+end
+
+local function get_char_inv(char)
+  return char.get_inventory(defines.inventory.character_main)
+end
+
+local function get_mining_speed(char)
+  local ok, speed = pcall(function()
+    return char.character_mining_speed
+  end)
+  if ok and type(speed) == "number" and speed > 0 then
+    return speed
+  end
+  local ok2, proto_speed = pcall(function()
+    return char.prototype.mining_speed
+  end)
+  if ok2 and type(proto_speed) == "number" and proto_speed > 0 then
+    return proto_speed
+  end
+  return 0.5
+end
+
+local function compute_mining_ticks(char, target)
+  local mining_time = 1.0
+  local ok, props = pcall(function()
+    return target.prototype.mineable_properties
+  end)
+  if ok and props and type(props.mining_time) == "number" and props.mining_time > 0 then
+    mining_time = props.mining_time
+  end
+  local speed = get_mining_speed(char)
+  return math.max(1, math.ceil((mining_time / speed) * 60))
+end
+
+local function cancel_native_crafting(char)
+  pcall(function()
+    local guard = 0
+    while char.crafting_queue_size and char.crafting_queue_size > 0 and guard < 64 do
+      guard = guard + 1
+      local first = char.crafting_queue[1]
+      if not first then
+        break
+      end
+      char.cancel_crafting({ index = 1, count = first.count or 1 })
+    end
+  end)
+end
+
+local function refund_script_craft(char, task)
+  if not task or not task.deducted_ingredients then
+    return
+  end
+  local inv = get_char_inv(char)
+  if not inv or not inv.valid then
+    return
+  end
+  for _, ing in ipairs(task.deducted_ingredients) do
+    inv.insert({ name = ing.name, count = ing.count })
+  end
+  task.deducted_ingredients = nil
+end
+
+local function finish_task(agent, status, result, err_obj)
+  local task = agent.active_task
+  local tid = task and task.task_id or nil
+  local kind = task and task.kind or "idle"
+  local pos = (agent.entity and agent.entity.valid) and {
+    x = round2(agent.entity.position.x),
+    y = round2(agent.entity.position.y),
+  } or { x = 0, y = 0 }
+
+  if tid then
+    pathing.record_completed_task(agent, {
+      task_id = tid,
+      kind = kind,
+      status = status,
+      progress = status == "completed" and 1.0 or (task and task.progress or 0.0),
+      position = pos,
+      completed_tick = game.tick,
+      result = result,
+      error = err_obj,
+    })
+  end
+
+  agent.active_task = {
+    task_id = nil,
+    kind = "idle",
+    status = "idle",
+    target = nil,
+    started_tick = game.tick,
+    eta_tick = nil,
+  }
+end
+
+function M.cancel_active_task(agent, record_cancelled)
+  local task = agent.active_task
+  if not task or task.kind == "idle" or not task.task_id then
+    return {
+      cancelled = false,
+      task_id = nil,
+      previous_kind = "idle",
+    }
+  end
+
+  local prev_id = task.task_id
+  local prev_kind = task.kind
+
+  if prev_kind == "walking" then
+    pathing.clear_agent_requests(agent.agent_id, prev_id)
+    agent.path_waypoints = {}
+    overlay.clear_agent_path(agent)
+  elseif prev_kind == "crafting" and agent.entity and agent.entity.valid then
+    if task.craft_mode == "native" then
+      cancel_native_crafting(agent.entity)
+    elseif task.craft_mode == "script" then
+      refund_script_craft(agent.entity, task)
+    end
+  end
+
+  if record_cancelled ~= false then
+    finish_task(agent, "cancelled", { cancelled = true, previous_kind = prev_kind }, nil)
+  else
+    agent.active_task = {
+      task_id = nil,
+      kind = "idle",
+      status = "idle",
+      target = nil,
+      started_tick = game.tick,
+      eta_tick = nil,
+    }
+  end
+
+  return {
+    cancelled = true,
+    task_id = prev_id,
+    previous_kind = prev_kind,
+  }
+end
+
+local function find_nearest_minable(char, params)
+  local surface = char.surface
+  local radius = math.min(32, math.max(1, tonumber(params.radius) or 10))
+  local filter = {
+    position = char.position,
+    radius = radius,
+  }
+  if type(params.resource) == "string" and params.resource ~= "" then
+    filter.type = "resource"
+    filter.name = params.resource
+  elseif type(params.name) == "string" and params.name ~= "" then
+    filter.name = params.name
+  else
+    filter.type = "resource"
+  end
+
+  local candidates = surface.find_entities_filtered(filter)
+  local best = nil
+  local best_dist = math.huge
+  for _, ent in ipairs(candidates) do
+    if ent and ent.valid and ent ~= char and ent.minable then
+      local d = distance_2d(char.position, ent.position)
+      if d < best_dist then
+        best_dist = d
+        best = ent
+      end
+    end
+  end
+  return best, best_dist
+end
+
+function M.mine_nearest(agent, params)
+  local char = agent.entity
+  local count = math.min(100, math.max(1, math.floor(tonumber(params.count) or 1)))
+  local target, dist = find_nearest_minable(char, params)
+
+  if not target then
+    local wanted = params.resource or params.name or "resource"
+    return nil, {
+      code = "RESOURCE_NOT_FOUND",
+      message = "No minable '" .. tostring(wanted) .. "' found within radius " .. tostring(params.radius or 10),
+      details = { resource = params.resource, name = params.name, radius = params.radius or 10 },
+      hint = "Call scan_resources to locate a patch and move_to its nearest_tile first.",
+    }
+  end
+
+  -- Reject resources requiring mining fluid (e.g., uranium-ore).
+  local mine_props = target.prototype.mineable_properties
+  if mine_props and mine_props.required_fluid ~= nil then
+    return nil, {
+      code = "REQUIRES_FLUID",
+      message = "Resource '" .. target.name .. "' requires fluid '" .. tostring(mine_props.required_fluid) .. "' and cannot be hand-mined",
+      details = { resource = target.name, required_fluid = mine_props.required_fluid },
+      hint = "Use an electric mining drill supplied with " .. tostring(mine_props.required_fluid) .. ".",
+    }
+  end
+
+  if not char.can_reach_entity(target) then
+    local max_reach = (target.type == "resource") and (char.resource_reach_distance or 2.7) or (char.reach_distance or 10)
+    return nil, {
+      code = "OUT_OF_REACH",
+      message = "Target '" .. target.name .. "' is out of reach (" .. tostring(round2(dist)) .. " > " .. tostring(round2(max_reach)) .. " tiles)",
+      details = {
+        target = target.name,
+        position = { x = round2(target.position.x), y = round2(target.position.y) },
+        distance = round2(dist),
+        max_reach = round2(max_reach),
+      },
+      hint = "Call move_to within " .. tostring(math.max(1, math.floor(max_reach))) .. " tiles of (" .. tostring(round2(target.position.x)) .. ", " .. tostring(round2(target.position.y)) .. ") first.",
+    }
+  end
+
+  M.cancel_active_task(agent, true)
+
+  local unit_ticks = compute_mining_ticks(char, target)
+  local total_ticks = unit_ticks * count
+  local tid = next_task_id(agent.agent_id)
+
+  agent.active_task = {
+    task_id = tid,
+    kind = "mining",
+    status = "running",
+    target = { x = round2(target.position.x), y = round2(target.position.y), name = target.name },
+    target_entity = target,
+    target_name = target.name,
+    target_is_resource = target.type == "resource",
+    requested_count = count,
+    mined_count = 0,
+    unit_ticks = unit_ticks,
+    remaining_unit_ticks = unit_ticks,
+    started_tick = game.tick,
+    eta_tick = game.tick + total_ticks,
+    progress = 0.0,
+  }
+
+  return {
+    task_id = tid,
+    kind = "mining",
+    status = "running",
+    target = target.name,
+    count = count,
+    eta_ticks = total_ticks,
+  }, nil
+end
+
+local function check_direct_ingredients(char, recipe_proto, units)
+  local inv = get_char_inv(char)
+  local missing = {}
+  local has_missing = false
+  for _, ing in ipairs(recipe_proto.ingredients or {}) do
+    if ing.type == "fluid" then
+      return false, nil, {
+        code = "CANNOT_HAND_CRAFT",
+        message = "Recipe '" .. recipe_proto.name .. "' requires fluid '" .. ing.name .. "' and cannot be hand-crafted",
+        details = { recipe = recipe_proto.name, fluid = ing.name },
+        hint = "Use an assembling machine with fluid pipes for this recipe.",
+      }
+    end
+    local needed = (ing.amount or 1) * units
+    local have = inv and inv.valid and inv.get_item_count(ing.name) or 0
+    if have < needed then
+      has_missing = true
+      missing[ing.name] = {
+        needed = needed,
+        have = have,
+        missing = needed - have,
+      }
+    end
+  end
+  if has_missing then
+    return false, missing, nil
+  end
+  return true, nil, nil
+end
+
+local function deduct_one_unit_ingredients(char, recipe_proto)
+  local inv = get_char_inv(char)
+  if not inv or not inv.valid then
+    return nil, "Character inventory invalid"
+  end
+  local deducted = {}
+  for _, ing in ipairs(recipe_proto.ingredients or {}) do
+    local needed = ing.amount or 1
+    if inv.get_item_count(ing.name) < needed then
+      for _, prev in ipairs(deducted) do
+        inv.insert(prev)
+      end
+      return nil, "Missing ingredient " .. ing.name
+    end
+    local removed = inv.remove({ name = ing.name, count = needed })
+    if removed < needed then
+      if removed > 0 then
+        inv.insert({ name = ing.name, count = removed })
+      end
+      for _, prev in ipairs(deducted) do
+        inv.insert(prev)
+      end
+      return nil, "Insufficient ingredient " .. ing.name
+    end
+    deducted[#deducted + 1] = { name = ing.name, count = removed }
+  end
+  return deducted, nil
+end
+
+local function complete_one_script_craft(agent, task)
+  local char = agent.entity
+  local inv = get_char_inv(char)
+  local recipe_proto = prototypes.recipe[task.recipe]
+  if not recipe_proto or not inv or not inv.valid then
+    return false, "Recipe or inventory invalid"
+  end
+
+  local prod_stats = nil
+  local ok_stats, stats = pcall(function()
+    return char.force.get_item_production_statistics(char.surface)
+  end)
+  if ok_stats and stats then
+    prod_stats = stats
+  end
+
+  -- Record consumed ingredients in LuaFlowStatistics
+  if prod_stats and task.deducted_ingredients then
+    for _, ing in ipairs(task.deducted_ingredients) do
+      pcall(function()
+        prod_stats.on_flow(ing.name, -ing.count)
+      end)
+    end
+  end
+
+  -- Insert crafted products and record in LuaFlowStatistics
+  local produced = {}
+  for _, prod in ipairs(recipe_proto.products or {}) do
+    if prod.type ~= "fluid" then
+      local qty = prod.amount or prod.amount_min or 1
+      if qty > 0 then
+        local inserted = inv.insert({ name = prod.name, count = qty })
+        if inserted < qty then
+          -- Spill or report inventory full? Refund deducted ingredients and fail cleanly.
+          if inserted > 0 then
+            inv.remove({ name = prod.name, count = inserted })
+          end
+          refund_script_craft(char, task)
+          return false, "INVENTORY_FULL"
+        end
+        produced[prod.name] = (produced[prod.name] or 0) + inserted
+        if prod_stats then
+          pcall(function()
+            prod_stats.on_flow(prod.name, inserted)
+          end)
+        end
+      end
+    end
+  end
+
+  task.deducted_ingredients = nil
+  task.crafted_count = (task.crafted_count or 0) + 1
+  agent.stats.crafted = (agent.stats.crafted or 0) + 1
+  return true, produced
+end
+
+function M.craft_item(agent, params)
+  local char = agent.entity
+  local recipe_name = params.recipe
+  local count = math.min(100, math.max(1, math.floor(tonumber(params.count) or 1)))
+
+  local recipe_proto = prototypes.recipe[recipe_name]
+  if not recipe_proto then
+    return nil, {
+      code = "UNKNOWN_RECIPE",
+      message = "Unknown recipe: '" .. tostring(recipe_name) .. "'",
+      details = { recipe = recipe_name },
+      hint = "Call get_recipes to inspect valid unlocked recipes.",
+    }
+  end
+
+  local force_recipe = char.force.recipes[recipe_name]
+  if not force_recipe or not force_recipe.enabled then
+    return nil, {
+      code = "RECIPE_LOCKED",
+      message = "Recipe '" .. recipe_name .. "' is not unlocked for force '" .. char.force.name .. "'",
+      details = { recipe = recipe_name },
+      hint = "Call get_technologies to research the technology that unlocks this recipe.",
+    }
+  end
+
+  local categories = char.prototype.crafting_categories or {}
+  local cat = recipe_proto.category or "crafting"
+  if not categories[cat] then
+    return nil, {
+      code = "CANNOT_HAND_CRAFT",
+      message = "Recipe '" .. recipe_name .. "' (category '" .. cat .. "') cannot be hand-crafted",
+      details = { recipe = recipe_name, category = cat },
+      hint = "Craft this item inside an appropriate machine such as a furnace or assembling machine.",
+    }
+  end
+
+  local ok_ing, missing, fluid_err = check_direct_ingredients(char, recipe_proto, count)
+  if fluid_err then
+    return nil, fluid_err
+  end
+
+  local craftable_via_engine = 0
+  local ok_cc, cc = pcall(function() return char.get_craftable_count(recipe_name) end)
+  if ok_cc and type(cc) == "number" then
+    craftable_via_engine = cc
+  end
+
+  if not ok_ing and craftable_via_engine < count then
+    return nil, {
+      code = "MISSING_ITEM",
+      message = "Missing ingredients to craft " .. tostring(count) .. "x '" .. recipe_name .. "'",
+      details = { recipe = recipe_name, count = count, missing = missing or {} },
+      hint = "Mine, smelt, or craft the missing ingredients first.",
+    }
+  end
+
+  M.cancel_active_task(agent, true)
+
+  local unit_ticks = math.max(1, math.ceil((recipe_proto.energy or 0.5) * 60))
+  local total_ticks = unit_ticks * count
+  local tid = next_task_id(agent.agent_id)
+
+  -- Try native playerless begin_crafting first; on_tick falls back to script crafting if stalled.
+  local started_native = 0
+  local ok_bc, bc = pcall(function()
+    return char.begin_crafting({ count = count, recipe = recipe_name, silent = true })
+  end)
+  if ok_bc and type(bc) == "number" and bc > 0 then
+    started_native = bc
+  end
+
+  if started_native >= count then
+    agent.active_task = {
+      task_id = tid,
+      kind = "crafting",
+      status = "running",
+      craft_mode = "native",
+      recipe = recipe_name,
+      target = { recipe = recipe_name, count = count },
+      requested_count = count,
+      crafted_count = 0,
+      unit_ticks = unit_ticks,
+      remaining_unit_ticks = unit_ticks,
+      initial_queue_size = char.crafting_queue_size or 0,
+      initial_queue_progress = char.crafting_queue_progress or 0,
+      probe_ticks_elapsed = 0,
+      started_tick = game.tick,
+      eta_tick = game.tick + total_ticks,
+      progress = 0.0,
+    }
+  else
+    if started_native > 0 then
+      cancel_native_crafting(char)
+    end
+    if not ok_ing then
+      return nil, {
+        code = "MISSING_ITEM",
+        message = "Missing direct ingredients to script-craft " .. tostring(count) .. "x '" .. recipe_name .. "'",
+        details = { recipe = recipe_name, count = count, missing = missing or {} },
+        hint = "Craft intermediate ingredients explicitly before crafting '" .. recipe_name .. "'.",
+      }
+    end
+    local deducted, deduct_err = deduct_one_unit_ingredients(char, recipe_proto)
+    if not deducted then
+      return nil, {
+        code = "MISSING_ITEM",
+        message = deduct_err or "Missing ingredients",
+        details = { recipe = recipe_name, count = count },
+        hint = "Ensure required ingredients are in the character main inventory.",
+      }
+    end
+    agent.active_task = {
+      task_id = tid,
+      kind = "crafting",
+      status = "running",
+      craft_mode = "script",
+      recipe = recipe_name,
+      target = { recipe = recipe_name, count = count },
+      requested_count = count,
+      crafted_count = 0,
+      unit_ticks = unit_ticks,
+      remaining_unit_ticks = unit_ticks,
+      deducted_ingredients = deducted,
+      started_tick = game.tick,
+      eta_tick = game.tick + total_ticks,
+      progress = 0.0,
+    }
+  end
+
+  return {
+    task_id = tid,
+    kind = "crafting",
+    status = "running",
+    recipe = recipe_name,
+    count = count,
+    craft_mode = agent.active_task.craft_mode,
+    eta_ticks = total_ticks,
+  }, nil
+end
+
+function M.place_entity(agent, params)
+  local char = agent.entity
+  local surface = char.surface
+  local name = params.name
+  local proto = prototypes.entity[name]
+  if not proto then
+    return nil, {
+      code = "UNKNOWN_ENTITY",
+      message = "Unknown entity prototype: '" .. tostring(name) .. "'",
+      details = { name = name },
+      hint = "Use a valid Factorio base-game entity name such as 'stone-furnace' or 'burner-mining-drill'.",
+    }
+  end
+
+  local dir_str = params.direction or "north"
+  local dir_enum = scan.dir_to_enum(dir_str)
+  if dir_enum == nil then
+    return nil, {
+      code = "INVALID_PARAMS",
+      message = "Invalid direction '" .. tostring(dir_str) .. "'",
+      details = { direction = dir_str },
+      hint = "Use one of: 'north', 'east', 'south', 'west'.",
+    }
+  end
+
+  local pos = { x = tonumber(params.x), y = tonumber(params.y) }
+  if not pos.x or not pos.y then
+    return nil, {
+      code = "INVALID_PARAMS",
+      message = "x and y must be numeric coordinates",
+      details = { x = params.x, y = params.y },
+      hint = "Provide numeric x and y coordinates.",
+    }
+  end
+
+  local items_to_place = proto.items_to_place_this
+  if not items_to_place or #items_to_place == 0 then
+    return nil, {
+      code = "NOT_PLACEABLE",
+      message = "Entity '" .. name .. "' cannot be placed from an inventory item",
+      details = { name = name },
+      hint = "Only buildable entity prototypes can be placed.",
+    }
+  end
+
+  local dist = distance_2d(char.position, pos)
+  local max_reach = char.build_distance or 10
+  if dist > max_reach then
+    return nil, {
+      code = "OUT_OF_REACH",
+      message = "Build position (" .. tostring(round2(pos.x)) .. ", " .. tostring(round2(pos.y)) .. ") is out of reach (" .. tostring(round2(dist)) .. " > " .. tostring(max_reach) .. ")",
+      details = {
+        position = { x = round2(pos.x), y = round2(pos.y) },
+        distance = round2(dist),
+        max_reach = max_reach,
+      },
+      hint = "Call move_to within " .. tostring(math.floor(max_reach)) .. " tiles of the build position first.",
+    }
+  end
+
+  local inv = get_char_inv(char)
+  local chosen_item = nil
+  local chosen_count = 1
+  for _, entry in ipairs(items_to_place) do
+    local needed = entry.count or 1
+    if inv and inv.valid and inv.get_item_count(entry.name) >= needed then
+      chosen_item = entry.name
+      chosen_count = needed
+      break
+    end
+  end
+
+  if not chosen_item then
+    local first = items_to_place[1]
+    local needed = first.count or 1
+    local have = (inv and inv.valid) and inv.get_item_count(first.name) or 0
+    return nil, {
+      code = "MISSING_ITEM",
+      message = "Missing '" .. first.name .. "' to place '" .. name .. "' (have " .. tostring(have) .. ", need " .. tostring(needed) .. ")",
+      details = { item = first.name, needed = needed, have = have, missing = needed - have },
+      hint = "Craft or obtain '" .. first.name .. "' before calling place_entity.",
+    }
+  end
+
+  local can_place = surface.can_place_entity({
+    name = name,
+    position = pos,
+    direction = dir_enum,
+    force = char.force,
+    build_check_type = defines.build_check_type.manual,
+  })
+  if not can_place then
+    local blocker, nearest = scan.find_blocker_and_nearest(surface, name, pos, proto)
+    local hint = nearest
+      and ("Retry place_entity at nearest_valid_position (" .. tostring(nearest.x) .. ", " .. tostring(nearest.y) .. ") or call check_placement.")
+      or "Choose an unobstructed location (mining drills also require ore tiles underneath)."
+    return nil, {
+      code = "COLLISION",
+      message = "Cannot place '" .. name .. "' at (" .. tostring(round2(pos.x)) .. ", " .. tostring(round2(pos.y)) .. ")",
+      details = {
+        name = name,
+        position = { x = round2(pos.x), y = round2(pos.y) },
+        direction = dir_str,
+        blocking_entity = blocker,
+        nearest_valid_position = nearest,
+      },
+      hint = hint,
+    }
+  end
+
+  local removed = inv.remove({ name = chosen_item, count = chosen_count })
+  if removed < chosen_count then
+    if removed > 0 then
+      inv.insert({ name = chosen_item, count = removed })
+    end
+    return nil, {
+      code = "MISSING_ITEM",
+      message = "Failed to deduct '" .. chosen_item .. "' from inventory",
+      details = { item = chosen_item, needed = chosen_count, removed = removed },
+      hint = "Verify agent inventory via get_state.",
+    }
+  end
+
+  storage.pending_build_agent_id = agent.agent_id
+  local ok_create, created = pcall(function()
+    return surface.create_entity({
+      name = name,
+      position = pos,
+      direction = dir_enum,
+      force = char.force,
+      raise_built = true,
+    })
+  end)
+  storage.pending_build_agent_id = nil
+
+  if not ok_create or not created or not created.valid then
+    inv.insert({ name = chosen_item, count = chosen_count })
+    return nil, {
+      code = "PLACE_FAILED",
+      message = "Engine failed to create '" .. name .. "' (item refunded)",
+      details = { name = name, position = pos, error = not ok_create and tostring(created) or nil },
+      hint = "Call check_placement to confirm valid build coordinates.",
+    }
+  end
+
+  if created.unit_number then
+    storage.entity_owners = storage.entity_owners or {}
+    storage.entity_owners[created.unit_number] = agent.agent_id
+  end
+  agent.stats.placed = (agent.stats.placed or 0) + 1
+
+  return {
+    unit_number = created.unit_number,
+    name = created.name,
+    position = { x = round2(created.position.x), y = round2(created.position.y) },
+    direction = scan.enum_to_dir(created.direction),
+    owner_agent_id = agent.agent_id,
+  }, nil
+end
+
+function M.rotate_entity(agent, params)
+  local char = agent.entity
+  local target, err_code, err_msg = scan.resolve_entity(char.surface, char, params)
+  if not target then
+    return nil, {
+      code = err_code,
+      message = err_msg,
+      details = params,
+      hint = "Call scan_entities to obtain a valid unit_number or position.",
+    }
+  end
+
+  if not char.can_reach_entity(target) then
+    local dist = distance_2d(char.position, target.position)
+    local max_reach = char.reach_distance or 10
+    return nil, {
+      code = "OUT_OF_REACH",
+      message = "Entity '" .. target.name .. "' is out of reach",
+      details = { distance = round2(dist), max_reach = max_reach, unit_number = target.unit_number },
+      hint = "Call move_to within " .. tostring(math.floor(max_reach)) .. " tiles first.",
+    }
+  end
+
+  if not target.supports_direction then
+    return nil, {
+      code = "NOT_ROTATABLE",
+      message = "Entity '" .. target.name .. "' does not support rotation",
+      details = { unit_number = target.unit_number, name = target.name },
+      hint = "Only directional entities (drills, inserters, belts, assemblers with fluids) can be rotated.",
+    }
+  end
+
+  if params.direction ~= nil then
+    local dir_enum = scan.dir_to_enum(params.direction)
+    if dir_enum == nil then
+      return nil, {
+        code = "INVALID_PARAMS",
+        message = "Invalid direction '" .. tostring(params.direction) .. "'",
+        details = { direction = params.direction },
+        hint = "Use one of: 'north', 'east', 'south', 'west'.",
+      }
+    end
+    target.direction = dir_enum
+  else
+    target.rotate({ reverse = params.reverse == true })
+  end
+
+  return {
+    unit_number = target.unit_number,
+    name = target.name,
+    direction = scan.enum_to_dir(target.direction),
+  }, nil
+end
+
+function M.pick_up_entity(agent, params)
+  local char = agent.entity
+  local target, err_code, err_msg = scan.resolve_entity(char.surface, char, params)
+  if not target then
+    return nil, {
+      code = err_code,
+      message = err_msg,
+      details = params,
+      hint = "Call scan_entities to obtain a valid unit_number or position.",
+    }
+  end
+
+  if target.type == "character" then
+    return nil, {
+      code = "INVALID_TARGET",
+      message = "Cannot pick up a character entity",
+      details = { unit_number = target.unit_number, name = target.name },
+      hint = "Target a placed building, tree, or rock instead.",
+    }
+  end
+
+  if not char.can_reach_entity(target) then
+    local dist = distance_2d(char.position, target.position)
+    local max_reach = char.reach_distance or 10
+    return nil, {
+      code = "OUT_OF_REACH",
+      message = "Entity '" .. target.name .. "' is out of reach",
+      details = { distance = round2(dist), max_reach = max_reach, unit_number = target.unit_number },
+      hint = "Call move_to within " .. tostring(math.floor(max_reach)) .. " tiles first.",
+    }
+  end
+
+  if not target.minable then
+    return nil, {
+      code = "NOT_MINABLE",
+      message = "Entity '" .. target.name .. "' cannot be picked up",
+      details = { unit_number = target.unit_number, name = target.name },
+      hint = "Choose a minable building or entity.",
+    }
+  end
+
+  local t_name = target.name
+  local t_unit = target.unit_number
+  local ok = char.mine_entity(target, false)
+  if not ok then
+    return nil, {
+      code = "INVENTORY_FULL",
+      message = "Could not pick up '" .. t_name .. "' because character inventory is full",
+      details = { unit_number = t_unit, name = t_name },
+      hint = "Deposit items into a chest or furnace before picking up entities.",
+    }
+  end
+
+  return {
+    picked_up = true,
+    unit_number = t_unit,
+    name = t_name,
+  }, nil
+end
+
+local function resolve_inventory_for_insert(target, inv_kind)
+  if inv_kind == "fuel" then
+    return target.get_fuel_inventory()
+  elseif inv_kind == "input" then
+    return target.get_inventory(defines.inventory.furnace_source)
+      or target.get_inventory(defines.inventory.assembling_machine_input)
+      or target.get_inventory(defines.inventory.lab_input)
+  elseif inv_kind == "chest" then
+    return target.get_inventory(defines.inventory.chest)
+  elseif inv_kind == "ammo" then
+    return target.get_inventory(defines.inventory.turret_ammo)
+  end
+  return nil
+end
+
+function M.insert_items(agent, params)
+  local char = agent.entity
+  local target, err_code, err_msg = scan.resolve_entity(char.surface, char, params)
+  if not target then
+    return nil, {
+      code = err_code,
+      message = err_msg,
+      details = params,
+      hint = "Call scan_entities to obtain a valid unit_number or position.",
+    }
+  end
+
+  if not char.can_reach_entity(target) then
+    local dist = distance_2d(char.position, target.position)
+    local max_reach = char.reach_distance or 10
+    return nil, {
+      code = "OUT_OF_REACH",
+      message = "Target '" .. target.name .. "' is out of reach",
+      details = { distance = round2(dist), max_reach = max_reach, unit_number = target.unit_number },
+      hint = "Call move_to within " .. tostring(math.floor(max_reach)) .. " tiles first.",
+    }
+  end
+
+  local item = params.item
+  local count = math.max(1, math.floor(tonumber(params.count) or 1))
+  local char_inv = get_char_inv(char)
+  local have = (char_inv and char_inv.valid) and char_inv.get_item_count(item) or 0
+  if have < count then
+    return nil, {
+      code = "MISSING_ITEM",
+      message = "Agent has " .. tostring(have) .. "x '" .. tostring(item) .. "', needs " .. tostring(count),
+      details = { item = item, needed = count, have = have, missing = count - have },
+      hint = "Mine or craft more '" .. tostring(item) .. "', or pass a smaller count.",
+    }
+  end
+
+  local inv_kind = params.inventory or "auto"
+  local inserted = 0
+  if inv_kind == "auto" then
+    inserted = target.insert({ name = item, count = count })
+  else
+    local dest = resolve_inventory_for_insert(target, inv_kind)
+    if not dest or not dest.valid then
+      return nil, {
+        code = "INVALID_INVENTORY",
+        message = "Target '" .. target.name .. "' has no '" .. inv_kind .. "' inventory",
+        details = { target_name = target.name, inventory = inv_kind },
+        hint = "Use inventory='auto' or call inspect_entity to see supported inventories.",
+      }
+    end
+    inserted = dest.insert({ name = item, count = count })
+  end
+
+  if inserted <= 0 then
+    return nil, {
+      code = "TARGET_FULL_OR_REJECTED",
+      message = "Target '" .. target.name .. "' could not accept '" .. tostring(item) .. "'",
+      details = { unit_number = target.unit_number, target_name = target.name, item = item, inventory = inv_kind },
+      hint = "Inspect the entity to verify it accepts this item and has free capacity.",
+    }
+  end
+
+  char_inv.remove({ name = item, count = inserted })
+  return {
+    unit_number = target.unit_number,
+    target_name = target.name,
+    item = item,
+    inserted = inserted,
+    remaining_in_agent = char_inv.get_item_count(item),
+  }, nil
+end
+
+local function resolve_inventory_for_take(target, inv_kind, item)
+  if inv_kind == "output" then
+    return target.get_output_inventory()
+  elseif inv_kind == "fuel" then
+    return target.get_fuel_inventory()
+  elseif inv_kind == "input" then
+    return target.get_inventory(defines.inventory.furnace_source)
+      or target.get_inventory(defines.inventory.assembling_machine_input)
+      or target.get_inventory(defines.inventory.lab_input)
+  elseif inv_kind == "chest" then
+    return target.get_inventory(defines.inventory.chest)
+  end
+
+  -- Auto: prefer output, then chest, then fuel, then input
+  local candidates = {
+    target.get_output_inventory(),
+    target.get_inventory(defines.inventory.chest),
+    target.get_fuel_inventory(),
+    target.get_inventory(defines.inventory.furnace_source),
+    target.get_inventory(defines.inventory.assembling_machine_input),
+    target.get_inventory(defines.inventory.lab_input),
+  }
+  for _, inv in ipairs(candidates) do
+    if inv and inv.valid and inv.get_item_count(item) > 0 then
+      return inv
+    end
+  end
+  for _, inv in ipairs(candidates) do
+    if inv and inv.valid then
+      return inv
+    end
+  end
+  return nil
+end
+
+function M.take_items(agent, params)
+  local char = agent.entity
+  local target, err_code, err_msg = scan.resolve_entity(char.surface, char, params)
+  if not target then
+    return nil, {
+      code = err_code,
+      message = err_msg,
+      details = params,
+      hint = "Call scan_entities to obtain a valid unit_number or position.",
+    }
+  end
+
+  if not char.can_reach_entity(target) then
+    local dist = distance_2d(char.position, target.position)
+    local max_reach = char.reach_distance or 10
+    return nil, {
+      code = "OUT_OF_REACH",
+      message = "Target '" .. target.name .. "' is out of reach",
+      details = { distance = round2(dist), max_reach = max_reach, unit_number = target.unit_number },
+      hint = "Call move_to within " .. tostring(math.floor(max_reach)) .. " tiles first.",
+    }
+  end
+
+  local item = params.item
+  local count = math.max(1, math.floor(tonumber(params.count) or 50))
+  local inv_kind = params.inventory or "auto"
+  local src_inv = resolve_inventory_for_take(target, inv_kind, item)
+  if not src_inv or not src_inv.valid then
+    return nil, {
+      code = "INVALID_INVENTORY",
+      message = "Target '" .. target.name .. "' has no accessible inventory",
+      details = { target_name = target.name, inventory = inv_kind },
+      hint = "Call inspect_entity to check available inventories.",
+    }
+  end
+
+  local avail = src_inv.get_item_count(item)
+  if avail <= 0 then
+    return nil, {
+      code = "ITEM_NOT_FOUND",
+      message = "Target '" .. target.name .. "' has 0x '" .. tostring(item) .. "'",
+      details = { unit_number = target.unit_number, target_name = target.name, item = item, available = 0 },
+      hint = "Call inspect_entity to check inventory contents or wait_ticks for production.",
+    }
+  end
+
+  local to_take = math.min(count, avail)
+  local char_inv = get_char_inv(char)
+  local added = char_inv.insert({ name = item, count = to_take })
+  if added <= 0 then
+    return nil, {
+      code = "INVENTORY_FULL",
+      message = "Character inventory is full; could not take '" .. tostring(item) .. "'",
+      details = { item = item, requested = to_take },
+      hint = "Deposit items into a chest or drop unused items first.",
+    }
+  end
+
+  src_inv.remove({ name = item, count = added })
+  return {
+    unit_number = target.unit_number,
+    target_name = target.name,
+    item = item,
+    taken = added,
+    remaining_in_target = src_inv.get_item_count(item),
+  }, nil
+end
+
+function M.set_recipe(agent, params)
+  local char = agent.entity
+  local target, err_code, err_msg = scan.resolve_entity(char.surface, char, params)
+  if not target then
+    return nil, {
+      code = err_code,
+      message = err_msg,
+      details = params,
+      hint = "Call scan_entities to obtain a valid unit_number or position.",
+    }
+  end
+
+  if not char.can_reach_entity(target) then
+    local dist = distance_2d(char.position, target.position)
+    local max_reach = char.reach_distance or 10
+    return nil, {
+      code = "OUT_OF_REACH",
+      message = "Target '" .. target.name .. "' is out of reach",
+      details = { distance = round2(dist), max_reach = max_reach, unit_number = target.unit_number },
+      hint = "Call move_to within " .. tostring(math.floor(max_reach)) .. " tiles first.",
+    }
+  end
+
+  local recipe_name = params.recipe
+  if recipe_name ~= nil and recipe_name ~= "" then
+    local force_rec = char.force.recipes[recipe_name]
+    if not force_rec then
+      return nil, {
+        code = "UNKNOWN_RECIPE",
+        message = "Unknown recipe: '" .. tostring(recipe_name) .. "'",
+        details = { recipe = recipe_name },
+        hint = "Call get_recipes to inspect valid unlocked recipes.",
+      }
+    end
+    if not force_rec.enabled then
+      return nil, {
+        code = "RECIPE_LOCKED",
+        message = "Recipe '" .. recipe_name .. "' is locked",
+        details = { recipe = recipe_name },
+        hint = "Research the prerequisite technology first.",
+      }
+    end
+  else
+    recipe_name = nil
+  end
+
+  local ok_set, returned = pcall(function()
+    return target.set_recipe(recipe_name)
+  end)
+  if not ok_set then
+    return nil, {
+      code = "RECIPE_NOT_SUPPORTED",
+      message = "Entity '" .. target.name .. "' rejected recipe '" .. tostring(recipe_name) .. "'",
+      details = { unit_number = target.unit_number, target_name = target.name, recipe = recipe_name, error = tostring(returned) },
+      hint = "Ensure the machine supports this recipe category (furnaces auto-select smelting recipes).",
+    }
+  end
+
+  -- Return any spilled items from previous recipe to character inventory.
+  if type(returned) == "table" then
+    local char_inv = get_char_inv(char)
+    if char_inv and char_inv.valid then
+      for item_name, qty in pairs(returned) do
+        if type(item_name) == "string" and type(qty) == "number" and qty > 0 then
+          char_inv.insert({ name = item_name, count = qty })
+        end
+      end
+    end
+  end
+
+  local active_rec = target.get_recipe()
+  return {
+    unit_number = target.unit_number,
+    name = target.name,
+    recipe = active_rec and active_rec.name or nil,
+  }, nil
+end
+
+function M.set_research(agent, params)
+  local force = agent.entity.force
+  local tech_name = params.technology
+  local tech = force.technologies[tech_name]
+  if not tech then
+    return nil, {
+      code = "UNKNOWN_TECHNOLOGY",
+      message = "Unknown technology: '" .. tostring(tech_name) .. "'",
+      details = { technology = tech_name },
+      hint = "Call get_technologies to list available technologies.",
+    }
+  end
+  if tech.researched then
+    return nil, {
+      code = "ALREADY_RESEARCHED",
+      message = "Technology '" .. tech_name .. "' is already researched",
+      details = { technology = tech_name },
+      hint = "Call get_technologies(researchable_only=true) to pick an unresearched technology.",
+    }
+  end
+
+  local missing_prereqs = {}
+  for pname, ptech in pairs(tech.prerequisites or {}) do
+    if not ptech.researched then
+      missing_prereqs[#missing_prereqs + 1] = pname
+    end
+  end
+  table.sort(missing_prereqs)
+  if #missing_prereqs > 0 then
+    return nil, {
+      code = "PREREQUISITES_NOT_MET",
+      message = "Technology '" .. tech_name .. "' requires unresearched prerequisites",
+      details = { technology = tech_name, missing_prerequisites = missing_prereqs },
+      hint = "Research prerequisite '" .. missing_prereqs[1] .. "' first.",
+    }
+  end
+
+  force.add_research(tech_name)
+  return {
+    technology = tech_name,
+    current_research = force.current_research and force.current_research.name or nil,
+    research_progress = round2(force.research_progress or 0),
+  }, nil
+end
+
+function M.wait_ticks(agent, params)
+  local ticks = math.min(3600, math.max(1, math.floor(tonumber(params.ticks) or 60)))
+  M.cancel_active_task(agent, true)
+
+  local tid = next_task_id(agent.agent_id)
+  agent.active_task = {
+    task_id = tid,
+    kind = "waiting",
+    status = "running",
+    target = { ticks = ticks },
+    total_ticks = ticks,
+    remaining_ticks = ticks,
+    started_tick = game.tick,
+    eta_tick = game.tick + ticks,
+    progress = 0.0,
+  }
+
+  return {
+    task_id = tid,
+    kind = "waiting",
+    status = "running",
+    ticks = ticks,
+    eta_ticks = ticks,
+  }, nil
+end
+
+function M.get_task_status(agent, params)
+  local char = agent.entity
+  local pos = { x = round2(char.position.x), y = round2(char.position.y) }
+  local requested_id = params and params.task_id or nil
+  local active = agent.active_task
+
+  if requested_id ~= nil then
+    if active and active.task_id == requested_id then
+      local eta_ticks = active.eta_tick and math.max(0, active.eta_tick - game.tick) or 0
+      return {
+        task_id = active.task_id,
+        kind = active.kind,
+        status = "running",
+        path_state = active.path_state,
+        craft_mode = active.craft_mode,
+        progress = active.progress or 0.0,
+        eta_ticks = eta_ticks,
+        position = pos,
+        paused = agent.paused == true,
+      }
+    end
+    local done = agent.completed_tasks and agent.completed_tasks[requested_id]
+    if done then
+      return {
+        task_id = done.task_id,
+        kind = done.kind,
+        status = done.status,
+        progress = done.progress or 1.0,
+        eta_ticks = 0,
+        position = pos,
+        completed_tick = done.completed_tick,
+        result = done.result,
+        error = done.error,
+        paused = agent.paused == true,
+      }
+    end
+    return {
+      task_id = requested_id,
+      kind = "unknown",
+      status = "unknown",
+      progress = 0.0,
+      eta_ticks = 0,
+      position = pos,
+      paused = agent.paused == true,
+    }
+  end
+
+  if active and active.task_id then
+    local eta_ticks = active.eta_tick and math.max(0, active.eta_tick - game.tick) or 0
+    return {
+      task_id = active.task_id,
+      kind = active.kind,
+      status = "running",
+      path_state = active.path_state,
+      craft_mode = active.craft_mode,
+      progress = active.progress or 0.0,
+      eta_ticks = eta_ticks,
+      position = pos,
+      paused = agent.paused == true,
+    }
+  end
+
+  return {
+    task_id = nil,
+    kind = "idle",
+    status = "idle",
+    progress = 1.0,
+    eta_ticks = 0,
+    position = pos,
+    paused = agent.paused == true,
+  }
+end
+
+local function step_mining_task(agent, task, tick)
+  local char = agent.entity
+  local target = task.target_entity
+
+  -- If current resource tile depleted, try to re-acquire an adjacent tile of the same resource within reach.
+  if (not target or not target.valid) and task.target_is_resource then
+    local reach = char.resource_reach_distance or 2.7
+    local replacements = char.surface.find_entities_filtered({
+      position = char.position,
+      radius = reach,
+      type = "resource",
+      name = task.target_name,
+    })
+    for _, ent in ipairs(replacements) do
+      if ent and ent.valid and char.can_reach_entity(ent) then
+        target = ent
+        task.target_entity = ent
+        break
+      end
+    end
+  end
+
+  -- TOCTOU safety: verify character, target, and reachability continuously while mining.
+  if not target or not target.valid then
+    if (task.mined_count or 0) > 0 then
+      finish_task(agent, "completed", {
+        mined = task.mined_count,
+        requested = task.requested_count,
+        target = task.target_name,
+        depleted = true,
+      }, nil)
+    else
+      finish_task(agent, "failed", nil, {
+        code = "TARGET_DEPLETED",
+        message = "Mining target '" .. tostring(task.target_name) .. "' disappeared before harvest completed",
+        details = { target = task.target_name, mined = task.mined_count or 0 },
+        hint = "Call scan_resources and move_to another tile.",
+      })
+    end
+    return
+  end
+
+  if not char.can_reach_entity(target) then
+    local dist = distance_2d(char.position, target.position)
+    local max_reach = (target.type == "resource") and (char.resource_reach_distance or 2.7) or (char.reach_distance or 10)
+    finish_task(agent, "failed", nil, {
+      code = "OUT_OF_REACH",
+      message = "Mining target '" .. target.name .. "' moved out of reach during harvest",
+      details = { distance = round2(dist), max_reach = round2(max_reach), mined = task.mined_count or 0 },
+      hint = "Call move_to closer to the target and retry mine_nearest.",
+    })
+    return
+  end
+
+  task.remaining_unit_ticks = (task.remaining_unit_ticks or 1) - 1
+  local units_left_after = math.max(0, (task.requested_count or 1) - (task.mined_count or 0) - 1)
+  local total_remaining = math.max(0, task.remaining_unit_ticks) + (units_left_after * (task.unit_ticks or 1))
+  task.eta_tick = tick + total_remaining
+  local total_expected = math.max(1, (task.requested_count or 1) * (task.unit_ticks or 1))
+  task.progress = math.max(0.0, math.min(0.99, round2(1.0 - (total_remaining / total_expected))))
+
+  if task.remaining_unit_ticks <= 0 then
+    local ok_mine = char.mine_entity(target, false)
+    if not ok_mine then
+      finish_task(agent, "failed", nil, {
+        code = "INVENTORY_FULL",
+        message = "Inventory full while mining '" .. tostring(task.target_name) .. "'",
+        details = { target = task.target_name, mined = task.mined_count or 0, requested = task.requested_count },
+        hint = "Deposit items into a furnace or chest before mining more.",
+      })
+      return
+    end
+
+    task.mined_count = (task.mined_count or 0) + 1
+    agent.stats.mined = (agent.stats.mined or 0) + 1
+
+    if task.mined_count >= (task.requested_count or 1) or not task.target_is_resource then
+      finish_task(agent, "completed", {
+        mined = task.mined_count,
+        requested = task.requested_count,
+        target = task.target_name,
+      }, nil)
+    else
+      task.remaining_unit_ticks = task.unit_ticks or 1
+    end
+  end
+end
+
+local function step_crafting_task(agent, task, tick)
+  local char = agent.entity
+
+  if task.craft_mode == "native" then
+    local qsize = char.crafting_queue_size or 0
+    local qprog = char.crafting_queue_progress or 0
+    if qsize == 0 then
+      agent.stats.crafted = (agent.stats.crafted or 0) + (task.requested_count or 1)
+      finish_task(agent, "completed", {
+        recipe = task.recipe,
+        crafted = task.requested_count,
+        craft_mode = "native",
+      }, nil)
+      return
+    end
+
+    local progressed = (qprog > (task.initial_queue_progress or 0))
+      or (qsize < (task.initial_queue_size or 0))
+    if progressed then
+      task.native_confirmed = true
+      local done_units = math.max(0, (task.initial_queue_size or 1) - qsize)
+      task.progress = math.max(0.0, math.min(0.99, round2((done_units + qprog) / math.max(1, task.requested_count or 1))))
+      local rem_units = math.max(0, qsize - qprog)
+      task.eta_tick = tick + math.max(1, math.ceil(rem_units * (task.unit_ticks or 30)))
+      return
+    end
+
+    task.probe_ticks_elapsed = (task.probe_ticks_elapsed or 0) + 1
+    if not task.native_confirmed and task.probe_ticks_elapsed >= CRAFT_PROBE_TICKS then
+      -- Playerless character crafting_queue stalled: seamlessly fall back to script crafting.
+      cancel_native_crafting(char)
+      local recipe_proto = prototypes.recipe[task.recipe]
+      if not recipe_proto then
+        finish_task(agent, "failed", nil, {
+          code = "UNKNOWN_RECIPE",
+          message = "Recipe disappeared during crafting fallback",
+          details = { recipe = task.recipe },
+          hint = "Retry craft_item.",
+        })
+        return
+      end
+      local deducted, deduct_err = deduct_one_unit_ingredients(char, recipe_proto)
+      if not deducted then
+        finish_task(agent, "failed", nil, {
+          code = "MISSING_ITEM",
+          message = deduct_err or "Missing direct ingredients for script crafting fallback",
+          details = { recipe = task.recipe },
+          hint = "Craft intermediate ingredients explicitly before crafting '" .. tostring(task.recipe) .. "'.",
+        })
+        return
+      end
+      task.craft_mode = "script"
+      task.deducted_ingredients = deducted
+      task.remaining_unit_ticks = task.unit_ticks or 30
+      task.eta_tick = tick + (task.remaining_unit_ticks * (task.requested_count or 1))
+    end
+    return
+  end
+
+  -- Script-crafting fallback tick stepper
+  task.remaining_unit_ticks = (task.remaining_unit_ticks or 1) - 1
+  local units_left_after = math.max(0, (task.requested_count or 1) - (task.crafted_count or 0) - 1)
+  local total_remaining = math.max(0, task.remaining_unit_ticks) + (units_left_after * (task.unit_ticks or 1))
+  task.eta_tick = tick + total_remaining
+  local total_expected = math.max(1, (task.requested_count or 1) * (task.unit_ticks or 1))
+  task.progress = math.max(0.0, math.min(0.99, round2(1.0 - (total_remaining / total_expected))))
+
+  if task.remaining_unit_ticks <= 0 then
+    local ok_done, done_info = complete_one_script_craft(agent, task)
+    if not ok_done then
+      finish_task(agent, "failed", nil, {
+        code = done_info == "INVENTORY_FULL" and "INVENTORY_FULL" or "CRAFT_FAILED",
+        message = "Failed to insert crafted '" .. tostring(task.recipe) .. "' (" .. tostring(done_info) .. ")",
+        details = { recipe = task.recipe, crafted = task.crafted_count or 0 },
+        hint = "Free space in character inventory and retry craft_item.",
+      })
+      return
+    end
+
+    if (task.crafted_count or 0) >= (task.requested_count or 1) then
+      finish_task(agent, "completed", {
+        recipe = task.recipe,
+        crafted = task.crafted_count,
+        craft_mode = "script",
+      }, nil)
+    else
+      local recipe_proto = prototypes.recipe[task.recipe]
+      local deducted, deduct_err = deduct_one_unit_ingredients(char, recipe_proto)
+      if not deducted then
+        finish_task(agent, "failed", nil, {
+          code = "MISSING_ITEM",
+          message = deduct_err or "Ran out of ingredients mid-craft",
+          details = { recipe = task.recipe, crafted = task.crafted_count or 0, requested = task.requested_count },
+          hint = "Gather more ingredients to finish crafting.",
+        })
+        return
+      end
+      task.deducted_ingredients = deducted
+      task.remaining_unit_ticks = task.unit_ticks or 1
+    end
+  end
+end
+
+local function step_waiting_task(agent, task, tick)
+  task.remaining_ticks = (task.remaining_ticks or 1) - 1
+  local total = math.max(1, task.total_ticks or 1)
+  task.eta_tick = tick + math.max(0, task.remaining_ticks)
+  task.progress = math.max(0.0, math.min(0.99, round2(1.0 - (math.max(0, task.remaining_ticks) / total))))
+  if task.remaining_ticks <= 0 then
+    finish_task(agent, "completed", {
+      waited_ticks = task.total_ticks,
+    }, nil)
+  end
+end
+
+function M.on_tick(tick)
+  for _, agent_id in ipairs(sorted_agent_ids()) do
+    local agent = storage.agents[agent_id]
+    if agent and not agent.paused and agent.entity and agent.entity.valid then
+      local task = agent.active_task
+      if task and task.kind == "mining" then
+        step_mining_task(agent, task, tick)
+      elseif task and task.kind == "crafting" then
+        step_crafting_task(agent, task, tick)
+      elseif task and task.kind == "waiting" then
+        step_waiting_task(agent, task, tick)
+      end
+    end
+  end
+end
+
+return M
