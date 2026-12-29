@@ -467,6 +467,20 @@ def _terminate_process_tree(proc: subprocess.Popen[bytes] | subprocess.Popen[str
         proc.wait(timeout=3.0)
 
 
+def _merge_dashboard_origins(existing: str, dashboard_port: int) -> str:
+    """Merge configured CORS origins with localhost and 127.0.0.1 for dashboard_port."""
+    origins: list[str] = []
+    for item in existing.split(","):
+        cleaned = item.strip()
+        if cleaned and cleaned not in origins:
+            origins.append(cleaned)
+    for host in ("127.0.0.1", "localhost"):
+        origin = f"http://{host}:{dashboard_port}"
+        if origin not in origins:
+            origins.append(origin)
+    return ",".join(origins)
+
+
 def cmd_stack(args: argparse.Namespace) -> int:
     """Start Docker Factorio server, FastAPI bridge, and Vite dashboard in one command."""
     up_rc = cmd_up(args)
@@ -474,6 +488,7 @@ def cmd_stack(args: argparse.Namespace) -> int:
         return up_rc
 
     env_path = REPO_ROOT / ".env"
+    env_values = probe_rcon.parse_env_file(env_path)
     rcon_config = probe_rcon.load_rcon_config(env_path)
     bridge_port = args.bridge_port if args.bridge_port is not None else _resolve_bridge_port(env_path)
     dashboard_port = int(args.dashboard_port)
@@ -483,6 +498,9 @@ def cmd_stack(args: argparse.Namespace) -> int:
     existing_pp = bridge_env.get("PYTHONPATH", "")
     bridge_env["PYTHONPATH"] = f"{bridge_src}{os.pathsep}{existing_pp}" if existing_pp else bridge_src
     bridge_env["BRIDGE_PORT"] = str(bridge_port)
+    if not args.no_dashboard:
+        existing_origins = bridge_env.get("DASHBOARD_ORIGIN") or env_values.get("DASHBOARD_ORIGIN") or ""
+        bridge_env["DASHBOARD_ORIGIN"] = _merge_dashboard_origins(existing_origins, dashboard_port)
 
     processes: list[tuple[str, subprocess.Popen[str]]] = []
     try:
@@ -517,6 +535,7 @@ def cmd_stack(args: argparse.Namespace) -> int:
                 )
                 return 1
 
+            dash_env = {**os.environ, "VITE_BRIDGE_URL": f"http://127.0.0.1:{bridge_port}"}
             print(f"Starting Vite dashboard on http://127.0.0.1:{dashboard_port} ...")
             dash_proc = subprocess.Popen(
                 [
@@ -532,10 +551,17 @@ def cmd_stack(args: argparse.Namespace) -> int:
                     str(dashboard_port),
                 ],
                 cwd=REPO_ROOT,
+                env=dash_env,
                 text=True,
             )
             processes.append(("dashboard", dash_proc))
-            _wait_for_http_ok(f"http://127.0.0.1:{dashboard_port}", timeout_s=15.0)
+            dashboard_url = f"http://127.0.0.1:{dashboard_port}"
+            if not _wait_for_http_ok(dashboard_url, timeout_s=20.0):
+                print(
+                    f"error: Vite dashboard did not become ready at {dashboard_url}",
+                    file=sys.stderr,
+                )
+                return 1
 
         print("")
         print("=== Factorio Multi-Agent Stack Ready ===")

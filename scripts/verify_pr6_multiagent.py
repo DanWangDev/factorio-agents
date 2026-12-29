@@ -385,6 +385,7 @@ async def _run_async_verification(
     perf_seconds: float,
     min_ups: float,
     max_rss_growth_mb: float,
+    embedded: bool = True,
 ) -> dict[str, Any]:
     agent_ids = ("eng-1", "eng-1-scout", "eng-2")
     report: dict[str, Any] = {"checks": {}}
@@ -603,6 +604,7 @@ async def _run_async_verification(
                 "tick_start": start_tick,
                 "tick_end": end_tick,
                 "ups": round(ups, 2),
+                "rss_scope": "embedded_broker_process" if embedded else "verifier_client_process",
                 "rss_start_mb": round(rss_start_mb, 2),
                 "rss_end_mb": round(rss_end_mb, 2),
                 "rss_growth_mb": round(rss_growth_mb, 2),
@@ -701,6 +703,7 @@ def run_verification(
                 perf_seconds=perf_seconds,
                 min_ups=min_ups,
                 max_rss_growth_mb=max_rss_growth_mb,
+                embedded=server_ctx is not None,
             )
         )
     finally:

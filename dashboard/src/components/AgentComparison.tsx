@@ -206,9 +206,10 @@ export function AgentComparison({
 
   const renderSortHeader = (column: SortColumn, label: string) => {
     const active = sortColumn === column;
+    const ariaSort = active ? (sortDirection === "asc" ? "ascending" : "descending") : "none";
     const arrow = active ? (sortDirection === "asc" ? " ▲" : " ▼") : "";
     return (
-      <th>
+      <th aria-sort={ariaSort}>
         <button
           type="button"
           className={`sort-header-btn${active ? " is-active" : ""}`}
@@ -314,7 +315,15 @@ export function AgentComparison({
                 <tr
                   key={agent.id}
                   className={isSelected ? "is-selected" : ""}
+                  tabIndex={0}
+                  aria-selected={isSelected}
                   onClick={() => onSelectAgent(agent.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onSelectAgent(agent.id);
+                    }
+                  }}
                   style={{ cursor: "pointer" }}
                 >
                   <td>

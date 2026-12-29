@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Annotated, Any, Literal, TypeVar
 
 from pydantic import BaseModel, BeforeValidator, Field, model_validator
@@ -127,6 +128,14 @@ class ReservationArea(BaseModel):
 
     @model_validator(mode="after")
     def _normalize_and_validate(self) -> ReservationArea:
+        coords = (
+            self.left_top.x,
+            self.left_top.y,
+            self.right_bottom.x,
+            self.right_bottom.y,
+        )
+        if not all(math.isfinite(val) for val in coords):
+            raise ValueError("Reservation area coordinates must be finite numbers")
         min_x = min(self.left_top.x, self.right_bottom.x)
         max_x = max(self.left_top.x, self.right_bottom.x)
         min_y = min(self.left_top.y, self.right_bottom.y)

@@ -78,7 +78,7 @@ Prerequisites: Docker Engine or Docker Desktop with Compose v2, Python 3.11–3.
 1. Install the bridge package and dashboard dependencies:
 
 ```sh
-python -m pip install --no-deps --no-build-isolation -e ./bridge
+python -m pip install -e "./bridge[dev]"
 npm --prefix dashboard install
 ```
 

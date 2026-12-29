@@ -13,7 +13,7 @@ python scripts/dev.py up
 2. Install the bridge package in editable mode (registers the `factorio-bridge` and `factorio-mcp` CLI commands):
 
 ```sh
-python -m pip install --no-deps --no-build-isolation -e ./bridge
+python -m pip install -e ./bridge
 ```
 
 3. Start the FastAPI bridge broker in a separate terminal:

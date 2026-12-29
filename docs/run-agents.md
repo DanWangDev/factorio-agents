@@ -16,7 +16,7 @@ This tutorial walks from a fresh `git clone` to watching multiple fair-play AI a
 ```sh
 git clone <your-repo-url> factorio
 cd factorio
-python -m pip install --no-deps --no-build-isolation -e ./bridge
+python -m pip install -e ./bridge
 npm --prefix dashboard install
 ```
 

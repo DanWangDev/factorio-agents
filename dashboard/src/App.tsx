@@ -75,7 +75,10 @@ export function App() {
       }
 
       if (event.key === " " && mode === "replay") {
-        if ((event.target as HTMLElement | null)?.closest?.("button, a, summary")) {
+        if (
+          event.defaultPrevented ||
+          (event.target as HTMLElement | null)?.closest?.("button, a, summary, tr[tabindex]")
+        ) {
           return;
         }
         event.preventDefault();

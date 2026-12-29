@@ -224,22 +224,46 @@ def _extract_mcp_json(call_result: Any) -> dict[str, Any]:
 
 
 @pytest.mark.unit
-def test_reservation_area_normalization_adjacency_and_validation() -> None:
-    clock = _FakeClock(start=1000.0)
-    mgr = ReservationManager(clock=clock, wall_clock=clock)
-
+def test_reservation_area_normalization_and_validation() -> None:
     # Inverted coordinates normalize cleanly
     area_a = ReservationArea(left_top=Position(x=10, y=10), right_bottom=Position(x=0, y=0))
     assert area_a.left_top == Position(x=0, y=0)
     assert area_a.right_bottom == Position(x=10, y=10)
 
-    # Zero-area, oversized (>512), or missing area+task_key rejected
+    # Zero-area, oversized (>512), non-finite (NaN/Inf), or missing area+task_key rejected
     with pytest.raises(ValidationError):
         ReservationArea(left_top=Position(x=5, y=0), right_bottom=Position(x=5, y=10))
     with pytest.raises(ValidationError):
         ReservationArea(left_top=Position(x=0, y=0), right_bottom=Position(x=600, y=10))
     with pytest.raises(ValidationError):
         ReservationRequest(agent_id="eng-1", label="empty")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("x1", "y1", "x2", "y2"),
+    [
+        (float("nan"), 0.0, 10.0, 10.0),
+        (0.0, float("nan"), 10.0, 10.0),
+        (0.0, 0.0, float("inf"), 10.0),
+        (0.0, 0.0, 10.0, float("-inf")),
+    ],
+)
+def test_reservation_area_rejects_non_finite_coordinates(
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+) -> None:
+    with pytest.raises(ValidationError, match="finite numbers"):
+        ReservationArea(left_top=Position(x=x1, y=y1), right_bottom=Position(x=x2, y=y2))
+
+
+@pytest.mark.unit
+def test_reservation_area_adjacency_and_strict_overlap() -> None:
+    clock = _FakeClock(start=1000.0)
+    mgr = ReservationManager(clock=clock, wall_clock=clock)
+    area_a = ReservationArea(left_top=Position(x=0, y=0), right_bottom=Position(x=10, y=10))
 
     _, c1 = mgr.reserve(
         ReservationRequest(

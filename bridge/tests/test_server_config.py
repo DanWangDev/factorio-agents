@@ -176,6 +176,19 @@ def test_check_active_mods_predicate() -> None:
     assert probe_rcon.check_active_mods({"quality": "2.1.28"})
 
 
+@pytest.mark.unit
+def test_dev_merge_dashboard_origins_preserves_existing_and_adds_custom_port() -> None:
+    import dev as dev_cli
+
+    merged = dev_cli._merge_dashboard_origins("http://localhost:5173, http://example.test:3000", 5180)
+    assert merged == (
+        "http://localhost:5173,http://example.test:3000,"
+        "http://127.0.0.1:5180,http://localhost:5180"
+    )
+    deduped = dev_cli._merge_dashboard_origins("http://127.0.0.1:5173", 5173)
+    assert deduped == "http://127.0.0.1:5173,http://localhost:5173"
+
+
 async def _read_raw_frame(reader: asyncio.StreamReader) -> tuple[int, int, str]:
     header = await reader.readexactly(4)
     (size,) = struct.unpack("<i", header)

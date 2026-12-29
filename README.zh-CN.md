@@ -78,7 +78,7 @@ flowchart TD
 1. 安装桥接包与浏览器控制台依赖：
 
 ```sh
-python -m pip install --no-deps --no-build-isolation -e ./bridge
+python -m pip install -e "./bridge[dev]"
 npm --prefix dashboard install
 ```
 
