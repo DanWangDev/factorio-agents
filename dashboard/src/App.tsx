@@ -75,6 +75,9 @@ export function App() {
       }
 
       if (event.key === " " && mode === "replay") {
+        if ((event.target as HTMLElement | null)?.closest?.("button, a, summary")) {
+          return;
+        }
         event.preventDefault();
         setReplayPlaying((p) => !p);
         return;

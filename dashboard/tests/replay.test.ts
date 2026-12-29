@@ -271,6 +271,58 @@ describe("PR-5 replay engine, hierarchy, health, and isolation", () => {
     ).toBe("LIVE");
   });
 
+  it("keeps connection health LIVE in Replay mode (lastTelemetryAtMs = null) while surfacing real bridge/Factorio/server-side staleness", () => {
+    const healthyBridge: HealthStatus = {
+      bridge_ok: true,
+      rcon_ok: true,
+      rcon_error: null,
+      factorio_version: "2.1.28",
+      active_mods: { base: "2.1.28", agent_bridge: "0.1.0" },
+      run_id: "run-1",
+      tick: 500,
+      missed_polls: 0,
+      overlay_enabled: true,
+    };
+
+    // Replay mode suppresses client-side staleness by passing lastTelemetryAtMs = null
+    expect(
+      deriveConnectionHealth({
+        wsConnected: true,
+        health: healthyBridge,
+        lastTelemetryAtMs: null,
+        nowMs: 100_000,
+      }).state,
+    ).toBe("LIVE");
+
+    // Real failures still surface accurately during Replay
+    expect(
+      deriveConnectionHealth({
+        wsConnected: false,
+        health: healthyBridge,
+        lastTelemetryAtMs: null,
+        nowMs: 100_000,
+      }).state,
+    ).toBe("BRIDGE DISCONNECTED");
+
+    expect(
+      deriveConnectionHealth({
+        wsConnected: true,
+        health: { ...healthyBridge, rcon_ok: false },
+        lastTelemetryAtMs: null,
+        nowMs: 100_000,
+      }).state,
+    ).toBe("FACTORIO OFFLINE");
+
+    expect(
+      deriveConnectionHealth({
+        wsConnected: true,
+        health: { ...healthyBridge, missed_polls: 3 },
+        lastTelemetryAtMs: null,
+        nowMs: 100_000,
+      }).state,
+    ).toBe("STALE");
+  });
+
   it("computes bounded exponential WebSocket reconnect backoff (1s -> 2s -> 4s -> 8s -> 10s)", () => {
     expect(computeBackoffMs(0)).toBe(1000);
     expect(computeBackoffMs(1)).toBe(2000);

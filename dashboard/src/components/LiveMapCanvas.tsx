@@ -496,6 +496,7 @@ export function LiveMapCanvas({
 
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      if (e.deltaY === 0) return;
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;

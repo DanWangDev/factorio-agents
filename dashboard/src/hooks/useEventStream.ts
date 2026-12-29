@@ -334,6 +334,7 @@ export function useEventStream() {
 
   const returnToLive = useCallback(() => {
     setReplayPlaying(false);
+    setLastTelemetryAtMs(Date.now());
     modeRef.current = "live";
     setMode("live");
     if (liveRunIdRef.current) {
@@ -442,10 +443,10 @@ export function useEventStream() {
       deriveConnectionHealth({
         wsConnected,
         health,
-        lastTelemetryAtMs,
+        lastTelemetryAtMs: mode === "replay" ? null : lastTelemetryAtMs,
         nowMs: clockMs,
       }),
-    [wsConnected, health, lastTelemetryAtMs, clockMs],
+    [wsConnected, health, mode, lastTelemetryAtMs, clockMs],
   );
 
   const liveMutationsAllowed = canMutateLiveServer(mode, connectionHealth.state);
