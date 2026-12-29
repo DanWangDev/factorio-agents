@@ -112,8 +112,8 @@ python -m pytest -m unit -v -W error
 | `PR-1` | Docker Factorio `2.1.28` 纯基础版服务器、`server/entrypoint.sh`、固定种子、标准库 RCON 探针、重置与开发 CLI、单元测试 | 无 | 已完成 |
 | `PR-2` | 配套 Lua Mod 核心（`mod/agent_bridge/`）、原生 `LuaRendering` 与 `LuaGui` 观战叠加层、FastAPI Broker、WebSocket 总线、`RunLogger` JSONL 日志、分页回放接口与样例回放数据 | `PR-1` | 已完成 |
 | `PR-3` | 混合公平角色动作（`move_to`、计时 `mine_nearest`、`craft_item`、`place_entity`）、有界地图扫描、单一来源 Pydantic 动作注册表、炼铁验证脚本 | `PR-2` | 已完成 |
-| `PR-4` | 异步与同步 Python SDK（`sdk.py`）、仅走 HTTP 的 `FastMCP` 服务（`mcp_server.py`）、`examples/hello_bot.py`、MCP 客户端配置文档、可选真实大模型冒烟测试 | `PR-3` | 进行中 |
-| `PR-5` | TypeScript Vite 浏览器可观测性控制台（`dashboard/`）、Factorio 工业暗色界面、`LiveMapCanvas`、`TelemetryCharts`、`AgentRoster`、实时与回放模式严格隔离 | `PR-2` | 计划中 |
+| `PR-4` | 异步与同步 Python SDK（`sdk.py`）、仅走 HTTP 的 `FastMCP` 服务（`mcp_server.py`）、`examples/hello_bot.py`、MCP 客户端配置文档、可选真实大模型冒烟测试 | `PR-3` | 已完成 |
+| `PR-5` | TypeScript Vite 浏览器可观测性控制台（`dashboard/`）、Factorio 工业暗色界面、`LiveMapCanvas`、`TelemetryCharts`、`AgentRoster`、实时与回放模式严格隔离 | `PR-2` | 进行中 |
 | `PR-6` | 多智能体协同（聊天广播、地图标记、带 120 秒 TTL 的区域预约）、多智能体对比面板、双智能体铁铜冶炼验证脚本与完整复现教程 | `PR-4`、`PR-5` | 计划中 |
 
 ## 文档与架构决策记录（ADR）
