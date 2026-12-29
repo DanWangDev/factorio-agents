@@ -110,9 +110,9 @@ python -m pytest -m unit -v -W error
 | 阶段 | 交付范围 | 依赖 | 状态 |
 | :--- | :--- | :--- | :--- |
 | `PR-1` | Docker Factorio `2.1.28` 纯基础版服务器、`server/entrypoint.sh`、固定种子、标准库 RCON 探针、重置与开发 CLI、单元测试 | 无 | 已完成 |
-| `PR-2` | 配套 Lua Mod 核心（`mod/agent_bridge/`）、原生 `LuaRendering` 与 `LuaGui` 观战叠加层、FastAPI Broker、WebSocket 总线、`RunLogger` JSONL 日志、分页回放接口与样例回放数据 | `PR-1` | 计划中 |
-| `PR-3` | 混合公平角色动作（`move_to`、计时 `mine_nearest`、`craft_item`、`place_entity`）、有界地图扫描、单一来源 Pydantic 动作注册表、炼铁验证脚本 | `PR-2` | 计划中 |
-| `PR-4` | 异步与同步 Python SDK（`sdk.py`）、仅走 HTTP 的 `FastMCP` 服务（`mcp_server.py`）、`examples/hello_bot.py`、MCP 客户端配置文档、可选真实大模型冒烟测试 | `PR-3` | 计划中 |
+| `PR-2` | 配套 Lua Mod 核心（`mod/agent_bridge/`）、原生 `LuaRendering` 与 `LuaGui` 观战叠加层、FastAPI Broker、WebSocket 总线、`RunLogger` JSONL 日志、分页回放接口与样例回放数据 | `PR-1` | 已完成 |
+| `PR-3` | 混合公平角色动作（`move_to`、计时 `mine_nearest`、`craft_item`、`place_entity`）、有界地图扫描、单一来源 Pydantic 动作注册表、炼铁验证脚本 | `PR-2` | 已完成 |
+| `PR-4` | 异步与同步 Python SDK（`sdk.py`）、仅走 HTTP 的 `FastMCP` 服务（`mcp_server.py`）、`examples/hello_bot.py`、MCP 客户端配置文档、可选真实大模型冒烟测试 | `PR-3` | 进行中 |
 | `PR-5` | TypeScript Vite 浏览器可观测性控制台（`dashboard/`）、Factorio 工业暗色界面、`LiveMapCanvas`、`TelemetryCharts`、`AgentRoster`、实时与回放模式严格隔离 | `PR-2` | 计划中 |
 | `PR-6` | 多智能体协同（聊天广播、地图标记、带 120 秒 TTL 的区域预约）、多智能体对比面板、双智能体铁铜冶炼验证脚本与完整复现教程 | `PR-4`、`PR-5` | 计划中 |
 
@@ -123,6 +123,8 @@ python -m pytest -m unit -v -W error
 | 文档 | 类型 | 说明 |
 | :--- | :--- | :--- |
 | [docs/setup-server.md](docs/setup-server.md) | 操作指南 | 启动无头基础版服务器、探测 RCON、重置存档以及桌面客户端联机观战步骤。 |
+| [docs/mcp-usage.md](docs/mcp-usage.md) | 操作指南 | 在 Claude Desktop、Cursor、Gemini CLI 与 Streamable HTTP 中接入 `factorio-mcp` 及 `factorio://guide`。 |
+| [docs/reference.md](docs/reference.md) | 接口参考 | FastAPI REST 接口、`WS /ws/events` 契约、MCP 工具目录与结构化错误码。 |
 | [docs/investigation.md](docs/investigation.md) | 原理说明 | Factorio 2.0 Lua 通信通道、原生叠加层机制、`LuaFlowStatistics` 遥测与 2.0 引擎差异。 |
 | [docs/plan.md](docs/plan.md) | 规格参考 | 锁定技术决策、核心数据结构、REST/WebSocket 契约、UI 设计与 `PR-1` 至 `PR-6` 验收清单。 |
 | [docs/test-plan.md](docs/test-plan.md) | 测试参考 | 覆盖所有交付阶段的单元测试、实机测试、性能基线与大模型冒烟测试矩阵。 |
@@ -141,6 +143,7 @@ python -m pytest -m unit -v -W error
 | [0003](docs/adr/0003-hybrid-fair-play-and-async-tick-contract.md) | 混合公平角色规则与异步 Tick 执行契约 | 已接受 |
 | [0004](docs/adr/0004-native-overlay-and-browser-observability.md) | 游戏内原生叠加层与 TypeScript Vite 浏览器可观测性 | 已接受 |
 | [0005](docs/adr/0005-release-please-and-isolated-agent-workflow.md) | Release Please 自动化发布与三智能体隔离工作流 | 已接受 |
+| [0006](docs/adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md) | 分层控制频率与策略无关 Broker 边界 | 已接受 |
 
 ## 开发与发布工作流
 

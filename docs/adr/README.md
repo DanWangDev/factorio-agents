@@ -11,6 +11,7 @@ This directory records the locked architectural decisions for the Factorio multi
 | [0003](0003-hybrid-fair-play-and-async-tick-contract.md) | Hybrid fair-play character rules and async tick contract | Accepted | 2026-12-28 | Combine fair-play character entities with wide map inspection, non-blocking Lua tick tasks with `await_completion`, string directions, `EmptyDictAsList`, and one Pydantic action registry. |
 | [0004](0004-native-overlay-and-browser-observability.md) | Native Factorio overlay and TypeScript Vite browser observability | Accepted | 2026-12-28 | Pair native `LuaRendering` and `LuaGui` PiP/remote-view follow with a Factorio Industrial Dark Vite dashboard sharing one `RunLogger` JSONL log, bounded WebSocket bus, and `after_seq` replay. |
 | [0005](0005-release-please-and-isolated-agent-workflow.md) | Release Please automation and isolated three-agent workflow | Accepted | 2026-12-28 | Automate versioning with Release Please and Conventional Commits, require feature-branch PRs, and enforce zero-shared-context separation across Dev, Review, and Testing agents. |
+| [0006](0006-tiered-control-frequency-and-policy-agnostic-broker.md) | Tiered control frequency and policy-agnostic broker | Accepted | 2026-12-29 | Partition control across 60 Hz in-Lua actuation, 2–15 Hz HTTP/WS fast loops, and 0.05–0.5 Hz strategic coordinators/evaluators over one policy-agnostic broker. |
 
 ## Authoring rules
 
