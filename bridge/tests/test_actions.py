@@ -39,7 +39,7 @@ from factorio_bridge.rcon_client import (
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 MOD_DIR = REPO_ROOT / "mod" / "agent_bridge"
 
-EXPECTED_19_ACTIONS = {
+EXPECTED_21_ACTIONS = {
     "move_to",
     "mine_nearest",
     "craft_item",
@@ -59,6 +59,8 @@ EXPECTED_19_ACTIONS = {
     "check_placement",
     "get_recipes",
     "get_technologies",
+    "say",
+    "add_chart_tag",
 }
 
 
@@ -391,11 +393,11 @@ class _FakeActionLuaBackend:
 
 
 @pytest.mark.unit
-def test_action_registry_covers_all_19_actions_and_bounds() -> None:
-    assert set(ACTION_REGISTRY.keys()) == EXPECTED_19_ACTIONS
-    assert len(ACTION_REGISTRY) == 19
+def test_action_registry_covers_all_21_actions_and_bounds() -> None:
+    assert set(ACTION_REGISTRY.keys()) == EXPECTED_21_ACTIONS
+    assert len(ACTION_REGISTRY) == 21
 
-    # Valid minimal payloads for all 19 actions
+    # Valid minimal payloads for all 21 actions
     valid_samples: dict[str, dict[str, Any]] = {
         "move_to": {"x": 10.5, "y": -4.0},
         "mine_nearest": {"resource": "iron-ore", "count": 5},
@@ -416,6 +418,8 @@ def test_action_registry_covers_all_19_actions_and_bounds() -> None:
         "check_placement": {"name": "burner-mining-drill", "x": 1.0, "y": 2.0, "direction": "west"},
         "get_recipes": {},
         "get_technologies": {},
+        "say": {"message": "Starting iron smelting"},
+        "add_chart_tag": {"x": 12.0, "y": -6.0, "text": "Iron Zone", "icon": "iron-plate"},
     }
     for action_name, sample in valid_samples.items():
         spec, validated = validate_action_params(action_name, {**sample, "thought": "Testing action"})
@@ -786,7 +790,15 @@ def test_all_lua_mod_files_compile_cleanly_and_use_factorio_2_prototypes() -> No
     load_fn = lua.eval("function(code, name) return assert(load(code, name)) end")
 
     lua_files = sorted(MOD_DIR.glob("*.lua"))
-    expected_names = {"actions.lua", "control.lua", "overlay.lua", "pathing.lua", "scan.lua", "telemetry.lua"}
+    expected_names = {
+        "actions.lua",
+        "control.lua",
+        "coordination.lua",
+        "overlay.lua",
+        "pathing.lua",
+        "scan.lua",
+        "telemetry.lua",
+    }
     assert expected_names.issubset({p.name for p in lua_files})
 
     for path in lua_files:
