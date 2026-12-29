@@ -67,7 +67,10 @@ export function AgentRoster({
 
   const toggleCard = (agentId: string) => {
     onSelectAgent(agentId);
-    setExpandedCards((prev) => ({ ...prev, [agentId]: !prev[agentId] }));
+    setExpandedCards((prev) => ({
+      ...prev,
+      [agentId]: !(prev[agentId] ?? selectedAgentId === agentId),
+    }));
   };
 
   const toggleBranch = (agentId: string) => {

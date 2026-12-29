@@ -18,6 +18,7 @@ import {
   computeBackoffMs,
   deriveConnectionHealth,
   mergeEventsBySeq,
+  mergeLiveEvents,
   reconstructStateAtIndex,
 } from "../lib/replay";
 import type {
@@ -39,6 +40,8 @@ function resolveWsUrl(): string {
 
 export function useEventStream() {
   const [mode, setMode] = useState<DashboardMode>("live");
+  const modeRef = useRef<DashboardMode>("live");
+  modeRef.current = mode;
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
@@ -78,24 +81,40 @@ export function useEventStream() {
   }, []);
 
   const catchUpLiveRun = useCallback(async (runId: string) => {
-    if (!runId) {
+    if (!runId || modeRef.current !== "live") {
       return;
     }
     try {
-      const page = await fetchRunEvents(runId, {
-        afterSeq: lastLiveSeqRef.current,
-        limit: 500,
-        stride: 1,
-      });
-      if (page.events.length > 0) {
-        lastLiveSeqRef.current = page.next_seq;
-        setLiveEvents((prev) => {
-          const merged = mergeEventsBySeq(prev, page.events);
-          return merged.length > LIVE_EVENT_BUFFER_CAP
-            ? merged.slice(merged.length - LIVE_EVENT_BUFFER_CAP)
-            : merged;
+      let cursor = lastLiveSeqRef.current;
+      let hasMore = true;
+      let sawTelemetry = false;
+      let collected: EventEnvelope[] = [];
+
+      while (hasMore && liveRunIdRef.current === runId && modeRef.current === "live") {
+        const page = await fetchRunEvents(runId, {
+          afterSeq: cursor,
+          limit: REPLAY_PAGE_LIMIT,
+          stride: 1,
         });
-        if (page.events.some((ev) => ev.kind === "telemetry")) {
+        if (liveRunIdRef.current !== runId || modeRef.current !== "live") {
+          return;
+        }
+        if (page.events.length > 0) {
+          collected = mergeLiveEvents(collected, page.events, LIVE_EVENT_BUFFER_CAP);
+          if (page.events.some((ev) => ev.kind === "telemetry")) {
+            sawTelemetry = true;
+          }
+        }
+        hasMore = page.has_more && page.next_seq > cursor;
+        if (page.next_seq > cursor) {
+          cursor = page.next_seq;
+        }
+      }
+
+      if (collected.length > 0 && liveRunIdRef.current === runId && modeRef.current === "live") {
+        lastLiveSeqRef.current = Math.max(lastLiveSeqRef.current, cursor);
+        setLiveEvents((prev) => mergeLiveEvents(prev, collected, LIVE_EVENT_BUFFER_CAP));
+        if (sawTelemetry) {
           setLastTelemetryAtMs(Date.now());
         }
       }
@@ -116,12 +135,14 @@ export function useEventStream() {
           liveRunIdRef.current = nextHealth.run_id;
           lastLiveSeqRef.current = 0;
           setLiveEvents([]);
-          await catchUpLiveRun(nextHealth.run_id);
+          if (modeRef.current === "live") {
+            await catchUpLiveRun(nextHealth.run_id);
+          }
         }
-        if (nextHealth.rcon_ok && lastLiveSeqRef.current === 0) {
+        if (nextHealth.rcon_ok && lastLiveSeqRef.current === 0 && modeRef.current === "live") {
           try {
             const snap = await fetchTelemetry(false);
-            if (!active) return;
+            if (!active || modeRef.current !== "live") return;
             setLastTelemetryAtMs(Date.now());
             setLiveEvents((prev) => {
               if (prev.length > 0) return prev;
@@ -185,7 +206,7 @@ export function useEventStream() {
       };
 
       ws.onmessage = (msg) => {
-        if (disposed) return;
+        if (disposed || modeRef.current === "replay") return;
         try {
           const ev = JSON.parse(String(msg.data)) as EventEnvelope;
           if (!ev || typeof ev.seq !== "number" || typeof ev.kind !== "string") {
@@ -197,13 +218,7 @@ export function useEventStream() {
             setLiveEvents([ev]);
           } else {
             lastLiveSeqRef.current = Math.max(lastLiveSeqRef.current, ev.seq);
-            setLiveEvents((prev) => {
-              const filtered = prev.length === 1 && prev[0].seq === 0 ? [] : prev;
-              const merged = mergeEventsBySeq(filtered, [ev]);
-              return merged.length > LIVE_EVENT_BUFFER_CAP
-                ? merged.slice(merged.length - LIVE_EVENT_BUFFER_CAP)
-                : merged;
-            });
+            setLiveEvents((prev) => mergeLiveEvents(prev, [ev], LIVE_EVENT_BUFFER_CAP));
           }
           if (ev.kind === "telemetry") {
             setLastTelemetryAtMs(Date.now());
@@ -304,6 +319,7 @@ export function useEventStream() {
 
   const enterReplay = useCallback(
     async (runId?: string) => {
+      modeRef.current = "replay";
       setMode("replay");
       setReplayPlaying(false);
       const targetId = runId || selectedRunId || runs[0]?.run_id || health?.run_id || "";
@@ -318,8 +334,12 @@ export function useEventStream() {
 
   const returnToLive = useCallback(() => {
     setReplayPlaying(false);
+    modeRef.current = "live";
     setMode("live");
-  }, []);
+    if (liveRunIdRef.current) {
+      void catchUpLiveRun(liveRunIdRef.current);
+    }
+  }, [catchUpLiveRun]);
 
   const handleChangeStride = useCallback(
     (nextStride: number) => {
@@ -331,12 +351,13 @@ export function useEventStream() {
     [loadReplayRun, mode, selectedRunId],
   );
 
-  const liveTimeline = useMemo(() => buildReplayTimeline(liveEvents), [liveEvents]);
-  const replayTimeline = useMemo(() => buildReplayTimeline(replayEvents), [replayEvents]);
+  const activeEvents = mode === "live" ? liveEvents : replayEvents;
+  const activeTimeline = useMemo(() => buildReplayTimeline(activeEvents), [activeEvents]);
+  const activeTimelineRef = useRef(activeTimeline);
+  activeTimelineRef.current = activeTimeline;
 
-  const activeTimeline = mode === "live" ? liveTimeline : replayTimeline;
   const activeCursorIndex =
-    mode === "live" ? liveTimeline.events.length - 1 : replayCursorIndex;
+    mode === "live" ? activeTimeline.events.length - 1 : replayCursorIndex;
 
   const activeState = useMemo(
     () => reconstructStateAtIndex(activeTimeline, activeCursorIndex),
@@ -348,7 +369,7 @@ export function useEventStream() {
     if (mode !== "replay" || !replayPlaying) {
       return;
     }
-    const maxIndex = replayTimeline.events.length - 1;
+    const maxIndex = activeTimeline.events.length - 1;
     if (maxIndex <= 0) {
       setReplayPlaying(false);
       return;
@@ -364,13 +385,13 @@ export function useEventStream() {
       });
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [mode, replayPlaying, replaySpeed, replayTimeline.events.length]);
+  }, [mode, replayPlaying, replaySpeed, activeTimeline.events.length]);
 
   const stepPrevEvent = useCallback(() => {
     if (mode !== "replay") return;
     setReplayPlaying(false);
     setReplayCursorIndex((prev) => {
-      const discrete = replayTimeline.discreteIndices;
+      const discrete = activeTimelineRef.current.discreteIndices;
       for (let i = discrete.length - 1; i >= 0; i -= 1) {
         if (discrete[i] < prev) {
           return discrete[i];
@@ -378,14 +399,15 @@ export function useEventStream() {
       }
       return Math.max(0, prev - 1);
     });
-  }, [mode, replayTimeline.discreteIndices]);
+  }, [mode]);
 
   const stepNextEvent = useCallback(() => {
     if (mode !== "replay") return;
     setReplayPlaying(false);
-    const maxIdx = Math.max(0, replayTimeline.events.length - 1);
+    const timeline = activeTimelineRef.current;
+    const maxIdx = Math.max(0, timeline.events.length - 1);
     setReplayCursorIndex((prev) => {
-      const discrete = replayTimeline.discreteIndices;
+      const discrete = timeline.discreteIndices;
       for (let i = 0; i < discrete.length; i += 1) {
         if (discrete[i] > prev) {
           return discrete[i];
@@ -393,25 +415,26 @@ export function useEventStream() {
       }
       return Math.min(maxIdx, prev + 1);
     });
-  }, [mode, replayTimeline.discreteIndices, replayTimeline.events.length]);
+  }, [mode]);
 
   const seekToSeq = useCallback(
     (seq: number) => {
       if (mode !== "replay") return;
       setReplayPlaying(false);
-      const exact = replayTimeline.eventIndexBySeq.get(seq);
+      const timeline = activeTimelineRef.current;
+      const exact = timeline.eventIndexBySeq.get(seq);
       if (exact !== undefined) {
         setReplayCursorIndex(exact);
         return;
       }
-      for (let i = replayTimeline.events.length - 1; i >= 0; i -= 1) {
-        if (replayTimeline.events[i].seq <= seq) {
+      for (let i = timeline.events.length - 1; i >= 0; i -= 1) {
+        if (timeline.events[i].seq <= seq) {
           setReplayCursorIndex(i);
           return;
         }
       }
     },
-    [mode, replayTimeline.eventIndexBySeq, replayTimeline.events],
+    [mode],
   );
 
   const connectionHealth: ConnectionHealthInfo = useMemo(
@@ -537,7 +560,7 @@ export function useEventStream() {
     setReplayPlaying,
     replaySpeed,
     setReplaySpeed,
-    replayTotalEvents: replayTimeline.events.length,
+    replayTotalEvents: replayEvents.length,
     stepPrevEvent,
     stepNextEvent,
     seekToSeq,

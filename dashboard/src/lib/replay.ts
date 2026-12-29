@@ -317,6 +317,88 @@ export function mergeEventsBySeq(
   return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
 }
 
+/**
+ * Merge live events by sequence number, stripping any synthetic bootstrap
+ * `seq === 0` snapshot as soon as real broker events (`seq > 0`) exist, and
+ * optionally capping the retained tail to `cap` entries.
+ */
+export function mergeLiveEvents(
+  existing: EventEnvelope[],
+  incoming: EventEnvelope[],
+  cap?: number,
+): EventEnvelope[] {
+  const hasRealExisting = existing.some((ev) => ev.seq > 0);
+  const hasRealIncoming = incoming.some((ev) => ev.seq > 0);
+  const hasReal = hasRealExisting || hasRealIncoming;
+
+  const base = hasReal ? existing.filter((ev) => ev.seq !== 0) : existing;
+  const next = hasReal ? incoming.filter((ev) => ev.seq !== 0) : incoming;
+  const merged = mergeEventsBySeq(base, next);
+
+  if (typeof cap === "number" && cap > 0 && merged.length > cap) {
+    return merged.slice(merged.length - cap);
+  }
+  return merged;
+}
+
+function sampleIndicesEvenly(indices: number[], count: number): number[] {
+  if (count <= 0 || indices.length === 0) {
+    return [];
+  }
+  if (count >= indices.length) {
+    return indices;
+  }
+  if (count === 1) {
+    return [indices[0]];
+  }
+  const sampled: number[] = [];
+  const last = indices.length - 1;
+  const denom = count - 1;
+  for (let i = 0; i < count; i += 1) {
+    sampled.push(indices[Math.round((i * last) / denom)]);
+  }
+  return sampled;
+}
+
+/**
+ * Downsample discrete scrubber markers to at most `maxCount` while spanning
+ * the entire run. Preserves `"error"` and `"control"` markers first (up to
+ * budget), then evenly samples remaining markers across the full timeline.
+ */
+export function downsampleMarkers(
+  markers: DiscreteEventMarker[],
+  maxCount = 200,
+): DiscreteEventMarker[] {
+  if (maxCount <= 0) {
+    return [];
+  }
+  if (markers.length <= maxCount) {
+    return markers;
+  }
+
+  const priorityIndices: number[] = [];
+  const otherIndices: number[] = [];
+  for (let i = 0; i < markers.length; i += 1) {
+    const kind = markers[i].kind;
+    if (kind === "error" || kind === "control") {
+      priorityIndices.push(i);
+    } else {
+      otherIndices.push(i);
+    }
+  }
+
+  if (priorityIndices.length >= maxCount) {
+    return sampleIndicesEvenly(priorityIndices, maxCount).map((idx) => markers[idx]);
+  }
+
+  const remainingBudget = maxCount - priorityIndices.length;
+  const selectedIndices = priorityIndices
+    .concat(sampleIndicesEvenly(otherIndices, remainingBudget))
+    .sort((a, b) => a - b);
+
+  return selectedIndices.map((idx) => markers[idx]);
+}
+
 function ensureSortedBySeq(events: EventEnvelope[]): EventEnvelope[] {
   let sorted = true;
   for (let i = 1; i < events.length; i += 1) {

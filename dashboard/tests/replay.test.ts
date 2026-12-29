@@ -24,14 +24,22 @@ import {
   createEmptyTelemetrySnapshot,
   deriveConnectionHealth,
   describeEvent,
+  downsampleMarkers,
   isTypingTarget,
   mergeEventsBySeq,
+  mergeLiveEvents,
   normalizeAgentSummary,
   parseJsonlEvents,
   reconstructStateAtIndex,
   reconstructStateAtSeq,
 } from "../src/lib/replay";
-import type { EventEnvelope, HealthStatus } from "../src/types/events";
+import { OKABE_ITO_PALETTE } from "../src/types/events";
+import type {
+  DiscreteEventMarker,
+  EventEnvelope,
+  HealthStatus,
+  ProductionSample,
+} from "../src/types/events";
 
 const SAMPLE_RUN_PATH = path.resolve(
   __dirname,
@@ -454,5 +462,160 @@ describe("PR-5 replay engine, hierarchy, health, and isolation", () => {
     expect(end.agentTree).toHaveLength(1);
     expect(end.agentTree[0].children[0].agent.id).toBe("sub-1");
     expect(elapsedMs).toBeLessThan(200);
+  });
+
+  it("strips synthetic seq: 0 snapshot once real broker events merge and caps live buffer", () => {
+    const synthetic: EventEnvelope = {
+      seq: 0,
+      ts_ms: 1000,
+      tick: 10,
+      kind: "telemetry",
+      agent_id: null,
+      parent_agent_id: null,
+      payload: {},
+    };
+    const makeReal = (seq: number): EventEnvelope => ({
+      seq,
+      ts_ms: 1000 + seq * 500,
+      tick: 10 + seq * 30,
+      kind: "telemetry",
+      agent_id: null,
+      parent_agent_id: null,
+      payload: {},
+    });
+
+    // Synthetic alone is retained until real events arrive
+    expect(mergeLiveEvents([], [synthetic])).toHaveLength(1);
+    expect(mergeLiveEvents([], [synthetic])[0].seq).toBe(0);
+
+    // Merging real catch-up page removes synthetic seq: 0
+    const afterCatchUp = mergeLiveEvents([synthetic], [makeReal(1), makeReal(2)]);
+    expect(afterCatchUp.map((e) => e.seq)).toEqual([1, 2]);
+
+    // Even if seq: 0 was previously pinned alongside real events, incoming real event strips it
+    const cleaned = mergeLiveEvents([synthetic, makeReal(1)], [makeReal(2)]);
+    expect(cleaned.map((e) => e.seq)).toEqual([1, 2]);
+
+    // Late synthetic seq: 0 never re-enters once real events exist
+    const ignoringLateSynthetic = mergeLiveEvents([makeReal(1), makeReal(2)], [synthetic]);
+    expect(ignoringLateSynthetic.map((e) => e.seq)).toEqual([1, 2]);
+
+    // Rolling cap retains the newest tail
+    const capped = mergeLiveEvents(
+      [makeReal(1), makeReal(2)],
+      [makeReal(3), makeReal(4), makeReal(5)],
+      3,
+    );
+    expect(capped.map((e) => e.seq)).toEqual([3, 4, 5]);
+  });
+
+  it("downsamples > 200 scrubber markers evenly across the full run while preserving error/control markers", () => {
+    const markers: DiscreteEventMarker[] = [];
+    for (let seq = 1; seq <= 450; seq += 1) {
+      let kind = "agent_action";
+      if (seq === 42 || seq === 445) {
+        kind = "error";
+      } else if (seq === 120 || seq === 380) {
+        kind = "control";
+      }
+      markers.push({
+        seq,
+        ts_ms: 1000 + seq * 100,
+        tick: seq * 10,
+        kind,
+        agent_id: "eng-1",
+        summary: `event ${seq}`,
+      });
+    }
+
+    const sampled = downsampleMarkers(markers, 200);
+    expect(sampled).toHaveLength(200);
+
+    // Preserves chronological order
+    for (let i = 1; i < sampled.length; i += 1) {
+      expect(sampled[i].seq).toBeGreaterThan(sampled[i - 1].seq);
+    }
+
+    // All error and control markers are preserved
+    const seqs = new Set(sampled.map((m) => m.seq));
+    expect(seqs.has(42)).toBe(true);
+    expect(seqs.has(120)).toBe(true);
+    expect(seqs.has(380)).toBe(true);
+    expect(seqs.has(445)).toBe(true);
+
+    // Spans the entire run including start and end-of-run markers
+    expect(sampled[0].seq).toBe(1);
+    expect(sampled[sampled.length - 1].seq).toBe(450);
+
+    // When priority markers alone exceed budget, still caps cleanly and spans priority timeline
+    const allErrors: DiscreteEventMarker[] = Array.from({ length: 300 }, (_, i) => ({
+      seq: i + 1,
+      ts_ms: i * 100,
+      tick: i * 10,
+      kind: "error",
+      agent_id: "eng-1",
+      summary: `err ${i + 1}`,
+    }));
+    const sampledErrors = downsampleMarkers(allErrors, 50);
+    expect(sampledErrors).toHaveLength(50);
+    expect(sampledErrors[0].seq).toBe(1);
+    expect(sampledErrors[sampledErrors.length - 1].seq).toBe(300);
+  });
+
+  it("renders a visible <circle> for single-sample telemetry and keeps series colors matched when legend items are filtered", () => {
+    const singleSample: ProductionSample[] = [
+      {
+        eventIndex: 0,
+        seq: 1,
+        ts_ms: 1735400001000,
+        tick: 60,
+        producedPerMin: { "iron-plate": 40, "copper-plate": 20 },
+        consumedPerMin: {},
+        productionWatts: 0,
+        consumptionWatts: 0,
+        networkCount: 0,
+      },
+    ];
+
+    // Single sample renders <circle> markers with Okabe-Ito colors
+    const singleHtml = renderToStaticMarkup(
+      createElement(TelemetryCharts, {
+        series: singleSample,
+        power: null,
+        agents: [],
+        selectedAgentId: null,
+        onSelectAgent: () => {},
+      }),
+    );
+    expect(singleHtml).toContain("<circle");
+    expect(singleHtml).toContain(`fill="${OKABE_ITO_PALETTE[0]}"`);
+    expect(singleHtml).toContain(`fill="${OKABE_ITO_PALETTE[1]}"`);
+
+    // Hiding the #1 ranked item ("iron-plate") keeps #2 ("copper-plate") on palette[1], not palette[0]
+    const twoSamples: ProductionSample[] = [
+      singleSample[0],
+      {
+        ...singleSample[0],
+        eventIndex: 1,
+        seq: 2,
+        ts_ms: 1735400002000,
+        tick: 120,
+        producedPerMin: { "iron-plate": 50, "copper-plate": 25 },
+      },
+    ];
+    const filteredHtml = renderToStaticMarkup(
+      createElement(TelemetryCharts, {
+        series: twoSamples,
+        power: null,
+        agents: [],
+        selectedAgentId: null,
+        onSelectAgent: () => {},
+        initialHiddenItems: { "iron-plate": true },
+      }),
+    );
+    // Only copper-plate polyline is plotted, and its stroke matches its legend dot color (palette[1])
+    expect(filteredHtml).toContain(`stroke="${OKABE_ITO_PALETTE[1]}"`);
+    expect(filteredHtml).not.toContain(`stroke="${OKABE_ITO_PALETTE[0]}"`);
+    expect(filteredHtml).toContain(`background-color:${OKABE_ITO_PALETTE[1]}`);
   });
 });

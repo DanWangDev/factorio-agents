@@ -17,9 +17,20 @@ export function App() {
   const [fitSignal, setFitSignal] = useState(0);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
 
+  const {
+    mode,
+    enterReplay,
+    seekToSeq,
+    setReplayPlaying,
+    stepPrevEvent,
+    stepNextEvent,
+  } = stream;
+
   const snapshot = stream.state.snapshot;
   const agents = snapshot?.agents ?? [];
   const flatAgents = useMemo(() => flattenAgentTree(stream.state.agentTree), [stream.state.agentTree]);
+  const flatAgentsRef = useRef(flatAgents);
+  flatAgentsRef.current = flatAgents;
   const anyPaused = agents.some((a) => a.paused);
   const allPaused = agents.length > 0 && agents.every((a) => a.paused);
   const overlayEnabled = snapshot?.overlay_enabled ?? stream.health?.overlay_enabled ?? true;
@@ -27,9 +38,9 @@ export function App() {
   const handleSelectRun = useCallback(
     (runId: string) => {
       if (!runId) return;
-      void stream.enterReplay(runId);
+      void enterReplay(runId);
     },
-    [stream],
+    [enterReplay],
   );
 
   const handleJumpAnomaly = useCallback(
@@ -37,11 +48,11 @@ export function App() {
       if (anomaly.agentId) {
         setSelectedAgentId(anomaly.agentId);
       }
-      if (stream.mode === "replay" && anomaly.seq !== null) {
-        stream.seekToSeq(anomaly.seq);
+      if (mode === "replay" && anomaly.seq !== null) {
+        seekToSeq(anomaly.seq);
       }
     },
-    [stream],
+    [mode, seekToSeq],
   );
 
   // Input-gated global keyboard shortcuts (Space, Arrows, 1-9, f, /, Esc)
@@ -63,19 +74,19 @@ export function App() {
         return;
       }
 
-      if (event.key === " " && stream.mode === "replay") {
+      if (event.key === " " && mode === "replay") {
         event.preventDefault();
-        stream.setReplayPlaying((p) => !p);
+        setReplayPlaying((p) => !p);
         return;
       }
-      if (event.key === "ArrowLeft" && stream.mode === "replay") {
+      if (event.key === "ArrowLeft" && mode === "replay") {
         event.preventDefault();
-        stream.stepPrevEvent();
+        stepPrevEvent();
         return;
       }
-      if (event.key === "ArrowRight" && stream.mode === "replay") {
+      if (event.key === "ArrowRight" && mode === "replay") {
         event.preventDefault();
-        stream.stepNextEvent();
+        stepNextEvent();
         return;
       }
       if (event.key === "f" || event.key === "F") {
@@ -90,16 +101,17 @@ export function App() {
       }
       if (event.key >= "1" && event.key <= "9") {
         const idx = Number(event.key) - 1;
-        if (idx < flatAgents.length) {
+        const currentAgents = flatAgentsRef.current;
+        if (idx < currentAgents.length) {
           event.preventDefault();
-          setSelectedAgentId(flatAgents[idx].id);
+          setSelectedAgentId(currentAgents[idx].id);
         }
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [flatAgents, stream]);
+  }, [mode, setReplayPlaying, stepNextEvent, stepPrevEvent]);
 
   return (
     <div className="app-shell">

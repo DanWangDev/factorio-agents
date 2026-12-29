@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { downsampleMarkers } from "../lib/replay";
 import type {
   AgentSummary,
   DashboardMode,
@@ -99,6 +100,8 @@ export function LiveMapCanvas({
   const [hoverWorld, setHoverWorld] = useState<Position | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [viewportSize, setViewportSize] = useState({ width: 800, height: 420 });
+  const viewportSizeRef = useRef(viewportSize);
+  viewportSizeRef.current = viewportSize;
 
   const dragStateRef = useRef<{
     active: boolean;
@@ -486,21 +489,34 @@ export function LiveMapCanvas({
     worldToScreen,
   ]);
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const rect = e.currentTarget.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
-    const zoomFactor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+  // Native non-passive wheel listener so preventDefault() never triggers passive warnings
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
 
-    setCamera((prev) => {
-      const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, prev.scale * zoomFactor));
-      const worldUnderCursor = screenToWorld(sx, sy, prev);
-      const nextCx = worldUnderCursor.x - (sx - viewportSize.width / 2) / nextScale;
-      const nextCy = worldUnderCursor.y - (sy - viewportSize.height / 2) / nextScale;
-      return { cx: nextCx, cy: nextCy, scale: nextScale };
-    });
-  };
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const zoomFactor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      const { width, height } = viewportSizeRef.current;
+
+      setCamera((prev) => {
+        const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, prev.scale * zoomFactor));
+        const worldX = prev.cx + (sx - width / 2) / prev.scale;
+        const worldY = prev.cy + (sy - height / 2) / prev.scale;
+        const nextCx = worldX - (sx - width / 2) / nextScale;
+        const nextCy = worldY - (sy - height / 2) / nextScale;
+        return { cx: nextCx, cy: nextCy, scale: nextScale };
+      });
+    };
+
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener("wheel", onWheel);
+    };
+  }, []);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     dragStateRef.current = {
@@ -557,9 +573,17 @@ export function LiveMapCanvas({
     }
   };
 
-  const scrubberMarkers = replayIndex?.markers && replayIndex.markers.length > 0
-    ? replayIndex.markers
-    : markers;
+  const scrubberMarkers = useMemo(
+    () =>
+      replayIndex?.markers && replayIndex.markers.length > 0
+        ? replayIndex.markers
+        : markers,
+    [markers, replayIndex?.markers],
+  );
+  const visibleMarkers = useMemo(
+    () => downsampleMarkers(scrubberMarkers, 200),
+    [scrubberMarkers],
+  );
   const firstSeq = replayIndex?.first_seq ?? (scrubberMarkers[0]?.seq ?? 1);
   const lastSeq =
     replayIndex?.last_seq ??
@@ -572,7 +596,6 @@ export function LiveMapCanvas({
         <canvas
           ref={canvasRef}
           className={`map-canvas${isDragging ? " is-dragging" : ""}`}
-          onWheel={handleWheel}
           onMouseDown={handleMouseDown}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
@@ -716,7 +739,7 @@ export function LiveMapCanvas({
               onChange={(e) => onSeekIndex(Number(e.target.value))}
             />
             <div className="scrubber-markers" aria-label="Discrete event markers">
-              {scrubberMarkers.slice(0, 200).map((marker) => {
+              {visibleMarkers.map((marker) => {
                 const pct = Math.max(
                   0,
                   Math.min(100, ((marker.seq - firstSeq) / seqSpan) * 100),

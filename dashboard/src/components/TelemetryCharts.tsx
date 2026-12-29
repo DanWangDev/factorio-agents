@@ -6,12 +6,18 @@ type AnalyticsTab = "telemetry" | "comparison";
 type RateMetric = "produced" | "consumed";
 type TimeWindow = "1m" | "5m" | "15m" | "all";
 
+interface RankedTelemetryItem {
+  name: string;
+  color: string;
+}
+
 interface TelemetryChartsProps {
   series: ProductionSample[];
   power: PowerStats | null;
   agents: AgentSummary[];
   selectedAgentId: string | null;
   onSelectAgent: (agentId: string) => void;
+  initialHiddenItems?: Record<string, boolean>;
 }
 
 const WINDOW_MS: Record<TimeWindow, number | null> = {
@@ -36,12 +42,17 @@ function formatJoules(joules: number): string {
 }
 
 export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps>(
-  function TelemetryCharts({ series, power, agents, selectedAgentId, onSelectAgent }, filterInputRef) {
+  function TelemetryCharts(
+    { series, power, agents, selectedAgentId, onSelectAgent, initialHiddenItems },
+    filterInputRef,
+  ) {
     const [activeTab, setActiveTab] = useState<AnalyticsTab>("telemetry");
     const [metric, setMetric] = useState<RateMetric>("produced");
     const [timeWindow, setTimeWindow] = useState<TimeWindow>("5m");
     const [itemFilter, setItemFilter] = useState("");
-    const [hiddenItems, setHiddenItems] = useState<Record<string, boolean>>({});
+    const [hiddenItems, setHiddenItems] = useState<Record<string, boolean>>(
+      () => initialHiddenItems ?? {},
+    );
 
     const filteredSeries = useMemo(() => {
       if (series.length === 0) return [];
@@ -51,7 +62,7 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
       return series.filter((sample) => latestTs - sample.ts_ms <= span);
     }, [series, timeWindow]);
 
-    const rankedItems = useMemo(() => {
+    const rankedItems = useMemo<RankedTelemetryItem[]>(() => {
       const latestScore = new Map<string, number>();
       for (const sample of filteredSeries) {
         const rates = metric === "produced" ? sample.producedPerMin : sample.consumedPerMin;
@@ -65,10 +76,16 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
         .filter(([name]) => !query || name.toLowerCase().includes(query))
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .slice(0, 5)
-        .map(([name]) => name);
+        .map(([name], idx) => ({
+          name,
+          color: OKABE_ITO_PALETTE[idx % OKABE_ITO_PALETTE.length],
+        }));
     }, [filteredSeries, itemFilter, metric]);
 
-    const visibleItems = rankedItems.filter((name) => !hiddenItems[name]);
+    const visibleItems = useMemo(
+      () => rankedItems.filter((item) => !hiddenItems[item.name]),
+      [rankedItems, hiddenItems],
+    );
 
     const chartGeometry = useMemo(() => {
       const svgW = 560;
@@ -83,15 +100,14 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
       let maxVal = 0;
       for (const sample of filteredSeries) {
         const rates = metric === "produced" ? sample.producedPerMin : sample.consumedPerMin;
-        for (const name of visibleItems) {
+        for (const { name } of visibleItems) {
           const val = Number(rates[name]) || 0;
           if (val > maxVal) maxVal = val;
         }
       }
       const yMax = maxVal > 0 ? Math.ceil(maxVal * 1.15) : 10;
 
-      const paths = visibleItems.map((name, idx) => {
-        const color = OKABE_ITO_PALETTE[idx % OKABE_ITO_PALETTE.length];
+      const paths = visibleItems.map(({ name, color }) => {
         const coords = filteredSeries.map((sample, sIdx) => {
           const x =
             filteredSeries.length <= 1
@@ -100,12 +116,13 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
           const rates = metric === "produced" ? sample.producedPerMin : sample.consumedPerMin;
           const val = Number(rates[name]) || 0;
           const y = padT + plotH - (val / yMax) * plotH;
-          return `${x.toFixed(1)},${y.toFixed(1)}`;
+          return { x, y };
         });
         return {
           name,
           color,
-          points: coords.join(" "),
+          points: coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" "),
+          singlePoint: coords.length === 1 ? coords[0] : null,
           latest:
             filteredSeries.length > 0
               ? Number(
@@ -247,24 +264,33 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
                         </g>
                       );
                     })}
-                    {chartGeometry.paths.map((seriesLine) => (
-                      <polyline
-                        key={seriesLine.name}
-                        fill="none"
-                        stroke={seriesLine.color}
-                        strokeWidth="2"
-                        strokeLinejoin="round"
-                        points={seriesLine.points}
-                      />
-                    ))}
+                    {chartGeometry.paths.map((seriesLine) =>
+                      seriesLine.singlePoint ? (
+                        <circle
+                          key={seriesLine.name}
+                          cx={seriesLine.singlePoint.x.toFixed(1)}
+                          cy={seriesLine.singlePoint.y.toFixed(1)}
+                          r={3}
+                          fill={seriesLine.color}
+                        />
+                      ) : (
+                        <polyline
+                          key={seriesLine.name}
+                          fill="none"
+                          stroke={seriesLine.color}
+                          strokeWidth="2"
+                          strokeLinejoin="round"
+                          points={seriesLine.points}
+                        />
+                      ),
+                    )}
                   </svg>
                 )}
               </div>
 
               {rankedItems.length > 0 && (
                 <div className="chart-legend mono">
-                  {rankedItems.map((name, idx) => {
-                    const color = OKABE_ITO_PALETTE[idx % OKABE_ITO_PALETTE.length];
+                  {rankedItems.map(({ name, color }) => {
                     const isHidden = Boolean(hiddenItems[name]);
                     const latestRate =
                       filteredSeries.length > 0
