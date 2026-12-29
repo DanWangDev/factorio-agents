@@ -66,6 +66,23 @@ local function active_thought_for(agent)
   return thought
 end
 
+local function serialize_active_task(task)
+  if type(task) ~= "table" then
+    return { kind = "idle", status = "idle" }
+  end
+  return {
+    task_id = task.task_id,
+    kind = task.kind or "idle",
+    status = task.status or (task.kind == "idle" and "idle" or "running"),
+    target = task.target,
+    started_tick = task.started_tick or 0,
+    eta_tick = task.eta_tick,
+    progress = task.progress,
+    path_state = task.path_state,
+    craft_mode = task.craft_mode,
+  }
+end
+
 function M.serialize_agent(agent, include_details)
   local entity = agent.entity
   local valid = entity ~= nil and entity.valid
@@ -82,8 +99,16 @@ function M.serialize_agent(agent, include_details)
   end
 
   local waypoints = {}
-  for _, wp in ipairs(agent.path_waypoints or {}) do
-    waypoints[#waypoints + 1] = { x = round2(wp.x), y = round2(wp.y) }
+  local raw_waypoints = agent.path_waypoints or {}
+  local start_idx = (agent.active_task and agent.active_task.waypoint_index) or 1
+  if start_idx < 1 then
+    start_idx = 1
+  end
+  for i = start_idx, #raw_waypoints do
+    local wp = raw_waypoints[i]
+    if wp and wp.x ~= nil and wp.y ~= nil then
+      waypoints[#waypoints + 1] = { x = round2(wp.x), y = round2(wp.y) }
+    end
   end
 
   local record = {
@@ -96,7 +121,7 @@ function M.serialize_agent(agent, include_details)
     health = health,
     max_health = max_health,
     paused = agent.paused == true,
-    active_task = agent.active_task or { kind = "idle" },
+    active_task = serialize_active_task(agent.active_task),
     path_waypoints = waypoints,
     thought_summary = active_thought_for(agent),
     stats = {

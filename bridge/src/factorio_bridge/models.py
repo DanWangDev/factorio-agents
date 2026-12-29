@@ -42,9 +42,13 @@ class Position(BaseModel):
 class ActiveTask(BaseModel):
     task_id: str | None = None
     kind: str = "idle"
+    status: str = "idle"
     target: Any = None
     started_tick: int = 0
     eta_tick: int | None = None
+    progress: float | None = None
+    path_state: str | None = None
+    craft_mode: str | None = None
 
 
 class CraftingQueueItem(BaseModel):

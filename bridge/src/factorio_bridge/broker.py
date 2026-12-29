@@ -13,6 +13,16 @@ import time
 import uuid
 from typing import Any, Protocol
 
+from pydantic import ValidationError
+
+from factorio_bridge.actions import (
+    ACTION_REGISTRY,
+    AsyncActionParams,
+    TaskStatusResult,
+    coerce_action_response,
+    format_validation_error,
+    validate_action_params,
+)
 from factorio_bridge.models import (
     AgentSummary,
     DirectiveRecord,
@@ -536,14 +546,17 @@ class FactorioBroker:
         *,
         ws_manager: WsClientManager | None = None,
         poll_interval_s: float = 0.5,
+        task_poll_interval_s: float = 0.15,
     ) -> None:
         self.rcon = rcon
         self.run_logger = run_logger
         self.ws_manager = ws_manager or WsClientManager()
         self._poll_interval_s = poll_interval_s
+        self._task_poll_interval_s = task_poll_interval_s
 
         self._agents: dict[str, AgentSummary] = {}
         self._directives: dict[str, list[DirectiveRecord]] = {}
+        self._pause_events: dict[str, asyncio.Event] = {}
         self._overlay_enabled: bool = True
         self._last_tick: int = 0
         self._last_poll_tick: int | None = None
@@ -640,6 +653,22 @@ class FactorioBroker:
         agent.unacknowledged_directives = len(self._pending_directives_for(agent.id))
         return agent
 
+    def _prune_removed_agents(self, hydrated: dict[str, AgentSummary]) -> None:
+        """Prune stale per-agent directives and pause events for removed/dead agents."""
+        for stale_id in [aid for aid in self._directives if aid not in hydrated]:
+            self._directives.pop(stale_id, None)
+        for stale_id in [aid for aid in self._pause_events if aid not in hydrated]:
+            self._pause_events.pop(stale_id, None)
+        for aid, agent in hydrated.items():
+            ev = self._pause_events.get(aid)
+            if agent.paused:
+                if ev is None:
+                    ev = asyncio.Event()
+                    self._pause_events[aid] = ev
+                ev.set()
+            elif ev is not None:
+                ev.clear()
+
     async def _rpc_or_raise(
         self,
         action: str,
@@ -697,6 +726,7 @@ class FactorioBroker:
             summary = self._annotate_agent(AgentSummary.model_validate(item))
             hydrated[summary.id] = summary
         self._agents = hydrated
+        self._prune_removed_agents(hydrated)
         return list(hydrated.values())
 
     async def poll_telemetry_once(self) -> TelemetrySnapshot | None:
@@ -724,6 +754,7 @@ class FactorioBroker:
                 self._annotate_agent(agent)
                 hydrated[agent.id] = agent
             self._agents = hydrated
+            self._prune_removed_agents(hydrated)
             self._overlay_enabled = snap.overlay_enabled
             self._last_tick = snap.tick
             self._last_telemetry = snap
@@ -843,6 +874,7 @@ class FactorioBroker:
         )
         removed = self._agents.pop(agent_id, None)
         self._directives.pop(agent_id, None)
+        self._pause_events.pop(agent_id, None)
         await self._emit(
             "control",
             {"action": "despawn_agent"},
@@ -877,6 +909,7 @@ class FactorioBroker:
         )
         if agent_id in self._agents:
             self._agents[agent_id].paused = True
+        self._pause_events.setdefault(agent_id, asyncio.Event()).set()
         await self._emit(
             "control",
             {"action": "pause", "paused": True},
@@ -895,6 +928,7 @@ class FactorioBroker:
         )
         if agent_id in self._agents:
             self._agents[agent_id].paused = False
+        self._pause_events.setdefault(agent_id, asyncio.Event()).clear()
         await self._emit(
             "control",
             {"action": "resume", "paused": False},
@@ -1002,14 +1036,140 @@ class FactorioBroker:
         )
         return {"enabled": self._overlay_enabled}
 
+    async def _await_task_completion(
+        self,
+        agent_id: str,
+        action: str,
+        task_id: str,
+        initial_data: dict[str, Any],
+        *,
+        initial_tick: int,
+        timeout_s: float,
+    ) -> tuple[int, dict[str, Any]]:
+        """Poll get_task_status asynchronously until terminal state, pause, or soft timeout."""
+        pause_event = self._pause_events.setdefault(agent_id, asyncio.Event())
+        deadline = time.monotonic() + timeout_s
+        latest_tick = initial_tick
+        latest_status = TaskStatusResult(
+            task_id=task_id,
+            kind=str(initial_data.get("kind") or action),
+            status="running",
+            path_state=initial_data.get("path_state"),
+            craft_mode=initial_data.get("craft_mode"),
+            progress=float(initial_data.get("progress") or 0.0),
+            eta_ticks=int(initial_data.get("eta_ticks") or 0),
+        )
+
+        async def _raise_paused() -> None:
+            err = ErrorDetail(
+                code="AGENT_PAUSED",
+                message=f"Agent {agent_id!r} was paused while task {task_id!r} ({action}) was running",
+                details={"agent_id": agent_id, "action": action, "task_id": task_id},
+                hint="Resume the agent via POST /api/agents/{id}/resume or call cancel_task.",
+            )
+            await self._emit("error", err.model_dump(), tick=latest_tick, agent_id=agent_id)
+            raise BrokerError(409, err)
+
+        while True:
+            agent = self._agents.get(agent_id)
+            if (agent is not None and agent.paused) or pause_event.is_set():
+                await _raise_paused()
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                progress_payload = latest_status.model_dump(exclude_none=True)
+                progress_payload["status"] = "running"
+                progress_payload["timed_out"] = True
+                progress_payload["hint"] = (
+                    f"Task {task_id} is still running after {timeout_s:.1f}s. "
+                    "Call get_task_status or wait_ticks to monitor, or cancel_task to abort."
+                )
+                return latest_tick, progress_payload
+
+            wait_s = min(self._task_poll_interval_s, remaining)
+            try:
+                await asyncio.wait_for(pause_event.wait(), timeout=wait_s)
+                await _raise_paused()
+            except TimeoutError:
+                pass
+
+            agent = self._agents.get(agent_id)
+            if (agent is not None and agent.paused) or pause_event.is_set():
+                await _raise_paused()
+
+            status_resp = await self._rpc_or_raise(
+                "get_task_status",
+                agent_id=agent_id,
+                params={"task_id": task_id},
+                priority=PRIORITY_ACTION,
+            )
+            latest_tick = status_resp.tick
+            status_data = status_resp.data if isinstance(status_resp.data, dict) else {}
+            latest_status = TaskStatusResult.model_validate(status_data)
+
+            if latest_status.paused:
+                if agent_id in self._agents:
+                    self._agents[agent_id].paused = True
+                pause_event.set()
+                await _raise_paused()
+
+            if latest_status.status == "completed":
+                return latest_tick, latest_status.model_dump(exclude_none=True)
+
+            if latest_status.status == "cancelled":
+                return latest_tick, latest_status.model_dump(exclude_none=True)
+
+            if latest_status.status == "failed":
+                err = latest_status.error or ErrorDetail(
+                    code="TASK_FAILED",
+                    message=f"Task {task_id!r} ({action}) failed",
+                    details={"task_id": task_id, "action": action},
+                    hint="Inspect agent state and retry with corrected parameters.",
+                )
+                await self._emit(
+                    "error",
+                    {"action": action, "task_id": task_id, **err.model_dump()},
+                    tick=latest_tick,
+                    agent_id=agent_id,
+                )
+                raise BrokerError(400, err)
+
+            if latest_status.status in ("unknown", "idle"):
+                err = ErrorDetail(
+                    code="TASK_NOT_FOUND",
+                    message=(
+                        f"Task {task_id!r} ({action}) is no longer tracked by agent "
+                        f"{agent_id!r} (status={latest_status.status!r})"
+                    ),
+                    details={
+                        "agent_id": agent_id,
+                        "action": action,
+                        "task_id": task_id,
+                        "status": latest_status.status,
+                    },
+                    hint="Call get_state or get_task_status to inspect the agent's current task before retrying.",
+                )
+                await self._emit(
+                    "error",
+                    {"action": action, "task_id": task_id, **err.model_dump()},
+                    tick=latest_tick,
+                    agent_id=agent_id,
+                )
+                raise BrokerError(404, err)
+
     async def dispatch_action(
         self,
         agent_id: str,
         action: str,
         params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        spec = ACTION_REGISTRY.get(action)
+        allow_when_paused = action in ("get_state", "set_agent_thought") or (
+            spec is not None and spec.allow_when_paused
+        )
+
         agent = self._agents.get(agent_id)
-        if agent is not None and agent.paused and action not in ("get_state", "set_agent_thought"):
+        if agent is not None and agent.paused and not allow_when_paused:
             err = ErrorDetail(
                 code="AGENT_PAUSED",
                 message=f"Agent {agent_id!r} is currently paused",
@@ -1019,8 +1179,44 @@ class FactorioBroker:
             await self._emit("error", err.model_dump(), agent_id=agent_id)
             raise BrokerError(409, err)
 
-        clean_params = dict(params or {})
-        thought_text = clean_params.get("thought")
+        raw_params = dict(params or {})
+        thought_text: str | None = None
+        await_completion = False
+        timeout_s = 20.0
+        lua_params: dict[str, Any]
+
+        if action in ("set_agent_thought", "get_state"):
+            lua_params = raw_params
+            if action == "set_agent_thought" and "thought" in raw_params:
+                thought_text = str(raw_params.get("thought", ""))
+        elif spec is None:
+            err = ErrorDetail(
+                code="UNKNOWN_ACTION",
+                message=f"Unknown agent action: {action!r}",
+                details={"action": action, "supported_actions": sorted(ACTION_REGISTRY.keys())},
+                hint="Choose a valid action from ACTION_REGISTRY.",
+            )
+            await self._emit("error", err.model_dump(), agent_id=agent_id)
+            raise BrokerError(400, err)
+        else:
+            try:
+                _, validated = validate_action_params(action, raw_params)
+            except ValidationError as exc:
+                err = format_validation_error(action, exc)
+                await self._emit("error", err.model_dump(), agent_id=agent_id)
+                raise BrokerError(422, err) from exc
+
+            thought_text = validated.thought
+            if isinstance(validated, AsyncActionParams):
+                await_completion = validated.await_completion
+                timeout_s = validated.timeout_s
+                lua_params = validated.model_dump(
+                    exclude={"thought", "await_completion", "timeout_s"},
+                    exclude_none=True,
+                )
+            else:
+                lua_params = validated.model_dump(exclude={"thought"}, exclude_none=True)
+
         if action != "set_agent_thought" and isinstance(thought_text, str) and thought_text.strip():
             with contextlib.suppress(BrokerError):
                 await self._rpc_or_raise(
@@ -1039,7 +1235,7 @@ class FactorioBroker:
             resp = await self._rpc_or_raise(
                 action,
                 agent_id=agent_id,
-                params=clean_params,
+                params=lua_params,
                 priority=PRIORITY_ACTION,
             )
         except BrokerError as exc:
@@ -1050,26 +1246,48 @@ class FactorioBroker:
             )
             raise
 
+        final_tick = resp.tick
+        final_data: Any = resp.data
+
+        if (
+            spec is not None
+            and spec.is_async
+            and await_completion
+            and isinstance(resp.data, dict)
+            and resp.data.get("status") == "running"
+            and resp.data.get("task_id")
+        ):
+            final_tick, final_data = await self._await_task_completion(
+                agent_id,
+                action,
+                str(resp.data["task_id"]),
+                resp.data,
+                initial_tick=resp.tick,
+                timeout_s=timeout_s,
+            )
+        elif spec is not None:
+            final_data = coerce_action_response(spec, resp.data)
+
         if action == "set_agent_thought":
             await self._emit(
                 "agent_thought",
-                {"thought": str(clean_params.get("thought", ""))},
-                tick=resp.tick,
+                {"thought": str(lua_params.get("thought", ""))},
+                tick=final_tick,
                 agent_id=agent_id,
             )
         else:
             await self._emit(
                 "agent_action",
-                {"action": action, "params": clean_params, "data": resp.data},
-                tick=resp.tick,
+                {"action": action, "params": lua_params, "data": final_data},
+                tick=final_tick,
                 agent_id=agent_id,
             )
 
         return {
             "req_id": resp.req_id,
-            "tick": resp.tick,
+            "tick": final_tick,
             "ok": True,
-            "data": resp.data,
+            "data": final_data,
             "error": None,
             "pending_directives": [
                 d.model_dump() for d in self._pending_directives_for(agent_id)
@@ -1079,6 +1297,7 @@ class FactorioBroker:
     async def reset(self) -> dict[str, Any]:
         """Clear in-memory directives/state, rotate RunLogger atomically, and reconcile Lua."""
         self._directives.clear()
+        self._pause_events.clear()
         self._seen_landmarks.clear()
         self._last_telemetry = None
         self._last_poll_tick = None

@@ -61,6 +61,95 @@ local function destroy_render_obj(obj)
   end
 end
 
+function M.clear_agent_path(agent)
+  if not agent or not agent.render_objects then
+    return
+  end
+  local objs = agent.render_objects
+  if type(objs.path_lines) == "table" then
+    for _, line in ipairs(objs.path_lines) do
+      destroy_render_obj(line)
+    end
+  end
+  objs.path_lines = nil
+  destroy_render_obj(objs.path_target)
+  objs.path_target = nil
+end
+
+function M.update_agent_path(agent)
+  if not agent then
+    return
+  end
+  M.clear_agent_path(agent)
+  local entity = agent.entity
+  if not entity or not entity.valid then
+    return
+  end
+  local task = agent.active_task
+  if not task or task.kind ~= "walking" then
+    return
+  end
+  local waypoints = agent.path_waypoints
+  if type(waypoints) ~= "table" or #waypoints == 0 then
+    return
+  end
+
+  local surface = entity.surface
+  local visible = storage.overlay_enabled == true
+  local accent_color = M.hex_to_color(agent.color)
+  agent.render_objects = agent.render_objects or {}
+  local objs = agent.render_objects
+
+  local start_idx = task.waypoint_index or 1
+  if start_idx < 1 then
+    start_idx = 1
+  end
+  local remaining = #waypoints - start_idx + 1
+  if remaining <= 0 then
+    return
+  end
+
+  -- Subsample long paths to cap rendered segments at 40 for 60 UPS headroom.
+  local step = math.max(1, math.ceil(remaining / 40))
+  local lines = {}
+  local prev = { x = entity.position.x, y = entity.position.y }
+  local idx = start_idx
+  while idx <= #waypoints do
+    local wp = waypoints[idx]
+    if wp and wp.x ~= nil and wp.y ~= nil then
+      lines[#lines + 1] = rendering.draw_line({
+        color = accent_color,
+        width = 2,
+        gap_length = 0.35,
+        dash_length = 0.5,
+        from = prev,
+        to = { x = wp.x, y = wp.y },
+        surface = surface,
+        visible = visible,
+      })
+      prev = { x = wp.x, y = wp.y }
+    end
+    if idx == #waypoints then
+      break
+    end
+    idx = math.min(#waypoints, idx + step)
+  end
+  objs.path_lines = lines
+
+  local goal = task.target or waypoints[#waypoints]
+  if goal and goal.x ~= nil and goal.y ~= nil then
+    objs.path_target = rendering.draw_circle({
+      color = accent_color,
+      radius = 0.45,
+      width = 2,
+      filled = false,
+      target = { x = goal.x, y = goal.y },
+      surface = surface,
+      visible = visible,
+    })
+  end
+end
+
 function M.destroy_agent_overlay(agent)
   if not agent or not agent.render_objects then
     return
@@ -70,11 +159,7 @@ function M.destroy_agent_overlay(agent)
   destroy_render_obj(objs.accent)
   destroy_render_obj(objs.label)
   destroy_render_obj(objs.thought)
-  if type(objs.path_lines) == "table" then
-    for _, line in ipairs(objs.path_lines) do
-      destroy_render_obj(line)
-    end
-  end
+  M.clear_agent_path(agent)
   agent.render_objects = {}
 end
 
@@ -279,6 +364,17 @@ function M.sync_agent_overlay(agent, stagger_slot)
     objs.thought.text = thought
     objs.thought.target = { entity = entity, offset = thought_offset }
     objs.thought.visible = visible and has_thought
+  end
+
+  if type(objs.path_lines) == "table" then
+    for _, line in ipairs(objs.path_lines) do
+      if line and line.valid then
+        line.visible = visible
+      end
+    end
+  end
+  if objs.path_target and objs.path_target.valid then
+    objs.path_target.visible = visible
   end
 end
 
@@ -570,7 +666,7 @@ local function exit_follow(player, spec)
   spec.prev_character = nil
 end
 
-function M.on_agent_removed(agent_id, reason)
+function M.on_agent_removed(agent_id, reason, skip_gui_refresh)
   local agent = storage.agents and storage.agents[agent_id]
   if agent then
     M.destroy_agent_overlay(agent)
@@ -590,10 +686,12 @@ function M.on_agent_removed(agent_id, reason)
         spec.notice = agent_id .. " went offline (" .. label_reason .. ")"
         changed = true
       end
-      if changed or spec.sidebar_open then
-        M.render_player_gui(player)
-      else
-        ensure_toggle_chip(player)
+      if not skip_gui_refresh then
+        if changed or spec.sidebar_open then
+          M.render_player_gui(player)
+        else
+          ensure_toggle_chip(player)
+        end
       end
     end
   end

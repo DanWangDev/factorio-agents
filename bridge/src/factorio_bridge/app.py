@@ -226,7 +226,7 @@ def create_app(
         try:
             while True:
                 await websocket.receive_text()
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
             await active_broker.ws_manager.disconnect(client)
