@@ -1,0 +1,808 @@
+import type {
+  AgentDirectiveSummary,
+  AgentSummary,
+  AgentTreeNode,
+  AnomalyItem,
+  ConnectionHealthInfo,
+  ConnectionHealthState,
+  DashboardMode,
+  DirectiveStatus,
+  DiscreteEventMarker,
+  EventEnvelope,
+  HealthStatus,
+  Position,
+  ProductionSample,
+  TelemetrySnapshot,
+} from "../types/events";
+import { resolveAgentColor } from "../types/events";
+
+export const MAX_TRAIL_STEPS = 60;
+export const MAX_AGENT_RECENT_EVENTS = 10;
+
+export interface ParsedJsonlResult {
+  events: EventEnvelope[];
+  malformedCount: number;
+}
+
+export interface ReplayTimeline {
+  events: EventEnvelope[];
+  telemetryIndices: number[];
+  discreteIndices: number[];
+  markers: DiscreteEventMarker[];
+  productionSamples: ProductionSample[];
+  eventIndexBySeq: Map<number, number>;
+}
+
+export interface ReconstructedState {
+  cursorIndex: number;
+  currentSeq: number | null;
+  currentTick: number;
+  currentTsMs: number | null;
+  snapshot: TelemetrySnapshot | null;
+  agentTree: AgentTreeNode[];
+  trails: Record<string, Position[]>;
+  series: ProductionSample[];
+  markers: DiscreteEventMarker[];
+  anomalies: AnomalyItem[];
+  recentEventsByAgent: Record<string, EventEnvelope[]>;
+  recentGlobalEvents: EventEnvelope[];
+  directivesByAgent: Record<string, AgentDirectiveSummary>;
+  latestThoughtByAgent: Record<string, string>;
+}
+
+export function createEmptyTelemetrySnapshot(): TelemetrySnapshot {
+  return {
+    tick: 0,
+    ups: 0,
+    overlay_enabled: true,
+    agents: [],
+    landmarks: [],
+    production: {
+      items_produced_total: {},
+      items_consumed_total: {},
+      items_produced_per_min: {},
+      items_consumed_per_min: {},
+    },
+    power: {
+      network_count: 0,
+      production_watts: 0,
+      consumption_watts: 0,
+      produced_joules: 0,
+      consumed_joules: 0,
+      accumulator_joules: 0,
+      networks: [],
+    },
+    research: {
+      current_research: null,
+      research_progress: 0,
+    },
+  };
+}
+
+export function normalizeAgentSummary(raw: Partial<AgentSummary>, idx = 0): AgentSummary {
+  const id = typeof raw.id === "string" ? raw.id : `agent-${idx}`;
+  return {
+    id,
+    parent_agent_id: typeof raw.parent_agent_id === "string" && raw.parent_agent_id.length > 0
+      ? raw.parent_agent_id
+      : null,
+    role: typeof raw.role === "string" && raw.role.length > 0 ? raw.role : "engineer",
+    color: resolveAgentColor({ id, color: raw.color }, idx),
+    unit_number: typeof raw.unit_number === "number" ? raw.unit_number : null,
+    position: {
+      x: typeof raw.position?.x === "number" ? raw.position.x : 0,
+      y: typeof raw.position?.y === "number" ? raw.position.y : 0,
+    },
+    health: typeof raw.health === "number" ? raw.health : 0,
+    max_health: typeof raw.max_health === "number" && raw.max_health > 0 ? raw.max_health : 250,
+    paused: Boolean(raw.paused),
+    active_task: raw.active_task
+      ? {
+          task_id: raw.active_task.task_id ?? null,
+          kind: raw.active_task.kind || "idle",
+          status: raw.active_task.status,
+          target: raw.active_task.target ?? null,
+          started_tick: raw.active_task.started_tick ?? 0,
+          eta_tick: raw.active_task.eta_tick ?? null,
+          progress: raw.active_task.progress ?? null,
+          path_state: raw.active_task.path_state ?? null,
+          craft_mode: raw.active_task.craft_mode ?? null,
+        }
+      : {
+          task_id: null,
+          kind: "idle",
+          target: null,
+          started_tick: 0,
+          eta_tick: null,
+        },
+    path_waypoints: Array.isArray(raw.path_waypoints) ? raw.path_waypoints : [],
+    thought_summary: typeof raw.thought_summary === "string" ? raw.thought_summary : "",
+    inventory: raw.inventory && typeof raw.inventory === "object" && !Array.isArray(raw.inventory)
+      ? raw.inventory
+      : {},
+    crafting_queue: Array.isArray(raw.crafting_queue) ? raw.crafting_queue : [],
+    stats: {
+      mined: raw.stats?.mined ?? 0,
+      crafted: raw.stats?.crafted ?? 0,
+      placed: raw.stats?.placed ?? 0,
+    },
+    unacknowledged_directives: typeof raw.unacknowledged_directives === "number"
+      ? raw.unacknowledged_directives
+      : 0,
+  };
+}
+
+export function extractTelemetrySnapshot(payload: Record<string, unknown>, fallbackTick = 0): TelemetrySnapshot {
+  const rawAgents = Array.isArray(payload.agents) ? payload.agents : [];
+  const agents = rawAgents.map((item, idx) =>
+    normalizeAgentSummary((item ?? {}) as Partial<AgentSummary>, idx),
+  );
+  const rawLandmarks = Array.isArray(payload.landmarks) ? payload.landmarks : [];
+  const rawProd = (payload.production ?? {}) as Partial<TelemetrySnapshot["production"]>;
+  const rawPower = (payload.power ?? {}) as Partial<TelemetrySnapshot["power"]>;
+  const rawResearch = (payload.research ?? {}) as Partial<TelemetrySnapshot["research"]>;
+  const networks = Array.isArray(rawPower.networks) ? rawPower.networks : [];
+
+  return {
+    tick: typeof payload.tick === "number" ? payload.tick : fallbackTick,
+    ups: typeof payload.ups === "number" ? payload.ups : 60,
+    overlay_enabled: typeof payload.overlay_enabled === "boolean" ? payload.overlay_enabled : true,
+    agents,
+    landmarks: rawLandmarks as TelemetrySnapshot["landmarks"],
+    production: {
+      items_produced_total: rawProd.items_produced_total ?? {},
+      items_consumed_total: rawProd.items_consumed_total ?? {},
+      items_produced_per_min: rawProd.items_produced_per_min ?? {},
+      items_consumed_per_min: rawProd.items_consumed_per_min ?? {},
+    },
+    power: {
+      network_count: typeof rawPower.network_count === "number" ? rawPower.network_count : networks.length,
+      production_watts: typeof rawPower.production_watts === "number" ? rawPower.production_watts : 0,
+      consumption_watts: typeof rawPower.consumption_watts === "number" ? rawPower.consumption_watts : 0,
+      produced_joules: typeof rawPower.produced_joules === "number" ? rawPower.produced_joules : 0,
+      consumed_joules: typeof rawPower.consumed_joules === "number" ? rawPower.consumed_joules : 0,
+      accumulator_joules: typeof rawPower.accumulator_joules === "number" ? rawPower.accumulator_joules : 0,
+      networks,
+    },
+    research: {
+      current_research: typeof rawResearch.current_research === "string" ? rawResearch.current_research : null,
+      research_progress: typeof rawResearch.research_progress === "number" ? rawResearch.research_progress : 0,
+    },
+  };
+}
+
+export function describeEvent(event: EventEnvelope): string {
+  const payload = event.payload ?? {};
+  switch (event.kind) {
+    case "agent_action": {
+      const action = typeof payload.action === "string" ? payload.action : "action";
+      const data = payload.data as Record<string, unknown> | undefined;
+      const status = data && typeof data.status === "string" ? ` (${data.status})` : "";
+      return `${action}${status}`;
+    }
+    case "agent_thought": {
+      const thought = typeof payload.thought === "string" ? payload.thought : "";
+      return thought || "thought";
+    }
+    case "control": {
+      const action = typeof payload.action === "string" ? payload.action : "control";
+      if (action === "directive_queued" && typeof payload.text === "string") {
+        return `directive: ${payload.text}`;
+      }
+      if (
+        (action === "directive_acknowledged" || action === "directive_failed") &&
+        typeof payload.status === "string"
+      ) {
+        return `directive ${payload.status}`;
+      }
+      if (action === "overlay" && typeof payload.enabled === "boolean") {
+        return `overlay ${payload.enabled ? "on" : "off"}`;
+      }
+      return action;
+    }
+    case "error": {
+      const code = typeof payload.code === "string" ? payload.code : "ERROR";
+      const msg = typeof payload.message === "string" ? payload.message : "";
+      return msg ? `${code}: ${msg}` : code;
+    }
+    case "map_landmark": {
+      const kind = typeof payload.kind === "string" ? payload.kind : "landmark";
+      const name = typeof payload.name === "string" ? payload.name : "";
+      return name ? `${kind}: ${name}` : kind;
+    }
+    case "telemetry":
+      return `telemetry @ tick ${event.tick}`;
+    default: {
+      // Graceful rendering for additive Phase 2 event kinds (e.g., "world_event")
+      const label =
+        (typeof payload.event === "string" && payload.event) ||
+        (typeof payload.type === "string" && payload.type) ||
+        (typeof payload.code === "string" && payload.code) ||
+        (typeof payload.message === "string" && payload.message) ||
+        (typeof payload.name === "string" && payload.name) ||
+        String(event.kind);
+      return label === event.kind ? String(event.kind) : `${event.kind}: ${label}`;
+    }
+  }
+}
+
+export function parseJsonlEvents(rawText: string): ParsedJsonlResult {
+  const events: EventEnvelope[] = [];
+  let malformedCount = 0;
+  const len = rawText.length;
+  let start = 0;
+
+  while (start < len) {
+    let end = rawText.indexOf("\n", start);
+    if (end === -1) {
+      end = len;
+    }
+    let lineEnd = end;
+    if (lineEnd > start && rawText.charCodeAt(lineEnd - 1) === 13) {
+      lineEnd -= 1;
+    }
+
+    if (lineEnd > start) {
+      const line = rawText.slice(start, lineEnd).trim();
+      if (line.length > 0) {
+        try {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            !Array.isArray(parsed) &&
+            typeof parsed.seq === "number" &&
+            typeof parsed.kind === "string"
+          ) {
+            events.push({
+              seq: parsed.seq,
+              ts_ms: typeof parsed.ts_ms === "number" ? parsed.ts_ms : 0,
+              tick: typeof parsed.tick === "number" ? parsed.tick : 0,
+              kind: parsed.kind,
+              agent_id: typeof parsed.agent_id === "string" ? parsed.agent_id : null,
+              parent_agent_id:
+                typeof parsed.parent_agent_id === "string" ? parsed.parent_agent_id : null,
+              payload:
+                parsed.payload && typeof parsed.payload === "object" && !Array.isArray(parsed.payload)
+                  ? (parsed.payload as Record<string, unknown>)
+                  : {},
+            });
+          } else {
+            malformedCount += 1;
+          }
+        } catch {
+          malformedCount += 1;
+        }
+      }
+    }
+
+    start = end + 1;
+  }
+
+  return { events, malformedCount };
+}
+
+export function mergeEventsBySeq(
+  existing: EventEnvelope[],
+  incoming: EventEnvelope[],
+): EventEnvelope[] {
+  if (incoming.length === 0) {
+    return existing;
+  }
+  if (existing.length === 0) {
+    return ensureSortedBySeq(incoming);
+  }
+  const lastExistingSeq = existing[existing.length - 1].seq;
+  let fastAppend = true;
+  let prev = lastExistingSeq;
+  for (let i = 0; i < incoming.length; i += 1) {
+    const s = incoming[i].seq;
+    if (s <= prev) {
+      fastAppend = false;
+      break;
+    }
+    prev = s;
+  }
+  if (fastAppend) {
+    return existing.concat(incoming);
+  }
+
+  const bySeq = new Map<number, EventEnvelope>();
+  for (let i = 0; i < existing.length; i += 1) {
+    bySeq.set(existing[i].seq, existing[i]);
+  }
+  for (let i = 0; i < incoming.length; i += 1) {
+    bySeq.set(incoming[i].seq, incoming[i]);
+  }
+  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+}
+
+function ensureSortedBySeq(events: EventEnvelope[]): EventEnvelope[] {
+  let sorted = true;
+  for (let i = 1; i < events.length; i += 1) {
+    if (events[i].seq < events[i - 1].seq) {
+      sorted = false;
+      break;
+    }
+  }
+  if (sorted) {
+    return events;
+  }
+  return [...events].sort((a, b) => a.seq - b.seq);
+}
+
+export function buildReplayTimeline(rawEvents: EventEnvelope[]): ReplayTimeline {
+  const events = ensureSortedBySeq(rawEvents);
+  const telemetryIndices: number[] = [];
+  const discreteIndices: number[] = [];
+  const markers: DiscreteEventMarker[] = [];
+  const productionSamples: ProductionSample[] = [];
+  const eventIndexBySeq = new Map<number, number>();
+
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i];
+    eventIndexBySeq.set(ev.seq, i);
+    if (ev.kind === "telemetry") {
+      telemetryIndices.push(i);
+      const payload = ev.payload ?? {};
+      const prod = (payload.production ?? {}) as Partial<TelemetrySnapshot["production"]>;
+      const power = (payload.power ?? {}) as Partial<TelemetrySnapshot["power"]>;
+      productionSamples.push({
+        eventIndex: i,
+        seq: ev.seq,
+        ts_ms: ev.ts_ms,
+        tick: typeof payload.tick === "number" ? payload.tick : ev.tick,
+        producedPerMin: prod.items_produced_per_min ?? {},
+        consumedPerMin: prod.items_consumed_per_min ?? {},
+        productionWatts: typeof power.production_watts === "number" ? power.production_watts : 0,
+        consumptionWatts: typeof power.consumption_watts === "number" ? power.consumption_watts : 0,
+        networkCount: typeof power.network_count === "number" ? power.network_count : 0,
+      });
+    } else {
+      discreteIndices.push(i);
+      markers.push({
+        seq: ev.seq,
+        ts_ms: ev.ts_ms,
+        tick: ev.tick,
+        kind: ev.kind,
+        agent_id: ev.agent_id,
+        summary: describeEvent(ev).slice(0, 80),
+      });
+    }
+  }
+
+  return {
+    events,
+    telemetryIndices,
+    discreteIndices,
+    markers,
+    productionSamples,
+    eventIndexBySeq,
+  };
+}
+
+/** Upper-bound binary search: returns last array position where arr[pos] <= target, or -1. */
+function findLastLe(arr: number[], target: number): number {
+  let lo = 0;
+  let hi = arr.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] <= target) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return ans;
+}
+
+export function buildAgentTree(agents: AgentSummary[]): AgentTreeNode[] {
+  if (agents.length === 0) {
+    return [];
+  }
+  const byId = new Map<string, AgentSummary>();
+  for (const agent of agents) {
+    byId.set(agent.id, agent);
+  }
+
+  const childrenMap = new Map<string, AgentSummary[]>();
+  const roots: AgentSummary[] = [];
+
+  const sortedAgents = [...agents].sort((a, b) => a.id.localeCompare(b.id));
+  for (const agent of sortedAgents) {
+    const parentId = agent.parent_agent_id;
+    if (parentId && parentId !== agent.id && byId.has(parentId)) {
+      const siblings = childrenMap.get(parentId);
+      if (siblings) {
+        siblings.push(agent);
+      } else {
+        childrenMap.set(parentId, [agent]);
+      }
+    } else {
+      roots.push(agent);
+    }
+  }
+
+  const visited = new Set<string>();
+
+  const buildNode = (agent: AgentSummary, depth: number): AgentTreeNode => {
+    visited.add(agent.id);
+    const directChildren = childrenMap.get(agent.id) ?? [];
+    const childNodes: AgentTreeNode[] = [];
+    let subagentCount = 0;
+    for (const child of directChildren) {
+      if (visited.has(child.id)) {
+        continue;
+      }
+      const node = buildNode(child, depth + 1);
+      childNodes.push(node);
+      subagentCount += 1 + node.subagentCount;
+    }
+    return {
+      agent,
+      children: childNodes,
+      subagentCount,
+      depth,
+    };
+  };
+
+  const result: AgentTreeNode[] = roots.map((root) => buildNode(root, 0));
+
+  // Break any mutual parent cycles by promoting unvisited nodes as roots.
+  for (const agent of sortedAgents) {
+    if (!visited.has(agent.id)) {
+      result.push(buildNode(agent, 0));
+    }
+  }
+
+  return result;
+}
+
+export function flattenAgentTree(nodes: AgentTreeNode[]): AgentSummary[] {
+  const out: AgentSummary[] = [];
+  const visit = (list: AgentTreeNode[]) => {
+    for (const node of list) {
+      out.push(node.agent);
+      if (node.children.length > 0) {
+        visit(node.children);
+      }
+    }
+  };
+  visit(nodes);
+  return out;
+}
+
+export function reconstructStateAtIndex(
+  timeline: ReplayTimeline,
+  targetIndex: number,
+): ReconstructedState {
+  const total = timeline.events.length;
+  if (total === 0 || targetIndex < 0) {
+    return {
+      cursorIndex: -1,
+      currentSeq: null,
+      currentTick: 0,
+      currentTsMs: null,
+      snapshot: null,
+      agentTree: [],
+      trails: {},
+      series: [],
+      markers: timeline.markers,
+      anomalies: [],
+      recentEventsByAgent: {},
+      recentGlobalEvents: [],
+      directivesByAgent: {},
+      latestThoughtByAgent: {},
+    };
+  }
+
+  const clampedIdx = Math.min(total - 1, Math.max(0, targetIndex));
+  const cursorEvent = timeline.events[clampedIdx];
+
+  const telPos = findLastLe(timeline.telemetryIndices, clampedIdx);
+  let snapshot: TelemetrySnapshot | null = null;
+  const trails: Record<string, Position[]> = {};
+
+  if (telPos >= 0) {
+    const snapEvent = timeline.events[timeline.telemetryIndices[telPos]];
+    snapshot = extractTelemetrySnapshot(snapEvent.payload, snapEvent.tick);
+
+    const trailStartPos = Math.max(0, telPos - MAX_TRAIL_STEPS + 1);
+    for (let t = trailStartPos; t <= telPos; t += 1) {
+      const ev = timeline.events[timeline.telemetryIndices[t]];
+      const rawAgents = ev.payload?.agents;
+      if (!Array.isArray(rawAgents)) {
+        continue;
+      }
+      for (let a = 0; a < rawAgents.length; a += 1) {
+        const entry = rawAgents[a] as { id?: unknown; position?: { x?: unknown; y?: unknown } };
+        if (
+          entry &&
+          typeof entry.id === "string" &&
+          entry.position &&
+          typeof entry.position.x === "number" &&
+          typeof entry.position.y === "number"
+        ) {
+          let list = trails[entry.id];
+          if (!list) {
+            list = [];
+            trails[entry.id] = list;
+          }
+          list.push({ x: entry.position.x, y: entry.position.y });
+        }
+      }
+    }
+  }
+
+  const series = telPos >= 0 ? timeline.productionSamples.slice(0, telPos + 1) : [];
+
+  const recentEventsByAgent: Record<string, EventEnvelope[]> = {};
+  const recentGlobalEvents: EventEnvelope[] = [];
+  const directivesByAgent: Record<string, AgentDirectiveSummary> = {};
+  const latestThoughtByAgent: Record<string, string> = {};
+  const anomalies: AnomalyItem[] = [];
+
+  const discretePos = findLastLe(timeline.discreteIndices, clampedIdx);
+  const scanStart = Math.max(0, discretePos - 500);
+
+  for (let d = scanStart; d <= discretePos; d += 1) {
+    const ev = timeline.events[timeline.discreteIndices[d]];
+    const aid = ev.agent_id;
+
+    if (aid) {
+      if (ev.kind === "agent_thought" && typeof ev.payload.thought === "string") {
+        latestThoughtByAgent[aid] = ev.payload.thought;
+      } else if (ev.kind === "control") {
+        const action = ev.payload.action;
+        if (action === "directive_queued") {
+          const summary = ensureDirectiveSummary(directivesByAgent, aid);
+          summary.queuedCount += 1;
+          summary.latestStatus = "queued";
+          summary.latestText = typeof ev.payload.text === "string" ? ev.payload.text : summary.latestText;
+        } else if (action === "directive_acknowledged" || action === "directive_failed") {
+          const summary = ensureDirectiveSummary(directivesByAgent, aid);
+          const status = (
+            action === "directive_failed" || ev.payload.status === "failed"
+              ? "failed"
+              : "acknowledged"
+          ) as DirectiveStatus;
+          summary.queuedCount = Math.max(0, summary.queuedCount - 1);
+          if (status === "failed") {
+            summary.failedCount += 1;
+          } else {
+            summary.acknowledgedCount += 1;
+          }
+          summary.latestStatus = status;
+        }
+      }
+    }
+  }
+
+  // Collect last 10 discrete events per agent & recent anomalies in reverse chronological order.
+  const seenErrorKeys = new Set<string>();
+  for (let d = discretePos; d >= scanStart; d -= 1) {
+    const ev = timeline.events[timeline.discreteIndices[d]];
+    if (recentGlobalEvents.length < 30) {
+      recentGlobalEvents.push(ev);
+    }
+    if (ev.agent_id) {
+      let list = recentEventsByAgent[ev.agent_id];
+      if (!list) {
+        list = [];
+        recentEventsByAgent[ev.agent_id] = list;
+      }
+      if (list.length < MAX_AGENT_RECENT_EVENTS) {
+        list.push(ev);
+      }
+    }
+
+    if (ev.kind === "error" && anomalies.length < 6) {
+      const code = typeof ev.payload.code === "string" ? ev.payload.code : "ERROR";
+      const key = `${ev.agent_id ?? "global"}:${code}`;
+      if (!seenErrorKeys.has(key)) {
+        seenErrorKeys.add(key);
+        anomalies.push({
+          id: `err-${ev.seq}`,
+          severity: "error",
+          agentId: ev.agent_id,
+          seq: ev.seq,
+          tick: ev.tick,
+          code,
+          message:
+            typeof ev.payload.message === "string" && ev.payload.message.length > 0
+              ? ev.payload.message
+              : describeEvent(ev),
+        });
+      }
+    } else if (
+      ev.kind !== "telemetry" &&
+      ev.kind !== "agent_action" &&
+      ev.kind !== "agent_thought" &&
+      ev.kind !== "control" &&
+      ev.kind !== "map_landmark" &&
+      anomalies.length < 6
+    ) {
+      anomalies.push({
+        id: `ext-${ev.seq}`,
+        severity: "info",
+        agentId: ev.agent_id,
+        seq: ev.seq,
+        tick: ev.tick,
+        code: String(ev.kind).toUpperCase(),
+        message: describeEvent(ev),
+      });
+    }
+  }
+
+  // Merge paused agents from current snapshot into anomalies and sync queued count.
+  if (snapshot) {
+    for (const agent of snapshot.agents) {
+      if (agent.unacknowledged_directives > 0) {
+        const summary = ensureDirectiveSummary(directivesByAgent, agent.id);
+        summary.queuedCount = Math.max(summary.queuedCount, agent.unacknowledged_directives);
+        if (summary.latestStatus === null) {
+          summary.latestStatus = "queued";
+        }
+      }
+      if (agent.paused && anomalies.length < 8) {
+        anomalies.push({
+          id: `paused-${agent.id}`,
+          severity: "warning",
+          agentId: agent.id,
+          seq: cursorEvent.seq,
+          tick: snapshot.tick,
+          code: "PAUSED",
+          message: `${agent.id} is paused`,
+        });
+      }
+    }
+  }
+
+  const agentTree = snapshot ? buildAgentTree(snapshot.agents) : [];
+
+  return {
+    cursorIndex: clampedIdx,
+    currentSeq: cursorEvent.seq,
+    currentTick: snapshot ? Math.max(snapshot.tick, cursorEvent.tick) : cursorEvent.tick,
+    currentTsMs: cursorEvent.ts_ms,
+    snapshot,
+    agentTree,
+    trails,
+    series,
+    markers: timeline.markers,
+    anomalies,
+    recentEventsByAgent,
+    recentGlobalEvents,
+    directivesByAgent,
+    latestThoughtByAgent,
+  };
+}
+
+export function reconstructStateAtSeq(
+  timeline: ReplayTimeline,
+  seq: number,
+): ReconstructedState {
+  const exact = timeline.eventIndexBySeq.get(seq);
+  if (exact !== undefined) {
+    return reconstructStateAtIndex(timeline, exact);
+  }
+  // Binary search for last event with event.seq <= seq
+  let lo = 0;
+  let hi = timeline.events.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (timeline.events[mid].seq <= seq) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return reconstructStateAtIndex(timeline, ans);
+}
+
+function ensureDirectiveSummary(
+  map: Record<string, AgentDirectiveSummary>,
+  agentId: string,
+): AgentDirectiveSummary {
+  let summary = map[agentId];
+  if (!summary) {
+    summary = {
+      latestStatus: null,
+      latestText: null,
+      queuedCount: 0,
+      acknowledgedCount: 0,
+      failedCount: 0,
+    };
+    map[agentId] = summary;
+  }
+  return summary;
+}
+
+export function deriveConnectionHealth(params: {
+  wsConnected: boolean;
+  health: HealthStatus | null;
+  lastTelemetryAtMs: number | null;
+  nowMs: number;
+  staleThresholdMs?: number;
+}): ConnectionHealthInfo {
+  const staleThreshold = params.staleThresholdMs ?? 5000;
+  const { wsConnected, health, lastTelemetryAtMs, nowMs } = params;
+
+  if (!wsConnected && (!health || !health.bridge_ok)) {
+    return {
+      state: "BRIDGE DISCONNECTED",
+      detail: "Cannot reach FastAPI bridge broker",
+    };
+  }
+
+  if (health && !health.rcon_ok) {
+    return {
+      state: "FACTORIO OFFLINE",
+      detail: health.rcon_error?.message || "Factorio RCON is unreachable",
+    };
+  }
+
+  if (!wsConnected) {
+    return {
+      state: "BRIDGE DISCONNECTED",
+      detail: "WebSocket stream disconnected; reconnecting with backoff",
+    };
+  }
+
+  const elapsedMs =
+    lastTelemetryAtMs !== null ? Math.max(0, nowMs - lastTelemetryAtMs) : 0;
+
+  if ((health && health.missed_polls >= 3) || (lastTelemetryAtMs !== null && elapsedMs >= staleThreshold)) {
+    const staleSeconds = Math.max(1, Math.round(elapsedMs / 1000));
+    return {
+      state: "STALE",
+      detail:
+        health && health.missed_polls >= 3
+          ? `Missed ${health.missed_polls} telemetry polls`
+          : `No telemetry for ${staleSeconds}s`,
+      staleSeconds,
+    };
+  }
+
+  return {
+    state: "LIVE",
+    detail: "Streaming live telemetry",
+  };
+}
+
+export function computeBackoffMs(attempt: number): number {
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  return Math.min(10_000, 1000 * 2 ** safeAttempt);
+}
+
+export function canMutateLiveServer(
+  mode: DashboardMode,
+  connectionState?: ConnectionHealthState,
+): boolean {
+  if (mode !== "live") {
+    return false;
+  }
+  if (
+    connectionState === "BRIDGE DISCONNECTED" ||
+    connectionState === "FACTORIO OFFLINE"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isTypingTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== "object") {
+    return false;
+  }
+  const el = target as { tagName?: string; isContentEditable?: boolean };
+  const tag = (el.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  return Boolean(el.isContentEditable);
+}
