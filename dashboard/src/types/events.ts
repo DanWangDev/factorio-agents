@@ -1,0 +1,268 @@
+/**
+ * Data contracts aligned with bridge/src/factorio_bridge/models.py.
+ *
+ * EventEnvelope.kind is intentionally extensible so additive Phase 2 event
+ * kinds (such as "world_event") render gracefully without runtime errors.
+ */
+
+export type KnownEventKind =
+  | "telemetry"
+  | "agent_action"
+  | "agent_thought"
+  | "control"
+  | "error"
+  | "map_landmark";
+
+export type EventKind = KnownEventKind | (string & {});
+
+export type DashboardMode = "live" | "replay";
+
+export type ConnectionHealthState =
+  | "LIVE"
+  | "STALE"
+  | "FACTORIO OFFLINE"
+  | "BRIDGE DISCONNECTED";
+
+export type DirectiveStatus = "queued" | "acknowledged" | "failed";
+
+export const OKABE_ITO_PALETTE = [
+  "#E69F00",
+  "#56B4E9",
+  "#009E73",
+  "#F0E442",
+  "#0072B2",
+  "#D55E00",
+  "#CC79A7",
+] as const;
+
+export interface ErrorDetail {
+  code: string;
+  message: string;
+  details: Record<string, unknown>;
+  hint: string;
+}
+
+export interface Position {
+  x: number;
+  y: number;
+}
+
+export interface ActiveTask {
+  task_id: string | null;
+  kind: string;
+  status?: string;
+  target: unknown;
+  started_tick: number;
+  eta_tick: number | null;
+  progress?: number | null;
+  path_state?: string | null;
+  craft_mode?: string | null;
+}
+
+export interface CraftingQueueItem {
+  recipe: string;
+  count: number;
+}
+
+export interface AgentStats {
+  mined: number;
+  crafted: number;
+  placed: number;
+}
+
+export interface AgentSummary {
+  id: string;
+  parent_agent_id: string | null;
+  role: string;
+  color: string;
+  unit_number: number | null;
+  position: Position;
+  health: number;
+  max_health: number;
+  paused: boolean;
+  active_task: ActiveTask;
+  path_waypoints: Position[];
+  thought_summary: string;
+  inventory: Record<string, number>;
+  crafting_queue: CraftingQueueItem[];
+  stats: AgentStats;
+  unacknowledged_directives: number;
+}
+
+export interface Landmark {
+  kind: string;
+  name: string;
+  x: number;
+  y: number;
+  agent_id: string | null;
+  tick: number;
+}
+
+export interface ProductionStats {
+  items_produced_total: Record<string, number>;
+  items_consumed_total: Record<string, number>;
+  items_produced_per_min: Record<string, number>;
+  items_consumed_per_min: Record<string, number>;
+}
+
+export interface ElectricNetworkSummary {
+  network_id: number;
+  production_watts: number;
+  consumption_watts: number;
+  produced_joules: number;
+  consumed_joules: number;
+}
+
+export interface PowerStats {
+  network_count: number;
+  production_watts: number;
+  consumption_watts: number;
+  produced_joules: number;
+  consumed_joules: number;
+  accumulator_joules: number;
+  networks: ElectricNetworkSummary[];
+}
+
+export interface ResearchStats {
+  current_research: string | null;
+  research_progress: number;
+}
+
+export interface TelemetrySnapshot {
+  tick: number;
+  ups: number;
+  overlay_enabled: boolean;
+  agents: AgentSummary[];
+  landmarks: Landmark[];
+  production: ProductionStats;
+  power: PowerStats;
+  research: ResearchStats;
+}
+
+export interface EventEnvelope {
+  seq: number;
+  ts_ms: number;
+  tick: number;
+  kind: EventKind;
+  agent_id: string | null;
+  parent_agent_id: string | null;
+  payload: Record<string, unknown>;
+}
+
+export interface DirectiveRecord {
+  directive_id: string;
+  agent_id: string;
+  text: string;
+  status: DirectiveStatus;
+  created_ts_ms: number;
+  updated_ts_ms: number;
+  ack_note: string | null;
+}
+
+export interface DiscreteEventMarker {
+  seq: number;
+  ts_ms: number;
+  tick: number;
+  kind: EventKind;
+  agent_id: string | null;
+  summary: string;
+}
+
+export interface RunSummary {
+  run_id: string;
+  active: boolean;
+  size_bytes: number;
+  modified_ts_ms: number;
+}
+
+export interface RunIndex {
+  run_id: string;
+  event_count: number;
+  first_seq: number | null;
+  last_seq: number | null;
+  first_tick: number | null;
+  last_tick: number | null;
+  first_ts_ms: number | null;
+  last_ts_ms: number | null;
+  duration_ms: number;
+  agents: string[];
+  markers: DiscreteEventMarker[];
+}
+
+export interface RunEventsPage {
+  run_id: string;
+  events: EventEnvelope[];
+  next_seq: number;
+  has_more: boolean;
+}
+
+export interface HealthStatus {
+  bridge_ok: boolean;
+  rcon_ok: boolean;
+  rcon_error: ErrorDetail | null;
+  factorio_version: string | null;
+  active_mods: Record<string, string>;
+  run_id: string;
+  tick: number;
+  missed_polls: number;
+  overlay_enabled: boolean;
+}
+
+export interface AgentTreeNode {
+  agent: AgentSummary;
+  children: AgentTreeNode[];
+  subagentCount: number;
+  depth: number;
+}
+
+export interface AgentDirectiveSummary {
+  latestStatus: DirectiveStatus | null;
+  latestText: string | null;
+  queuedCount: number;
+  acknowledgedCount: number;
+  failedCount: number;
+}
+
+export interface AnomalyItem {
+  id: string;
+  severity: "error" | "warning" | "info";
+  agentId: string | null;
+  seq: number | null;
+  tick: number;
+  code: string;
+  message: string;
+}
+
+export interface ProductionSample {
+  eventIndex: number;
+  seq: number;
+  ts_ms: number;
+  tick: number;
+  producedPerMin: Record<string, number>;
+  consumedPerMin: Record<string, number>;
+  productionWatts: number;
+  consumptionWatts: number;
+  networkCount: number;
+}
+
+export interface ConnectionHealthInfo {
+  state: ConnectionHealthState;
+  detail: string;
+  staleSeconds?: number;
+}
+
+const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+
+export function resolveAgentColor(
+  agent: { id: string; color?: string | null },
+  fallbackIndex = 0,
+): string {
+  if (agent.color && HEX_COLOR_RE.test(agent.color)) {
+    return agent.color;
+  }
+  let hash = fallbackIndex;
+  for (let i = 0; i < agent.id.length; i += 1) {
+    hash = (hash * 31 + agent.id.charCodeAt(i)) >>> 0;
+  }
+  return OKABE_ITO_PALETTE[hash % OKABE_ITO_PALETTE.length];
+}

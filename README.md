@@ -112,8 +112,8 @@ Delivery is organized into six phased pull requests (`PR-1` through `PR-6`) trac
 | `PR-1` | Docker Factorio `2.1.28` base-game server, `server/entrypoint.sh`, deterministic seed, stdlib RCON probe, reset and dev CLI, unit tests | None | Complete |
 | `PR-2` | Companion Lua mod core (`mod/agent_bridge/`), native `LuaRendering` and `LuaGui` overlay, FastAPI broker, WebSocket bus, JSONL `RunLogger`, paged replay API, sample fixture | `PR-1` | Complete |
 | `PR-3` | Hybrid fair-play character actions (`move_to`, tick-timed `mine_nearest`, `craft_item`, `place_entity`), wide map scans, single-source Pydantic action registry, smelting bot verifier | `PR-2` | Complete |
-| `PR-4` | Async and sync Python SDK (`sdk.py`), HTTP-only `FastMCP` server (`mcp_server.py`), `examples/hello_bot.py`, MCP client docs, optional real-LLM smoke runner | `PR-3` | In progress |
-| `PR-5` | TypeScript Vite browser observability dashboard (`dashboard/`), Factorio Industrial Dark layout, `LiveMapCanvas`, `TelemetryCharts`, `AgentRoster`, Live vs. Replay mode isolation | `PR-2` | Planned |
+| `PR-4` | Async and sync Python SDK (`sdk.py`), HTTP-only `FastMCP` server (`mcp_server.py`), `examples/hello_bot.py`, MCP client docs, optional real-LLM smoke runner | `PR-3` | Complete |
+| `PR-5` | TypeScript Vite browser observability dashboard (`dashboard/`), Factorio Industrial Dark layout, `LiveMapCanvas`, `TelemetryCharts`, `AgentRoster`, Live vs. Replay mode isolation | `PR-2` | In progress |
 | `PR-6` | Multi-agent coordination (`say`, chart tags, zone reservations with 120s TTL), per-agent comparison panel, 2-agent iron and copper verifier, full replay tutorial | `PR-4`, `PR-5` | Planned |
 
 ## Documentation and ADRs
