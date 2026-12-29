@@ -34,7 +34,154 @@ local function next_task_id(agent_id)
 end
 
 local function get_char_inv(char)
-  return char.get_inventory(defines.inventory.character_main)
+  if char.get_main_inventory then
+    local ok, main_inv = pcall(function()
+      return char.get_main_inventory()
+    end)
+    if ok and main_inv and main_inv.valid then
+      return main_inv
+    end
+  end
+  return scan.get_inventory_safe(char, defines and defines.inventory and defines.inventory.character_main)
+end
+
+local function snapshot_inv_counts(inv)
+  local counts = {}
+  if not inv or not inv.valid then
+    return counts
+  end
+  local contents = inv.get_contents()
+  if type(contents) ~= "table" then
+    return counts
+  end
+  for k, v in pairs(contents) do
+    if type(v) == "table" and type(v.name) == "string" then
+      counts[v.name] = (counts[v.name] or 0) + (v.count or 0)
+    elseif type(k) == "string" and type(v) == "number" then
+      counts[k] = (counts[k] or 0) + v
+    end
+  end
+  return counts
+end
+
+local function face_position(char, target_pos)
+  if not char or not char.valid or not target_pos then
+    return
+  end
+  local dx = target_pos.x - char.position.x
+  local dy = target_pos.y - char.position.y
+  if math.abs(dx) < 0.01 and math.abs(dy) < 0.01 then
+    return
+  end
+  local dir_enum
+  if math.abs(dx) >= math.abs(dy) then
+    dir_enum = dx >= 0 and defines.direction.east or defines.direction.west
+  else
+    dir_enum = dy >= 0 and defines.direction.south or defines.direction.north
+  end
+  pcall(function()
+    char.direction = dir_enum
+  end)
+end
+
+local function record_item_flow(char, item_name, delta)
+  if not delta or delta == 0 then
+    return
+  end
+  local ok_stats, prod_stats = pcall(function()
+    return char.force.get_item_production_statistics(char.surface)
+  end)
+  if ok_stats and prod_stats then
+    pcall(function()
+      prod_stats.on_flow(item_name, delta)
+    end)
+  end
+end
+
+local function harvest_resource_unit(char, target)
+  local inv = get_char_inv(char)
+  if not inv or not inv.valid then
+    return false, "INVENTORY_FULL"
+  end
+
+  local drops = {}
+  local props = target.prototype and target.prototype.mineable_properties
+  local products = props and props.products
+  if type(products) == "table" then
+    for _, prod in ipairs(products) do
+      if prod and prod.type ~= "fluid" and type(prod.name) == "string" then
+        local prob = prod.probability
+        if prob == nil then
+          prob = prod.independent_probability
+        end
+        local roll_ok = true
+        if type(prob) == "number" and prob < 1 then
+          roll_ok = math.random() <= prob
+        end
+        if roll_ok then
+          local qty = prod.amount
+          if qty == nil then
+            local min_a = prod.amount_min or 1
+            local max_a = prod.amount_max or min_a
+            if max_a > min_a then
+              qty = math.random(min_a, max_a)
+            else
+              qty = min_a
+            end
+          end
+          if type(qty) == "number" and qty > 0 then
+            drops[#drops + 1] = { name = prod.name, count = math.floor(qty) }
+          end
+        end
+      end
+    end
+  else
+    drops[#drops + 1] = { name = target.name, count = 1 }
+  end
+
+  -- Pre-check inventory capacity before modifying inventory or resource tile.
+  if inv.can_insert then
+    for _, drop in ipairs(drops) do
+      if not inv.can_insert({ name = drop.name, count = drop.count }) then
+        return false, "INVENTORY_FULL"
+      end
+    end
+  end
+
+  local inserted_drops = {}
+  for _, drop in ipairs(drops) do
+    local inserted = inv.insert({ name = drop.name, count = drop.count })
+    if inserted < drop.count then
+      if inserted > 0 then
+        inv.remove({ name = drop.name, count = inserted })
+      end
+      for _, prev in ipairs(inserted_drops) do
+        inv.remove({ name = prev.name, count = prev.count })
+      end
+      return false, "INVENTORY_FULL"
+    end
+    inserted_drops[#inserted_drops + 1] = { name = drop.name, count = inserted }
+  end
+
+  local is_infinite = target.prototype and target.prototype.infinite_resource == true
+  if target.amount ~= nil then
+    if is_infinite then
+      local min_amt = (target.prototype and target.prototype.minimum_resource_amount) or 1
+      if target.amount > min_amt then
+        target.amount = target.amount - 1
+      end
+    elseif target.amount <= 1 then
+      target.destroy()
+    else
+      target.amount = target.amount - 1
+    end
+  end
+
+  for _, drop in ipairs(inserted_drops) do
+    record_item_flow(char, drop.name, drop.count)
+  end
+
+  return true, inserted_drops
 end
 
 local function get_mining_speed(char)
@@ -244,9 +391,13 @@ function M.mine_nearest(agent, params)
 
   M.cancel_active_task(agent, true)
 
+  local is_resource = target.type == "resource"
+  local effective_count = is_resource and count or 1
   local unit_ticks = compute_mining_ticks(char, target)
-  local total_ticks = unit_ticks * count
+  local total_ticks = unit_ticks * effective_count
   local tid = next_task_id(agent.agent_id)
+
+  face_position(char, target.position)
 
   agent.active_task = {
     task_id = tid,
@@ -255,8 +406,8 @@ function M.mine_nearest(agent, params)
     target = { x = round2(target.position.x), y = round2(target.position.y), name = target.name },
     target_entity = target,
     target_name = target.name,
-    target_is_resource = target.type == "resource",
-    requested_count = count,
+    target_is_resource = is_resource,
+    requested_count = effective_count,
     mined_count = 0,
     unit_ticks = unit_ticks,
     remaining_unit_ticks = unit_ticks,
@@ -270,7 +421,7 @@ function M.mine_nearest(agent, params)
     kind = "mining",
     status = "running",
     target = target.name,
-    count = count,
+    count = effective_count,
     eta_ticks = total_ticks,
   }, nil
 end
@@ -342,6 +493,31 @@ local function complete_one_script_craft(agent, task)
     return false, "Recipe or inventory invalid"
   end
 
+  -- Insert all products atomically first; roll back all products + refund ingredients on any failure.
+  local produced = {}
+  local inserted_list = {}
+  for _, prod in ipairs(recipe_proto.products or {}) do
+    if prod.type ~= "fluid" then
+      local qty = prod.amount or prod.amount_min or 1
+      if qty > 0 then
+        local inserted = inv.insert({ name = prod.name, count = qty })
+        if inserted < qty then
+          if inserted > 0 then
+            inv.remove({ name = prod.name, count = inserted })
+          end
+          for _, prev in ipairs(inserted_list) do
+            inv.remove({ name = prev.name, count = prev.count })
+          end
+          refund_script_craft(char, task)
+          return false, "INVENTORY_FULL"
+        end
+        inserted_list[#inserted_list + 1] = { name = prod.name, count = inserted }
+        produced[prod.name] = (produced[prod.name] or 0) + inserted
+      end
+    end
+  end
+
+  -- Only record flow statistics after all product insertions have succeeded.
   local prod_stats = nil
   local ok_stats, stats = pcall(function()
     return char.force.get_item_production_statistics(char.surface)
@@ -349,38 +525,18 @@ local function complete_one_script_craft(agent, task)
   if ok_stats and stats then
     prod_stats = stats
   end
-
-  -- Record consumed ingredients in LuaFlowStatistics
-  if prod_stats and task.deducted_ingredients then
-    for _, ing in ipairs(task.deducted_ingredients) do
-      pcall(function()
-        prod_stats.on_flow(ing.name, -ing.count)
-      end)
-    end
-  end
-
-  -- Insert crafted products and record in LuaFlowStatistics
-  local produced = {}
-  for _, prod in ipairs(recipe_proto.products or {}) do
-    if prod.type ~= "fluid" then
-      local qty = prod.amount or prod.amount_min or 1
-      if qty > 0 then
-        local inserted = inv.insert({ name = prod.name, count = qty })
-        if inserted < qty then
-          -- Spill or report inventory full? Refund deducted ingredients and fail cleanly.
-          if inserted > 0 then
-            inv.remove({ name = prod.name, count = inserted })
-          end
-          refund_script_craft(char, task)
-          return false, "INVENTORY_FULL"
-        end
-        produced[prod.name] = (produced[prod.name] or 0) + inserted
-        if prod_stats then
-          pcall(function()
-            prod_stats.on_flow(prod.name, inserted)
-          end)
-        end
+  if prod_stats then
+    if task.deducted_ingredients then
+      for _, ing in ipairs(task.deducted_ingredients) do
+        pcall(function()
+          prod_stats.on_flow(ing.name, -ing.count)
+        end)
       end
+    end
+    for _, item in ipairs(inserted_list) do
+      pcall(function()
+        prod_stats.on_flow(item.name, item.count)
+      end)
     end
   end
 
@@ -734,7 +890,15 @@ function M.rotate_entity(agent, params)
     end
     target.direction = dir_enum
   else
-    target.rotate({ reverse = params.reverse == true })
+    local rotated = target.rotate({ reverse = params.reverse == true })
+    if rotated == false then
+      return nil, {
+        code = "ROTATE_FAILED",
+        message = "Entity '" .. target.name .. "' could not be rotated",
+        details = { unit_number = target.unit_number, name = target.name },
+        hint = "Verify the entity supports rotation and is not blocked from changing orientation.",
+      }
+    end
   end
 
   return {
@@ -761,7 +925,16 @@ function M.pick_up_entity(agent, params)
       code = "INVALID_TARGET",
       message = "Cannot pick up a character entity",
       details = { unit_number = target.unit_number, name = target.name },
-      hint = "Target a placed building, tree, or rock instead.",
+      hint = "Target a placed building instead.",
+    }
+  end
+
+  if target.type == "tree" or target.type == "simple-entity" or target.type == "resource" then
+    return nil, {
+      code = "INVALID_TARGET",
+      message = "Cannot pick up natural entity '" .. target.name .. "' (type '" .. target.type .. "') instantaneously",
+      details = { unit_number = target.unit_number, name = target.name, type = target.type },
+      hint = "Use mine_nearest to harvest trees, rocks, and resources with fair-play mining time.",
     }
   end
 
@@ -797,6 +970,15 @@ function M.pick_up_entity(agent, params)
     }
   end
 
+  if t_unit then
+    if storage.entity_owners then
+      storage.entity_owners[t_unit] = nil
+    end
+    if storage.tracked_poles then
+      storage.tracked_poles[t_unit] = nil
+    end
+  end
+
   return {
     picked_up = true,
     unit_number = t_unit,
@@ -806,20 +988,28 @@ end
 
 local function resolve_inventory_for_insert(target, inv_kind)
   if inv_kind == "fuel" then
-    return target.get_fuel_inventory()
+    return scan.get_fuel_inventory_safe(target)
   elseif inv_kind == "input" then
-    return target.get_inventory(defines.inventory.furnace_source)
-      or target.get_inventory(defines.inventory.assembling_machine_input)
-      or target.get_inventory(defines.inventory.lab_input)
+    return scan.get_input_inventory(target)
   elseif inv_kind == "chest" then
-    return target.get_inventory(defines.inventory.chest)
+    return scan.get_chest_inventory_safe(target)
   elseif inv_kind == "ammo" then
-    return target.get_inventory(defines.inventory.turret_ammo)
+    return scan.get_ammo_inventory_safe(target)
   end
   return nil
 end
 
 function M.insert_items(agent, params)
+  local item = params.item
+  if type(item) ~= "string" or not prototypes.item[item] then
+    return nil, {
+      code = "UNKNOWN_ITEM",
+      message = "Unknown item prototype: '" .. tostring(item) .. "'",
+      details = { item = item },
+      hint = "Use a valid Factorio item name such as 'coal', 'iron-ore', or 'iron-plate'.",
+    }
+  end
+
   local char = agent.entity
   local target, err_code, err_msg = scan.resolve_entity(char.surface, char, params)
   if not target then
@@ -842,7 +1032,6 @@ function M.insert_items(agent, params)
     }
   end
 
-  local item = params.item
   local count = math.max(1, math.floor(tonumber(params.count) or 1))
   local char_inv = get_char_inv(char)
   local have = (char_inv and char_inv.valid) and char_inv.get_item_count(item) or 0
@@ -893,40 +1082,46 @@ end
 
 local function resolve_inventory_for_take(target, inv_kind, item)
   if inv_kind == "output" then
-    return target.get_output_inventory()
+    return scan.get_output_inventory_safe(target)
   elseif inv_kind == "fuel" then
-    return target.get_fuel_inventory()
+    return scan.get_fuel_inventory_safe(target)
   elseif inv_kind == "input" then
-    return target.get_inventory(defines.inventory.furnace_source)
-      or target.get_inventory(defines.inventory.assembling_machine_input)
-      or target.get_inventory(defines.inventory.lab_input)
+    return scan.get_input_inventory(target)
   elseif inv_kind == "chest" then
-    return target.get_inventory(defines.inventory.chest)
+    return scan.get_chest_inventory_safe(target)
   end
 
-  -- Auto: prefer output, then chest, then fuel, then input
-  local candidates = {
-    target.get_output_inventory(),
-    target.get_inventory(defines.inventory.chest),
-    target.get_fuel_inventory(),
-    target.get_inventory(defines.inventory.furnace_source),
-    target.get_inventory(defines.inventory.assembling_machine_input),
-    target.get_inventory(defines.inventory.lab_input),
-  }
-  for _, inv in ipairs(candidates) do
-    if inv and inv.valid and inv.get_item_count(item) > 0 then
-      return inv
-    end
-  end
-  for _, inv in ipairs(candidates) do
+  -- Auto: densely collect non-nil valid inventories in priority order (output, chest, fuel, input).
+  local candidates = {}
+  local function add_candidate(inv)
     if inv and inv.valid then
+      candidates[#candidates + 1] = inv
+    end
+  end
+  add_candidate(scan.get_output_inventory_safe(target))
+  add_candidate(scan.get_chest_inventory_safe(target))
+  add_candidate(scan.get_fuel_inventory_safe(target))
+  add_candidate(scan.get_input_inventory(target))
+
+  for _, inv in ipairs(candidates) do
+    if inv.get_item_count(item) > 0 then
       return inv
     end
   end
-  return nil
+  return candidates[1]
 end
 
 function M.take_items(agent, params)
+  local item = params.item
+  if type(item) ~= "string" or not prototypes.item[item] then
+    return nil, {
+      code = "UNKNOWN_ITEM",
+      message = "Unknown item prototype: '" .. tostring(item) .. "'",
+      details = { item = item },
+      hint = "Use a valid Factorio item name such as 'coal', 'iron-ore', or 'iron-plate'.",
+    }
+  end
+
   local char = agent.entity
   local target, err_code, err_msg = scan.resolve_entity(char.surface, char, params)
   if not target then
@@ -949,7 +1144,6 @@ function M.take_items(agent, params)
     }
   end
 
-  local item = params.item
   local count = math.max(1, math.floor(tonumber(params.count) or 50))
   local inv_kind = params.inventory or "auto"
   local src_inv = resolve_inventory_for_take(target, inv_kind, item)
@@ -1052,13 +1246,19 @@ function M.set_recipe(agent, params)
     }
   end
 
-  -- Return any spilled items from previous recipe to character inventory.
+  -- Return any spilled items from previous recipe to character inventory (Factorio 2.0/2.1 array + 1.1 dict fallback).
   if type(returned) == "table" then
     local char_inv = get_char_inv(char)
     if char_inv and char_inv.valid then
-      for item_name, qty in pairs(returned) do
-        if type(item_name) == "string" and type(qty) == "number" and qty > 0 then
-          char_inv.insert({ name = item_name, count = qty })
+      for k, v in pairs(returned) do
+        if type(v) == "table" and type(v.name) == "string" and type(v.count) == "number" and v.count > 0 then
+          local stack = { name = v.name, count = v.count }
+          if v.quality ~= nil then
+            stack.quality = v.quality
+          end
+          char_inv.insert(stack)
+        elseif type(k) == "string" and type(v) == "number" and v > 0 then
+          char_inv.insert({ name = k, count = v })
         end
       end
     end
@@ -1109,7 +1309,15 @@ function M.set_research(agent, params)
     }
   end
 
-  force.add_research(tech_name)
+  local queued = force.add_research(tech_name)
+  if not queued then
+    return nil, {
+      code = "RESEARCH_NOT_QUEUEABLE",
+      message = "Technology '" .. tech_name .. "' could not be queued for research",
+      details = { technology = tech_name },
+      hint = "Check whether the technology is a trigger-only technology or if the research queue is full.",
+    }
+  end
   return {
     technology = tech_name,
     current_research = force.current_research and force.current_research.name or nil,
@@ -1270,6 +1478,8 @@ local function step_mining_task(agent, task, tick)
     return
   end
 
+  face_position(char, target.position)
+
   task.remaining_unit_ticks = (task.remaining_unit_ticks or 1) - 1
   local units_left_after = math.max(0, (task.requested_count or 1) - (task.mined_count or 0) - 1)
   local total_remaining = math.max(0, task.remaining_unit_ticks) + (units_left_after * (task.unit_ticks or 1))
@@ -1278,7 +1488,24 @@ local function step_mining_task(agent, task, tick)
   task.progress = math.max(0.0, math.min(0.99, round2(1.0 - (total_remaining / total_expected))))
 
   if task.remaining_unit_ticks <= 0 then
-    local ok_mine = char.mine_entity(target, false)
+    local ok_mine = false
+    if task.target_is_resource or target.type == "resource" then
+      ok_mine = harvest_resource_unit(char, target)
+    else
+      local inv = get_char_inv(char)
+      local before_counts = snapshot_inv_counts(inv)
+      ok_mine = char.mine_entity(target, false)
+      if ok_mine then
+        local after_counts = snapshot_inv_counts(inv)
+        for item_name, after_qty in pairs(after_counts) do
+          local delta = after_qty - (before_counts[item_name] or 0)
+          if delta > 0 then
+            record_item_flow(char, item_name, delta)
+          end
+        end
+      end
+    end
+
     if not ok_mine then
       finish_task(agent, "failed", nil, {
         code = "INVENTORY_FULL",

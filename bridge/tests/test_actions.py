@@ -796,3 +796,625 @@ def test_all_lua_mod_files_compile_cleanly_and_use_factorio_2_prototypes() -> No
         assert "game.entity_prototypes" not in text, f"Removed 1.1 API in {path.name}"
         assert "game.recipe_prototypes" not in text, f"Removed 1.1 API in {path.name}"
         load_fn(text, path.name)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("lost_status", ["unknown", "idle"])
+def test_await_task_completion_exits_immediately_on_unknown_or_idle_status(
+    tmp_path: pathlib.Path, lost_status: str
+) -> None:
+    backend = _FakeActionLuaBackend()
+
+    orig_handle = backend.handle_command
+
+    def _handle_with_lost_task(cmd: str) -> str:
+        if cmd.startswith("/agent_rpc "):
+            req = json.loads(cmd[len("/agent_rpc ") :])
+            if req["action"] == "get_task_status":
+                return backend._ok(
+                    req.get("req_id", ""),
+                    {
+                        "task_id": req.get("params", {}).get("task_id"),
+                        "kind": lost_status,
+                        "status": lost_status,
+                        "position": {"x": 0.0, "y": 0.0},
+                    },
+                )
+        return orig_handle(cmd)
+
+    async def _run() -> None:
+        async with _MockRconServer(_handle_with_lost_task) as srv:
+            broker = FactorioBroker(
+                PriorityRconClient(RconConfig("127.0.0.1", srv.port, "secret")),
+                RunLogger(tmp_path / "runs"),
+                task_poll_interval_s=0.01,
+            )
+            await broker.start(start_poller=False)
+            try:
+                await broker.spawn_agent("bot-1")
+                t0 = time.monotonic()
+                with pytest.raises(BrokerError) as exc_info:
+                    await broker.dispatch_action(
+                        "bot-1",
+                        "move_to",
+                        {"x": 10, "y": 10, "await_completion": True, "timeout_s": 10.0},
+                    )
+                elapsed = time.monotonic() - t0
+                assert exc_info.value.status_code == 404
+                assert exc_info.value.error.code == "TASK_NOT_FOUND"
+                assert exc_info.value.error.details["status"] == lost_status
+                assert elapsed < 1.0, f"Expected immediate exit on {lost_status}, took {elapsed:.2f}s"
+            finally:
+                await broker.stop()
+
+    asyncio.run(_run())
+
+
+def _create_factorio_21_lua_harness() -> Any:
+    """Create a lupa LuaRuntime with Factorio 2.1 defines (no furnace_source / assembling_machine_input)."""
+    lupa = pytest.importorskip("lupa")
+    lua = lupa.LuaRuntime(unpack_returned_tuples=True)
+    mod_path = str(MOD_DIR).replace("\\", "/")
+    lua.execute(
+        f"""
+        package.path = "{mod_path}/?.lua;" .. package.path
+        defines = {{
+          direction = {{ north = 0, east = 4, south = 8, west = 12 }},
+          inventory = {{
+            character_main = 1,
+            chest = 1,
+            fuel = 1,
+            turret_ammo = 1,
+            lab_input = 2,
+            crafter_input = 2,
+            crafter_output = 3,
+          }},
+          entity_status = {{ working = 1 }},
+          build_check_type = {{ manual = 1 }},
+        }}
+        game = {{ tick = 100 }}
+        storage = {{
+          agents = {{}},
+          entity_owners = {{}},
+          tracked_poles = {{}},
+          landmarks = {{}},
+          next_task_seq = 0,
+        }}
+        prototypes = {{
+          item = {{
+            ["coal"] = {{ name = "coal" }},
+            ["iron-ore"] = {{ name = "iron-ore" }},
+            ["iron-plate"] = {{ name = "iron-plate" }},
+            ["copper-plate"] = {{ name = "copper-plate" }},
+            ["wood"] = {{ name = "wood" }},
+            ["byproduct"] = {{ name = "byproduct" }},
+          }},
+          recipe = {{
+            ["dual-craft"] = {{
+              name = "dual-craft",
+              category = "crafting",
+              energy = 0.05,
+              ingredients = {{ {{ name = "iron-ore", amount = 2 }} }},
+              products = {{
+                {{ name = "iron-plate", amount = 1 }},
+                {{ name = "byproduct", amount = 1 }},
+              }},
+            }},
+          }},
+          entity = {{}},
+        }}
+
+        package.loaded["overlay"] = {{
+          clear_agent_path = function() end,
+          sync_all_overlays = function() end,
+        }}
+        package.loaded["pathing"] = {{
+          clear_agent_requests = function() end,
+          record_completed_task = function(agent, rec)
+            agent.completed_tasks = agent.completed_tasks or {{}}
+            agent.completed_tasks[rec.task_id] = rec
+          end,
+        }}
+
+        function make_inv(initial, capacity_by_item)
+          local items = {{}}
+          local qualities = {{}}
+          for k, v in pairs(initial or {{}}) do
+            items[k] = v
+          end
+          local cap = capacity_by_item or {{}}
+          local inv = {{ valid = true, items = items, qualities = qualities }}
+          function inv.get_item_count(name)
+            return items[name] or 0
+          end
+          function inv.can_insert(stack)
+            local limit = cap[stack.name]
+            if limit ~= nil then
+              return (items[stack.name] or 0) + (stack.count or 0) <= limit
+            end
+            return true
+          end
+          function inv.insert(stack)
+            local want = stack.count or 0
+            local limit = cap[stack.name]
+            local add = want
+            if limit ~= nil then
+              local room = math.max(0, limit - (items[stack.name] or 0))
+              add = math.min(want, room)
+            end
+            if add > 0 then
+              items[stack.name] = (items[stack.name] or 0) + add
+              if stack.quality ~= nil then
+                qualities[stack.name] = stack.quality
+              end
+            end
+            return add
+          end
+          function inv.remove(stack)
+            local have = items[stack.name] or 0
+            local rem = math.min(have, stack.count or 0)
+            items[stack.name] = have - rem
+            if items[stack.name] <= 0 then
+              items[stack.name] = nil
+            end
+            return rem
+          end
+          function inv.get_contents()
+            local out = {{}}
+            for k, v in pairs(items) do
+              out[#out + 1] = {{ name = k, count = v, quality = qualities[k] or "normal" }}
+            end
+            return out
+          end
+          return inv
+        end
+
+        scan = require("scan")
+        actions = require("actions")
+        """
+    )
+    return lua
+
+
+@pytest.mark.unit
+def test_lua_factorio_21_inventories_take_auto_and_unknown_item() -> None:
+    lua = _create_factorio_21_lua_harness()
+    result = lua.execute(
+        """
+        local char_inv = make_inv({ ["coal"] = 10, ["iron-ore"] = 10 })
+        local furnace_fuel = make_inv({})
+        local furnace_input = make_inv({})
+        local furnace_output = make_inv({ ["iron-plate"] = 5 })
+        local chest_inv = make_inv({ ["coal"] = 7 })
+
+        local furnace = {
+          valid = true,
+          unit_number = 201,
+          name = "stone-furnace",
+          type = "furnace",
+          position = { x = 2, y = 0 },
+          direction = defines.direction.north,
+          force = { name = "player" },
+          get_fuel_inventory = function() return furnace_fuel end,
+          get_output_inventory = function() return furnace_output end,
+          get_inventory = function(id)
+            if id == nil then
+              error("get_inventory called with nil!")
+            end
+            if id == defines.inventory.fuel then return furnace_fuel end
+            if id == defines.inventory.crafter_input then return furnace_input end
+            if id == defines.inventory.crafter_output then return furnace_output end
+            return nil
+          end,
+          insert = function(stack) return furnace_input.insert(stack) end,
+          get_recipe = function() return nil end,
+        }
+
+        local chest = {
+          valid = true,
+          unit_number = 202,
+          name = "wooden-chest",
+          type = "container",
+          position = { x = 3, y = 0 },
+          direction = defines.direction.north,
+          force = { name = "player" },
+          get_fuel_inventory = function() return nil end,
+          get_output_inventory = function() return nil end,
+          get_inventory = function(id)
+            if id == nil then
+              error("get_inventory called with nil!")
+            end
+            if id == defines.inventory.chest then return chest_inv end
+            return nil
+          end,
+          insert = function(stack) return chest_inv.insert(stack) end,
+        }
+
+        local distant_building = {
+          valid = true,
+          unit_number = 999,
+          name = "stone-furnace",
+          type = "furnace",
+          position = { x = 500, y = 500 },
+          direction = defines.direction.north,
+          force = { name = "player" },
+          get_fuel_inventory = function() return nil end,
+          get_output_inventory = function() return nil end,
+          get_inventory = function(id)
+            if id == nil then error("get_inventory called with nil!") end
+            return nil
+          end,
+        }
+
+        local filter_calls = {}
+        local surface = {
+          find_entities_filtered = function(filter)
+            local empty = (next(filter) == nil)
+            filter_calls[#filter_calls + 1] = { empty = empty, has_force = (filter.force ~= nil), has_radius = (filter.radius ~= nil) }
+            if empty then
+              error("Unbounded find_entities_filtered({}) must never be called!")
+            end
+            if filter.force ~= nil then
+              return { furnace, chest, distant_building }
+            end
+            return { furnace, chest }
+          end,
+        }
+
+        local force = { name = "player" }
+        local char = {
+          valid = true,
+          surface = surface,
+          force = force,
+          position = { x = 0, y = 0 },
+          reach_distance = 10,
+          can_reach_entity = function() return true end,
+          get_main_inventory = function() return char_inv end,
+          get_inventory = function(id)
+            if id == nil then error("char.get_inventory(nil)") end
+            if id == defines.inventory.character_main then return char_inv end
+            return nil
+          end,
+        }
+        local agent = { agent_id = "bot-1", entity = char, stats = { mined = 0, crafted = 0, placed = 0 } }
+
+        -- 1. insert_items(inventory="input") into furnace uses crafter_input without nil error
+        local ins_res, ins_err = actions.insert_items(agent, { unit_number = 201, item = "iron-ore", count = 4, inventory = "input" })
+        -- 2. inspect_entity on furnace & chest under Factorio 2.1 defines works with zero nil error and no id=1 aliasing
+        local insp, insp_code = scan.inspect_entity(agent, { unit_number = 201 })
+        local insp_chest, insp_chest_code = scan.inspect_entity(agent, { unit_number = 202 })
+        -- 3. take_items(inventory="auto") on chest skips nil output_inventory cleanly (no sparse ipairs bug!)
+        local take_chest, take_chest_err = actions.take_items(agent, { unit_number = 202, item = "coal", count = 3, inventory = "auto" })
+        -- 4. take_items(inventory="auto") on furnace pulls iron-ore from crafter_input when output has none
+        local take_furn, take_furn_err = actions.take_items(agent, { unit_number = 201, item = "iron-ore", count = 2, inventory = "auto" })
+        -- 5. UNKNOWN_ITEM validation on both insert_items and take_items
+        local _, unk_ins_err = actions.insert_items(agent, { unit_number = 201, item = "bogus-item", count = 1 })
+        local _, unk_take_err = actions.take_items(agent, { unit_number = 201, item = "bogus-item", count = 1 })
+        -- 6. Distant player-force entity resolves via force-filtered fallback, never {}
+        local dist_ent, dist_err = scan.resolve_entity(surface, char, { unit_number = 999 })
+
+        return {
+          ins_inserted = ins_res and ins_res.inserted or -1,
+          ins_err = ins_err,
+          furn_in_ore = furnace_input.get_item_count("iron-ore"),
+          insp_code = insp_code,
+          insp_input_ore = insp and insp.inventories and insp.inventories.input and insp.inventories.input["iron-ore"] or -1,
+          insp_output_plate = insp and insp.inventories and insp.inventories.output and insp.inventories.output["iron-plate"] or -1,
+          insp_furnace_has_chest = insp and insp.inventories and insp.inventories.chest ~= nil or false,
+          insp_chest_code = insp_chest_code,
+          insp_chest_has_fuel = insp_chest and insp_chest.inventories and insp_chest.inventories.fuel ~= nil or false,
+          take_chest_taken = take_chest and take_chest.taken or -1,
+          take_chest_err = take_chest_err,
+          take_furn_taken = take_furn and take_furn.taken or -1,
+          take_furn_err = take_furn_err,
+          unk_ins_code = unk_ins_err and unk_ins_err.code or "",
+          unk_take_code = unk_take_err and unk_take_err.code or "",
+          dist_unit = dist_ent and dist_ent.unit_number or -1,
+          dist_err = dist_err,
+          filter_call_count = #filter_calls,
+        }
+        """
+    )
+    assert result["ins_err"] is None
+    assert result["ins_inserted"] == 4
+    assert result["furn_in_ore"] == 2  # 4 inserted, then 2 taken back via auto
+    assert result["insp_code"] is None
+    assert result["insp_input_ore"] == 4
+    assert result["insp_output_plate"] == 5
+    assert result["insp_furnace_has_chest"] is False
+    assert result["insp_chest_code"] is None
+    assert result["insp_chest_has_fuel"] is False
+    assert result["take_chest_err"] is None
+    assert result["take_chest_taken"] == 3
+    assert result["take_furn_err"] is None
+    assert result["take_furn_taken"] == 2
+    assert result["unk_ins_code"] == "UNKNOWN_ITEM"
+    assert result["unk_take_code"] == "UNKNOWN_ITEM"
+    assert result["dist_err"] is None
+    assert result["dist_unit"] == 999
+
+
+@pytest.mark.unit
+def test_lua_set_recipe_refunds_pickup_cleanup_rotate_research_mining_and_craft_rollback() -> None:
+    lua = _create_factorio_21_lua_harness()
+    result = lua.execute(
+        """
+        local flow_log = {}
+        local prod_stats = {
+          on_flow = function(name, delta)
+            flow_log[#flow_log + 1] = { name = name, delta = delta }
+          end,
+        }
+
+        local char_inv = make_inv({ ["iron-ore"] = 4 }, { ["byproduct"] = 0 })
+
+        local assembler = {
+          valid = true,
+          unit_number = 301,
+          name = "assembling-machine-1",
+          type = "assembling-machine",
+          position = { x = 1, y = 0 },
+          direction = defines.direction.north,
+          supports_direction = true,
+          rotate = function() return false end,
+          set_recipe = function(r)
+            if r == "recipe-21" then
+              return { { name = "iron-plate", count = 4, quality = "uncommon" } }
+            end
+            return { ["copper-plate"] = 3 }
+          end,
+          get_recipe = function() return { name = "recipe-21" } end,
+        }
+
+        local tree = {
+          valid = true,
+          unit_number = 302,
+          name = "tree-01",
+          type = "tree",
+          minable = true,
+          position = { x = 2, y = 0 },
+          prototype = { mineable_properties = { mining_time = 0.05 } },
+        }
+
+        local rock = {
+          valid = true,
+          unit_number = 303,
+          name = "huge-rock",
+          type = "simple-entity",
+          minable = true,
+          position = { x = 2, y = 1 },
+        }
+
+        local pole = {
+          valid = true,
+          unit_number = 304,
+          name = "small-electric-pole",
+          type = "electric-pole",
+          minable = true,
+          position = { x = 1, y = 1 },
+        }
+
+        local coal = {
+          valid = true,
+          unit_number = nil,
+          name = "coal",
+          type = "resource",
+          minable = true,
+          amount = 2,
+          position = { x = 1, y = 0 },
+          prototype = {
+            mineable_properties = {
+              mining_time = 0.05,
+              products = { { type = "item", name = "coal", amount = 1, probability = 1 } },
+            },
+          },
+        }
+        function coal.destroy()
+          coal.valid = false
+          coal.amount = 0
+        end
+
+        storage.entity_owners[304] = "bot-1"
+        storage.tracked_poles[304] = pole
+
+        local all_ents = { assembler, tree, rock, pole, coal }
+        local surface = {
+          find_entities_filtered = function(filter)
+            local out = {}
+            for _, e in ipairs(all_ents) do
+              if e.valid then
+                local ok = true
+                if filter.type and e.type ~= filter.type then ok = false end
+                if filter.name and e.name ~= filter.name then ok = false end
+                if ok then out[#out + 1] = e end
+              end
+            end
+            return out
+          end,
+        }
+
+        local force = {
+          name = "player",
+          recipes = {
+            ["recipe-21"] = { enabled = true },
+            ["recipe-11"] = { enabled = true },
+            ["dual-craft"] = { enabled = true },
+          },
+          technologies = {
+            ["trigger-tech"] = { researched = false, prerequisites = {} },
+          },
+          add_research = function() return false end,
+          get_item_production_statistics = function() return prod_stats end,
+        }
+
+        local char = {
+          valid = true,
+          surface = surface,
+          force = force,
+          position = { x = 0, y = 0 },
+          reach_distance = 10,
+          resource_reach_distance = 2.7,
+          character_mining_speed = 1.0,
+          prototype = { crafting_categories = { crafting = true } },
+          can_reach_entity = function() return true end,
+          get_main_inventory = function() return char_inv end,
+          get_inventory = function(id)
+            if id == defines.inventory.character_main then return char_inv end
+            return nil
+          end,
+          get_craftable_count = function() return 1 end,
+          begin_crafting = function() return 0 end,
+          mine_entity = function(target)
+            if target.type == "resource" then
+              -- Simulate Factorio 2.1 returning false for non-destroyed resources
+              return false
+            end
+            if target.type == "tree" then
+              char_inv.insert({ name = "wood", count = 4 })
+            end
+            target.valid = false
+            return true
+          end,
+        }
+
+        local agent = {
+          agent_id = "bot-1",
+          entity = char,
+          paused = false,
+          active_task = { kind = "idle", status = "idle" },
+          completed_tasks = {},
+          stats = { mined = 0, crafted = 0, placed = 0 },
+        }
+        storage.agents["bot-1"] = agent
+
+        -- 1. set_recipe Factorio 2.1 ItemWithQualityCount[] + legacy dict fallback
+        local _, sr1_err = actions.set_recipe(agent, { unit_number = 301, recipe = "recipe-21" })
+        local _, sr2_err = actions.set_recipe(agent, { unit_number = 301, recipe = "recipe-11" })
+
+        -- 2. pick_up_entity rejects tree and rock, cleans up entity_owners & tracked_poles for pole
+        local _, pick_tree_err = actions.pick_up_entity(agent, { unit_number = 302 })
+        local _, pick_rock_err = actions.pick_up_entity(agent, { unit_number = 303 })
+        local pick_pole, pick_pole_err = actions.pick_up_entity(agent, { unit_number = 304 })
+
+        -- 3. rotate_entity checks false return; set_research checks false return
+        local _, rot_err = actions.rotate_entity(agent, { unit_number = 301 })
+        local _, res_err = actions.set_research(agent, { technology = "trigger-tech" })
+
+        -- 4. Multi-product script craft rollback: byproduct cap=0 -> iron-plate rolled back, iron-ore refunded, ZERO flow_log entries
+        local craft_start, craft_err = actions.craft_item(agent, { recipe = "dual-craft", count = 1 })
+        local craft_tid = craft_start and craft_start.task_id
+        for t = 101, 110 do
+          game.tick = t
+          actions.on_tick(t)
+        end
+        local craft_status = actions.get_task_status(agent, { task_id = craft_tid })
+        local flow_after_failed_craft = #flow_log
+
+        -- 5. Tick-timed resource mining of 2 coal (unit_ticks=3): waits full ticks, decrements amount to 0 & destroys tile, records on_flow
+        local mine_start, mine_err = actions.mine_nearest(agent, { resource = "coal", count = 2 })
+        local mine_tid = mine_start and mine_start.task_id
+        game.tick = 111
+        actions.on_tick(111)
+        local coal_after_1_tick = char_inv.get_item_count("coal")
+        for t = 112, 120 do
+          game.tick = t
+          actions.on_tick(t)
+        end
+        local mine_status = actions.get_task_status(agent, { task_id = mine_tid })
+
+        -- 6. Resource mining with full inventory reports INVENTORY_FULL without decrementing amount
+        local coal2 = {
+          valid = true,
+          name = "coal",
+          type = "resource",
+          minable = true,
+          amount = 10,
+          position = { x = 1, y = 0 },
+          prototype = coal.prototype,
+        }
+        all_ents[#all_ents + 1] = coal2
+        -- Cap coal at current count (2) so next harvest cannot fit
+        local full_inv = make_inv({ ["coal"] = 2 }, { ["coal"] = 2 })
+        char.get_main_inventory = function() return full_inv end
+        local full_start = actions.mine_nearest(agent, { resource = "coal", count = 1 })
+        local full_tid = full_start and full_start.task_id
+        for t = 121, 130 do
+          game.tick = t
+          actions.on_tick(t)
+        end
+        local full_status = actions.get_task_status(agent, { task_id = full_tid })
+
+        -- 7. Tree mining completes cleanly and records wood flow
+        char.get_main_inventory = function() return char_inv end
+        local tree_start = actions.mine_nearest(agent, { name = "tree-01", count = 1 })
+        local tree_tid = tree_start and tree_start.task_id
+        for t = 131, 140 do
+          game.tick = t
+          actions.on_tick(t)
+        end
+        local tree_status = actions.get_task_status(agent, { task_id = tree_tid })
+
+        return {
+          sr1_err = sr1_err,
+          sr2_err = sr2_err,
+          iron_plate_count = char_inv.get_item_count("iron-plate"),
+          iron_plate_quality = char_inv.qualities["iron-plate"],
+          copper_plate_count = char_inv.get_item_count("copper-plate"),
+          pick_tree_code = pick_tree_err and pick_tree_err.code or "",
+          pick_tree_hint = pick_tree_err and pick_tree_err.hint or "",
+          pick_rock_code = pick_rock_err and pick_rock_err.code or "",
+          pick_pole_ok = pick_pole and pick_pole.picked_up or false,
+          pick_pole_err = pick_pole_err,
+          owner_cleared = storage.entity_owners[304] == nil,
+          pole_cleared = storage.tracked_poles[304] == nil,
+          rot_code = rot_err and rot_err.code or "",
+          res_code = res_err and res_err.code or "",
+          craft_err = craft_err,
+          craft_final_status = craft_status.status,
+          craft_fail_code = craft_status.error and craft_status.error.code or "",
+          iron_ore_after_rollback = char_inv.get_item_count("iron-ore"),
+          flow_after_failed_craft = flow_after_failed_craft,
+          mine_err = mine_err,
+          coal_after_1_tick = coal_after_1_tick,
+          mine_final_status = mine_status.status,
+          coal_mined_total = char_inv.get_item_count("coal"),
+          coal_destroyed = not coal.valid,
+          full_status = full_status.status,
+          full_code = full_status.error and full_status.error.code or "",
+          coal2_amount = coal2.amount,
+          tree_status = tree_status.status,
+          wood_total = char_inv.get_item_count("wood"),
+          total_flow_entries = #flow_log,
+        }
+        """
+    )
+    assert result["sr1_err"] is None
+    assert result["sr2_err"] is None
+    assert result["iron_plate_count"] == 4
+    assert result["iron_plate_quality"] == "uncommon"
+    assert result["copper_plate_count"] == 3
+    assert result["pick_tree_code"] == "INVALID_TARGET"
+    assert "mine_nearest" in result["pick_tree_hint"]
+    assert result["pick_rock_code"] == "INVALID_TARGET"
+    assert result["pick_pole_err"] is None
+    assert result["pick_pole_ok"] is True
+    assert result["owner_cleared"] is True
+    assert result["pole_cleared"] is True
+    assert result["rot_code"] == "ROTATE_FAILED"
+    assert result["res_code"] == "RESEARCH_NOT_QUEUEABLE"
+    assert result["craft_err"] is None
+    assert result["craft_final_status"] == "failed"
+    assert result["craft_fail_code"] == "INVENTORY_FULL"
+    assert result["iron_ore_after_rollback"] == 4
+    assert result["flow_after_failed_craft"] == 0
+    assert result["mine_err"] is None
+    assert result["coal_after_1_tick"] == 0  # Fair-play wait: not mined after 1 tick
+    assert result["mine_final_status"] == "completed"
+    assert result["coal_mined_total"] == 2
+    assert result["coal_destroyed"] is True
+    assert result["full_status"] == "failed"
+    assert result["full_code"] == "INVENTORY_FULL"
+    assert result["coal2_amount"] == 10  # Resource untouched when inventory full
+    assert result["tree_status"] == "completed"
+    assert result["wood_total"] == 4
+    assert result["total_flow_entries"] == 3  # 2 coal harvests + 1 tree wood harvest

@@ -129,6 +129,94 @@ local function chart_bounded_area(force, surface, origin, radius)
   end)
 end
 
+local CHEST_ENTITY_TYPES = {
+  ["container"] = true,
+  ["logistic-container"] = true,
+  ["infinity-container"] = true,
+  ["linked-container"] = true,
+  ["temporary-container"] = true,
+}
+
+local CRAFTER_ENTITY_TYPES = {
+  ["furnace"] = true,
+  ["assembling-machine"] = true,
+  ["rocket-silo"] = true,
+}
+
+local TURRET_ENTITY_TYPES = {
+  ["ammo-turret"] = true,
+  ["artillery-turret"] = true,
+}
+
+function M.get_inventory_safe(target, inv_id)
+  if inv_id == nil then
+    return nil
+  end
+  local ok, inv = pcall(function()
+    return target.get_inventory(inv_id)
+  end)
+  if ok and inv and inv.valid then
+    return inv
+  end
+  return nil
+end
+
+function M.get_input_inventory(target)
+  local inv_defs = defines and defines.inventory or {}
+  local ttype = target.type
+  if ttype == "lab" then
+    return M.get_inventory_safe(target, inv_defs.lab_input)
+  end
+  if ttype == nil or CRAFTER_ENTITY_TYPES[ttype] then
+    return M.get_inventory_safe(target, inv_defs.crafter_input)
+      or M.get_inventory_safe(target, inv_defs.furnace_source)
+      or M.get_inventory_safe(target, inv_defs.assembling_machine_input)
+  end
+  return nil
+end
+
+function M.get_output_inventory_safe(target)
+  local ok, inv = pcall(function()
+    return target.get_output_inventory()
+  end)
+  if ok and inv and inv.valid then
+    return inv
+  end
+  if CRAFTER_ENTITY_TYPES[target.type] then
+    local inv_defs = defines and defines.inventory or {}
+    return M.get_inventory_safe(target, inv_defs.crafter_output)
+      or M.get_inventory_safe(target, inv_defs.furnace_result)
+      or M.get_inventory_safe(target, inv_defs.assembling_machine_output)
+  end
+  return nil
+end
+
+function M.get_fuel_inventory_safe(target)
+  local ok, inv = pcall(function()
+    return target.get_fuel_inventory()
+  end)
+  if ok and inv and inv.valid then
+    return inv
+  end
+  return nil
+end
+
+function M.get_chest_inventory_safe(target)
+  if target.type ~= nil and not CHEST_ENTITY_TYPES[target.type] then
+    return nil
+  end
+  local inv_defs = defines and defines.inventory or {}
+  return M.get_inventory_safe(target, inv_defs.chest)
+end
+
+function M.get_ammo_inventory_safe(target)
+  if target.type ~= nil and not TURRET_ENTITY_TYPES[target.type] then
+    return nil
+  end
+  local inv_defs = defines and defines.inventory or {}
+  return M.get_inventory_safe(target, inv_defs.turret_ammo)
+end
+
 function M.resolve_entity(surface, char, params)
   if params.unit_number ~= nil then
     local target_unit = tonumber(params.unit_number)
@@ -145,11 +233,13 @@ function M.resolve_entity(surface, char, params)
         return ent, nil, nil
       end
     end
-    -- Fallback wider search across surface for inspect_entity on distant unit_numbers
-    local all_candidates = surface.find_entities_filtered({})
-    for _, ent in ipairs(all_candidates) do
-      if ent and ent.valid and ent.unit_number == target_unit then
-        return ent, nil, nil
+    -- Bounded force-only fallback for inspecting distant player-force buildings without scanning neutral terrain.
+    if char.force ~= nil then
+      local force_candidates = surface.find_entities_filtered({ force = char.force })
+      for _, ent in ipairs(force_candidates) do
+        if ent and ent.valid and ent.unit_number == target_unit then
+          return ent, nil, nil
+        end
       end
     end
     return nil, "ENTITY_NOT_FOUND", "No entity found with unit_number " .. tostring(target_unit)
@@ -437,22 +527,20 @@ function M.inspect_entity(agent, params)
   end
 
   local inventories = {}
-  local ok_fuel, fuel_inv = pcall(function() return target.get_fuel_inventory() end)
-  if ok_fuel and fuel_inv and fuel_inv.valid then
+  local fuel_inv = M.get_fuel_inventory_safe(target)
+  if fuel_inv then
     inventories.fuel = read_inv_map(fuel_inv)
   end
-  local ok_out, out_inv = pcall(function() return target.get_output_inventory() end)
-  if ok_out and out_inv and out_inv.valid then
+  local out_inv = M.get_output_inventory_safe(target)
+  if out_inv then
     inventories.output = read_inv_map(out_inv)
   end
-  local in_inv = target.get_inventory(defines.inventory.furnace_source)
-    or target.get_inventory(defines.inventory.assembling_machine_input)
-    or target.get_inventory(defines.inventory.lab_input)
-  if in_inv and in_inv.valid then
+  local in_inv = M.get_input_inventory(target)
+  if in_inv then
     inventories.input = read_inv_map(in_inv)
   end
-  local chest_inv = target.get_inventory(defines.inventory.chest)
-  if chest_inv and chest_inv.valid then
+  local chest_inv = M.get_chest_inventory_safe(target)
+  if chest_inv then
     inventories.chest = read_inv_map(chest_inv)
   end
 

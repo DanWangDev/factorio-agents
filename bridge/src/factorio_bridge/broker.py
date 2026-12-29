@@ -1133,6 +1133,29 @@ class FactorioBroker:
                 )
                 raise BrokerError(400, err)
 
+            if latest_status.status in ("unknown", "idle"):
+                err = ErrorDetail(
+                    code="TASK_NOT_FOUND",
+                    message=(
+                        f"Task {task_id!r} ({action}) is no longer tracked by agent "
+                        f"{agent_id!r} (status={latest_status.status!r})"
+                    ),
+                    details={
+                        "agent_id": agent_id,
+                        "action": action,
+                        "task_id": task_id,
+                        "status": latest_status.status,
+                    },
+                    hint="Call get_state or get_task_status to inspect the agent's current task before retrying.",
+                )
+                await self._emit(
+                    "error",
+                    {"action": action, "task_id": task_id, **err.model_dump()},
+                    tick=latest_tick,
+                    agent_id=agent_id,
+                )
+                raise BrokerError(404, err)
+
     async def dispatch_action(
         self,
         agent_id: str,
