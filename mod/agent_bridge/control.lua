@@ -6,6 +6,7 @@ local telemetry = require("telemetry")
 local pathing = require("pathing")
 local actions = require("actions")
 local scan = require("scan")
+local coordination = require("coordination")
 
 local PALETTE = {
   "#38BDF8",
@@ -92,6 +93,8 @@ local function ensure_storage()
   storage.landmarks = storage.landmarks or {}
   storage.path_requests = storage.path_requests or {}
   storage.path_retries = storage.path_retries or {}
+  storage.zone_overlays = storage.zone_overlays or {}
+  storage.active_zones = storage.active_zones or {}
   if storage.next_task_seq == nil then
     storage.next_task_seq = 0
   end
@@ -449,6 +452,7 @@ local function handle_set_overlay_enabled(req)
   end
   storage.overlay_enabled = params.enabled
   overlay.sync_all_overlays()
+  overlay.redraw_zone_overlays()
   overlay.refresh_all_guis()
   return make_ok(req.req_id, {
     enabled = storage.overlay_enabled,
@@ -692,6 +696,30 @@ local function handle_get_technologies(req)
   return make_ok(req.req_id, scan.get_technologies(agent, req.params or {}))
 end
 
+local function handle_say(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = coordination.say(agent, req.params or {})
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
+local function handle_add_chart_tag(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = coordination.add_chart_tag(agent, req.params or {})
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
+local function handle_sync_zone_overlays(req)
+  local params = req.params or {}
+  local zones = type(params.zones) == "table" and params.zones or {}
+  return make_ok(req.req_id, overlay.sync_zone_overlays(zones))
+end
+
 local ACTION_HANDLERS = {
   ping = handle_ping,
   spawn_agent = handle_spawn_agent,
@@ -723,6 +751,10 @@ local ACTION_HANDLERS = {
   check_placement = handle_check_placement,
   get_recipes = handle_get_recipes,
   get_technologies = handle_get_technologies,
+  -- PR-6 multi-agent coordination & zone reservation overlays
+  say = handle_say,
+  add_chart_tag = handle_add_chart_tag,
+  sync_zone_overlays = handle_sync_zone_overlays,
 }
 
 local function dispatch_rpc(raw_param)
@@ -773,6 +805,7 @@ script.on_init(function()
   ensure_storage()
   seed_existing_poles()
   overlay.sync_all_overlays()
+  overlay.redraw_zone_overlays()
   overlay.refresh_all_guis()
 end)
 
@@ -781,6 +814,7 @@ script.on_configuration_changed(function()
   ensure_storage()
   seed_existing_poles()
   overlay.sync_all_overlays()
+  overlay.redraw_zone_overlays()
   overlay.refresh_all_guis()
 end)
 

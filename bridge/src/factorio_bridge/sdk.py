@@ -18,7 +18,7 @@ import websockets
 from websockets.exceptions import WebSocketException
 
 from factorio_bridge.actions import Direction
-from factorio_bridge.models import Position
+from factorio_bridge.models import Position, ReservationArea
 
 DEFAULT_BROKER_URL = "http://127.0.0.1:8000"
 BROKER_UNREACHABLE_HINT = (
@@ -204,6 +204,28 @@ def _build_spawn_payload(
             payload["position"] = {"x": position.x, "y": position.y}
         else:
             payload["position"] = {"x": float(position["x"]), "y": float(position["y"])}
+    return payload
+
+
+def _build_reservation_payload(
+    agent_id: str,
+    *,
+    label: str = "zone",
+    area: dict[str, Any] | ReservationArea | None = None,
+    task_key: str | None = None,
+    strict: bool = False,
+    ttl_s: float = 120.0,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "agent_id": agent_id,
+        "label": label,
+        "strict": strict,
+        "ttl_s": ttl_s,
+    }
+    if area is not None:
+        payload["area"] = area.model_dump() if isinstance(area, ReservationArea) else area
+    if task_key is not None:
+        payload["task_key"] = task_key
     return payload
 
 
@@ -595,6 +617,64 @@ class AgentHandle:
             thought=thought,
         )
 
+    async def say(
+        self,
+        message: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.say(self.agent_id, message, thought=thought)
+
+    async def add_chart_tag(
+        self,
+        x: float,
+        y: float,
+        *,
+        text: str = "",
+        icon: str | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.add_chart_tag(
+            self.agent_id,
+            x,
+            y,
+            text=text,
+            icon=icon,
+            thought=thought,
+        )
+
+    async def reserve_zone(
+        self,
+        *,
+        label: str = "zone",
+        area: dict[str, Any] | ReservationArea | None = None,
+        task_key: str | None = None,
+        strict: bool = False,
+        ttl_s: float = 120.0,
+    ) -> dict[str, Any]:
+        return await self.client.create_reservation(
+            self.agent_id,
+            label=label,
+            area=area,
+            task_key=task_key,
+            strict=strict,
+            ttl_s=ttl_s,
+        )
+
+    async def list_reservations(self) -> list[dict[str, Any]]:
+        return await self.client.list_reservations(agent_id=self.agent_id)
+
+    async def renew_reservation(
+        self,
+        reservation_id: str,
+        *,
+        ttl_s: float = 120.0,
+    ) -> dict[str, Any]:
+        return await self.client.renew_reservation(reservation_id, ttl_s=ttl_s)
+
+    async def release_reservation(self, reservation_id: str) -> dict[str, Any]:
+        return await self.client.release_reservation(reservation_id)
+
 
 class FactorioAgentClient:
     """Async HTTP-only client for the Factorio FastAPI bridge broker."""
@@ -678,6 +758,47 @@ class FactorioAgentClient:
 
     async def toggle_overlay(self, enabled: bool) -> dict[str, Any]:
         return await self._request("POST", "/api/overlay", json_body={"enabled": enabled})
+
+    async def list_reservations(self, *, agent_id: str | None = None) -> list[dict[str, Any]]:
+        params = {"agent_id": agent_id} if agent_id is not None else None
+        return await self._request("GET", "/api/reservations", params=params)
+
+    async def create_reservation(
+        self,
+        agent_id: str,
+        *,
+        label: str = "zone",
+        area: dict[str, Any] | ReservationArea | None = None,
+        task_key: str | None = None,
+        strict: bool = False,
+        ttl_s: float = 120.0,
+    ) -> dict[str, Any]:
+        payload = _build_reservation_payload(
+            agent_id,
+            label=label,
+            area=area,
+            task_key=task_key,
+            strict=strict,
+            ttl_s=ttl_s,
+        )
+        return await self._request("POST", "/api/reservations", json_body=payload)
+
+    async def renew_reservation(
+        self,
+        reservation_id: str,
+        *,
+        ttl_s: float = 120.0,
+    ) -> dict[str, Any]:
+        rid = _quote_segment(reservation_id, name="reservation_id")
+        return await self._request(
+            "POST",
+            f"/api/reservations/{rid}/renew",
+            json_body={"ttl_s": ttl_s},
+        )
+
+    async def release_reservation(self, reservation_id: str) -> dict[str, Any]:
+        rid = _quote_segment(reservation_id, name="reservation_id")
+        return await self._request("DELETE", f"/api/reservations/{rid}")
 
     async def list_agents(self) -> list[dict[str, Any]]:
         return await self._request("GET", "/api/agents")
@@ -1237,6 +1358,29 @@ class FactorioAgentClient:
         )
         return await self.call_action(agent_id, "get_technologies", params)
 
+    async def say(
+        self,
+        agent_id: str,
+        message: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none({"message": message, "thought": thought})
+        return await self.call_action(agent_id, "say", params)
+
+    async def add_chart_tag(
+        self,
+        agent_id: str,
+        x: float,
+        y: float,
+        *,
+        text: str = "",
+        icon: str | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none({"x": x, "y": y, "text": text, "icon": icon, "thought": thought})
+        return await self.call_action(agent_id, "add_chart_tag", params)
+
 
 class SyncAgentHandle:
     """Synchronous handle bound to a single spawned Factorio agent."""
@@ -1626,6 +1770,64 @@ class SyncAgentHandle:
             thought=thought,
         )
 
+    def say(
+        self,
+        message: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.say(self.agent_id, message, thought=thought)
+
+    def add_chart_tag(
+        self,
+        x: float,
+        y: float,
+        *,
+        text: str = "",
+        icon: str | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.add_chart_tag(
+            self.agent_id,
+            x,
+            y,
+            text=text,
+            icon=icon,
+            thought=thought,
+        )
+
+    def reserve_zone(
+        self,
+        *,
+        label: str = "zone",
+        area: dict[str, Any] | ReservationArea | None = None,
+        task_key: str | None = None,
+        strict: bool = False,
+        ttl_s: float = 120.0,
+    ) -> dict[str, Any]:
+        return self.client.create_reservation(
+            self.agent_id,
+            label=label,
+            area=area,
+            task_key=task_key,
+            strict=strict,
+            ttl_s=ttl_s,
+        )
+
+    def list_reservations(self) -> list[dict[str, Any]]:
+        return self.client.list_reservations(agent_id=self.agent_id)
+
+    def renew_reservation(
+        self,
+        reservation_id: str,
+        *,
+        ttl_s: float = 120.0,
+    ) -> dict[str, Any]:
+        return self.client.renew_reservation(reservation_id, ttl_s=ttl_s)
+
+    def release_reservation(self, reservation_id: str) -> dict[str, Any]:
+        return self.client.release_reservation(reservation_id)
+
 
 class SyncFactorioAgentClient:
     """Synchronous HTTP-only client for scripted bots and quick experiments."""
@@ -1709,6 +1911,47 @@ class SyncFactorioAgentClient:
 
     def toggle_overlay(self, enabled: bool) -> dict[str, Any]:
         return self._request("POST", "/api/overlay", json_body={"enabled": enabled})
+
+    def list_reservations(self, *, agent_id: str | None = None) -> list[dict[str, Any]]:
+        params = {"agent_id": agent_id} if agent_id is not None else None
+        return self._request("GET", "/api/reservations", params=params)
+
+    def create_reservation(
+        self,
+        agent_id: str,
+        *,
+        label: str = "zone",
+        area: dict[str, Any] | ReservationArea | None = None,
+        task_key: str | None = None,
+        strict: bool = False,
+        ttl_s: float = 120.0,
+    ) -> dict[str, Any]:
+        payload = _build_reservation_payload(
+            agent_id,
+            label=label,
+            area=area,
+            task_key=task_key,
+            strict=strict,
+            ttl_s=ttl_s,
+        )
+        return self._request("POST", "/api/reservations", json_body=payload)
+
+    def renew_reservation(
+        self,
+        reservation_id: str,
+        *,
+        ttl_s: float = 120.0,
+    ) -> dict[str, Any]:
+        rid = _quote_segment(reservation_id, name="reservation_id")
+        return self._request(
+            "POST",
+            f"/api/reservations/{rid}/renew",
+            json_body={"ttl_s": ttl_s},
+        )
+
+    def release_reservation(self, reservation_id: str) -> dict[str, Any]:
+        rid = _quote_segment(reservation_id, name="reservation_id")
+        return self._request("DELETE", f"/api/reservations/{rid}")
 
     def list_agents(self) -> list[dict[str, Any]]:
         return self._request("GET", "/api/agents")
@@ -2209,3 +2452,26 @@ class SyncFactorioAgentClient:
             }
         )
         return self.call_action(agent_id, "get_technologies", params)
+
+    def say(
+        self,
+        agent_id: str,
+        message: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none({"message": message, "thought": thought})
+        return self.call_action(agent_id, "say", params)
+
+    def add_chart_tag(
+        self,
+        agent_id: str,
+        x: float,
+        y: float,
+        *,
+        text: str = "",
+        icon: str | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none({"x": x, "y": y, "text": text, "icon": icon, "thought": thought})
+        return self.call_action(agent_id, "add_chart_tag", params)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal, TypeVar
 
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, Field, model_validator
 
 T = TypeVar("T")
 
@@ -78,6 +78,7 @@ class AgentSummary(BaseModel):
     inventory: dict[str, int] = Field(default_factory=dict)
     crafting_queue: EmptyDictAsList[CraftingQueueItem] = Field(default_factory=list)
     stats: AgentStats = Field(default_factory=AgentStats)
+    owned_entities: int = 0
     unacknowledged_directives: int = 0
 
 
@@ -120,12 +121,81 @@ class ResearchStats(BaseModel):
     research_progress: float = 0.0
 
 
+class ReservationArea(BaseModel):
+    left_top: Position
+    right_bottom: Position
+
+    @model_validator(mode="after")
+    def _normalize_and_validate(self) -> ReservationArea:
+        min_x = min(self.left_top.x, self.right_bottom.x)
+        max_x = max(self.left_top.x, self.right_bottom.x)
+        min_y = min(self.left_top.y, self.right_bottom.y)
+        max_y = max(self.left_top.y, self.right_bottom.y)
+        width = max_x - min_x
+        height = max_y - min_y
+        if width <= 0 or height <= 0:
+            raise ValueError("Reservation area must have non-zero width and height.")
+        if width > 512 or height > 512:
+            raise ValueError("Reservation area width and height must each be <= 512 tiles.")
+        self.left_top = Position(x=min_x, y=min_y)
+        self.right_bottom = Position(x=max_x, y=max_y)
+        return self
+
+
+class ReservationRequest(BaseModel):
+    agent_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    label: str = Field(default="zone", min_length=1, max_length=48)
+    area: ReservationArea | None = None
+    task_key: str | None = Field(default=None, min_length=1, max_length=64)
+    strict: bool = False
+    ttl_s: float = Field(default=120.0, ge=10.0, le=600.0)
+
+    @model_validator(mode="after")
+    def _require_area_or_task(self) -> ReservationRequest:
+        if self.area is None and not self.task_key:
+            raise ValueError("Provide either 'area' or 'task_key' (or both) for a reservation.")
+        return self
+
+
+class ReservationRenewRequest(BaseModel):
+    ttl_s: float = Field(default=120.0, ge=10.0, le=600.0)
+
+
+class ReservationRecord(BaseModel):
+    reservation_id: str
+    agent_id: str
+    label: str
+    color: str = "#38BDF8"
+    area: ReservationArea | None = None
+    task_key: str | None = None
+    strict: bool = False
+    ttl_s: float = 120.0
+    created_ts_ms: int
+    expires_ts_ms: int
+
+
+class ReservationConflict(BaseModel):
+    reservation_id: str
+    agent_id: str
+    label: str
+    strict: bool = False
+    reason: Literal["area_overlap", "task_key", "both"]
+    task_key: str | None = None
+    area: ReservationArea | None = None
+
+
+class ReservationResponse(BaseModel):
+    reservation: ReservationRecord
+    conflicts: list[ReservationConflict] = Field(default_factory=list)
+
+
 class TelemetrySnapshot(BaseModel):
     tick: int = 0
     ups: float = 60.0
     overlay_enabled: bool = True
     agents: EmptyDictAsList[AgentSummary] = Field(default_factory=list)
     landmarks: EmptyDictAsList[Landmark] = Field(default_factory=list)
+    reservations: EmptyDictAsList[ReservationRecord] = Field(default_factory=list)
     production: ProductionStats = Field(default_factory=ProductionStats)
     power: PowerStats = Field(default_factory=PowerStats)
     research: ResearchStats = Field(default_factory=ResearchStats)
@@ -138,6 +208,7 @@ EventKind = Literal[
     "control",
     "error",
     "map_landmark",
+    "reservation",
 ]
 
 

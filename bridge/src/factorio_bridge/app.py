@@ -22,6 +22,10 @@ from factorio_bridge.models import (
     ErrorDetail,
     HealthStatus,
     OverlayRequest,
+    ReservationRecord,
+    ReservationRenewRequest,
+    ReservationRequest,
+    ReservationResponse,
     RunEventsPage,
     RunIndex,
     RunSummary,
@@ -165,6 +169,26 @@ def create_app(
     @app.post("/api/overlay")
     async def post_overlay(req: OverlayRequest) -> dict[str, Any]:
         return await active_broker.set_overlay_enabled(req.enabled)
+
+    @app.get("/api/reservations", response_model=list[ReservationRecord])
+    async def get_reservations(agent_id: str | None = Query(default=None)) -> list[ReservationRecord]:
+        return await active_broker.list_reservations(agent_id=agent_id)
+
+    @app.post("/api/reservations", response_model=ReservationResponse, status_code=201)
+    async def post_reservation(req: ReservationRequest) -> ReservationResponse:
+        return await active_broker.create_reservation(req)
+
+    @app.post("/api/reservations/{reservation_id}/renew", response_model=ReservationRecord)
+    async def post_reservation_renew(
+        reservation_id: str,
+        req: ReservationRenewRequest | None = None,
+    ) -> ReservationRecord:
+        ttl_s = req.ttl_s if req is not None else None
+        return await active_broker.renew_reservation(reservation_id, ttl_s=ttl_s)
+
+    @app.delete("/api/reservations/{reservation_id}")
+    async def delete_reservation(reservation_id: str) -> dict[str, Any]:
+        return await active_broker.release_reservation(reservation_id)
 
     @app.get("/api/runs", response_model=list[RunSummary])
     async def get_runs() -> list[RunSummary]:

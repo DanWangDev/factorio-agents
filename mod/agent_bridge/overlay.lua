@@ -378,6 +378,136 @@ function M.sync_agent_overlay(agent, stagger_slot)
   end
 end
 
+function M.clear_zone_overlays()
+  local objs = storage.zone_overlays
+  if type(objs) == "table" then
+    for _, obj in ipairs(objs) do
+      destroy_render_obj(obj)
+    end
+  end
+  storage.zone_overlays = {}
+end
+
+function M.redraw_zone_overlays()
+  M.clear_zone_overlays()
+  if storage.overlay_enabled ~= true then
+    return {
+      rendered = 0,
+      overlay_enabled = false,
+    }
+  end
+
+  local zones = storage.active_zones
+  if type(zones) ~= "table" or #zones == 0 then
+    return {
+      rendered = 0,
+      overlay_enabled = true,
+    }
+  end
+
+  local surface = game.surfaces["nauvis"] or game.surfaces[1]
+  if not surface then
+    return {
+      rendered = 0,
+      overlay_enabled = true,
+    }
+  end
+
+  local handles = {}
+  local rendered = 0
+  for _, zone in ipairs(zones) do
+    if type(zone) == "table" and type(zone.area) == "table" then
+      local lt = zone.area.left_top
+      local rb = zone.area.right_bottom
+      if type(lt) == "table" and type(rb) == "table" then
+        local lx = tonumber(lt.x)
+        local ly = tonumber(lt.y)
+        local rx = tonumber(rb.x)
+        local ry = tonumber(rb.y)
+        if lx and ly and rx and ry then
+          if lx > rx then
+            lx, rx = rx, lx
+          end
+          if ly > ry then
+            ly, ry = ry, ly
+          end
+          local agent_id = tostring(zone.agent_id or "agent")
+          local label = tostring(zone.label or "zone")
+          local hex = zone.color
+          if (type(hex) ~= "string" or hex == "") and storage.agents and storage.agents[agent_id] then
+            hex = storage.agents[agent_id].color
+          end
+          local base = M.hex_to_color(hex)
+          local fill_color = { r = base.r, g = base.g, b = base.b, a = 0.10 }
+          local border_color = { r = base.r, g = base.g, b = base.b, a = 0.85 }
+
+          handles[#handles + 1] = rendering.draw_rectangle({
+            filled = true,
+            color = fill_color,
+            left_top = { x = lx, y = ly },
+            right_bottom = { x = rx, y = ry },
+            surface = surface,
+            visible = true,
+          })
+          handles[#handles + 1] = rendering.draw_rectangle({
+            filled = false,
+            width = 2,
+            color = border_color,
+            left_top = { x = lx, y = ly },
+            right_bottom = { x = rx, y = ry },
+            surface = surface,
+            visible = true,
+          })
+          handles[#handles + 1] = rendering.draw_text({
+            text = agent_id .. ": " .. label,
+            surface = surface,
+            target = { x = lx + 0.25, y = ly + 0.25 },
+            color = border_color,
+            scale = 0.9,
+            alignment = "left",
+            scale_with_zoom = false,
+            visible = true,
+          })
+          rendered = rendered + 1
+        end
+      end
+    end
+  end
+
+  storage.zone_overlays = handles
+  return {
+    rendered = rendered,
+    overlay_enabled = true,
+  }
+end
+
+function M.sync_zone_overlays(zones)
+  local stored = {}
+  if type(zones) == "table" then
+    for _, zone in ipairs(zones) do
+      if type(zone) == "table" and type(zone.area) == "table" then
+        local lt = zone.area.left_top
+        local rb = zone.area.right_bottom
+        if type(lt) == "table" and type(rb) == "table" then
+          stored[#stored + 1] = {
+            reservation_id = zone.reservation_id,
+            agent_id = tostring(zone.agent_id or "agent"),
+            label = tostring(zone.label or "zone"),
+            color = zone.color,
+            strict = zone.strict == true,
+            area = {
+              left_top = { x = tonumber(lt.x) or 0, y = tonumber(lt.y) or 0 },
+              right_bottom = { x = tonumber(rb.x) or 0, y = tonumber(rb.y) or 0 },
+            },
+          }
+        end
+      end
+    end
+  end
+  storage.active_zones = stored
+  return M.redraw_zone_overlays()
+end
+
 function M.sync_all_overlays()
   local slots = compute_stagger_slots()
   for _, agent_id in ipairs(sorted_agent_ids()) do
@@ -418,6 +548,7 @@ function M.check_all_overlays()
     overlay_enabled = storage.overlay_enabled == true,
     all_valid = all_valid,
     agent_count = #report,
+    zone_overlay_count = #(storage.zone_overlays or {}),
     agents = report,
   }
 end
@@ -720,6 +851,7 @@ function M.handle_gui_click(event)
   if name == "agent_bridge_overlay_toggle" then
     storage.overlay_enabled = not (storage.overlay_enabled == true)
     M.sync_all_overlays()
+    M.redraw_zone_overlays()
     M.refresh_all_guis()
     return
   end

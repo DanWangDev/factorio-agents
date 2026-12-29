@@ -19,6 +19,7 @@ ActionCategory = Literal[
     "factory",
     "task",
     "inspection",
+    "coordination",
 ]
 
 VALID_DIRECTIONS: tuple[str, ...] = ("north", "east", "south", "west")
@@ -243,6 +244,39 @@ class GetTechnologiesParams(ActionParams):
     search: str | None = Field(default=None, min_length=1, description="Case-insensitive substring filter.")
     limit: int = Field(default=20, ge=1, le=30, description="Max technologies to return (<= 30).")
     offset: int = Field(default=0, ge=0, description="Pagination offset.")
+
+
+# --- Multi-Agent Coordination ---
+
+
+class SayParams(ActionParams):
+    message: str = Field(
+        min_length=1,
+        max_length=200,
+        description="In-game chat broadcast message printed via game.print (<= 200 chars).",
+    )
+
+
+class AddChartTagParams(ActionParams):
+    x: float = Field(description="World X coordinate for the map chart tag.")
+    y: float = Field(description="World Y coordinate for the map chart tag.")
+    text: str = Field(
+        default="",
+        max_length=80,
+        description="Chart tag text label (<= 80 chars).",
+    )
+    icon: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="Optional Factorio item, fluid, or virtual signal name (e.g. 'iron-plate', 'copper-ore').",
+    )
+
+    @model_validator(mode="after")
+    def _require_text_or_icon(self) -> AddChartTagParams:
+        if not self.text.strip() and not self.icon:
+            raise ValueError("Provide non-empty 'text' or a valid 'icon' (or both).")
+        return self
 
 
 # --- Typed Inspection & Task Response Models (EmptyDictAsList coercion) ---
@@ -487,6 +521,18 @@ _SPECS: tuple[ActionSpec, ...] = (
         category="inspection",
         params_model=GetTechnologiesParams,
         response_model=GetTechnologiesResult,
+    ),
+    ActionSpec(
+        name="say",
+        description="Broadcast a color-coded in-game chat message from this agent (<= 200 chars).",
+        category="coordination",
+        params_model=SayParams,
+    ),
+    ActionSpec(
+        name="add_chart_tag",
+        description="Place a labeled map chart tag with optional item, fluid, or virtual signal icon.",
+        category="coordination",
+        params_model=AddChartTagParams,
     ),
 )
 

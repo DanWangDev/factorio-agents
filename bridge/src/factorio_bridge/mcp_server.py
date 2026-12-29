@@ -63,6 +63,10 @@ FACTORIO_GUIDE_MARKDOWN = """# Factorio 2.1 Agent Gameplay Guide
 - Use `mine_nearest` only for natural entities (`resource`, `tree`, rocks). Use `pick_up_entity` to deconstruct placed buildings.
 - Multi-tick actions (`move_to`, `mine_nearest`, `craft_item`, `wait_ticks`) default to `await_completion=true`. Long tasks return a non-error progress snapshot when `timeout_s` elapses; monitor with `get_task_status` or abort with `cancel_task`.
 
+## Multi-Agent Coordination
+- Claim a work zone or `task_key` with `reserve_zone` (default 120 s TTL; set `strict=true` to reject overlapping claims with `RESERVATION_CONFLICT`), inspect active claims via `list_reservations`, and free them via `release_reservation`.
+- Broadcast short updates in game chat with `say(message=...)` and place shared map markers with `add_chart_tag(x=..., y=..., text=..., icon=...)`.
+
 ## Directives & Error Recovery
 - Check `pending_directives` returned in `get_agent_state`, `get_pending_directives`, and every action reply.
 - After handling an operator instruction, call `acknowledge_directive(directive_id=..., status="acknowledged", note=...)`.
@@ -139,6 +143,12 @@ def generate_default_thought(action: str, params: dict[str, Any]) -> str:
     if action == "get_technologies":
         search = params.get("search") or "technologies"
         return _clip_thought(f"Listing {search}")
+    if action == "say":
+        msg = params.get("message") or "chat"
+        return _clip_thought(f"Saying: {msg}")
+    if action == "add_chart_tag":
+        label = params.get("text") or params.get("icon") or "marker"
+        return _clip_thought(f"Tagging map: {label}")
     return _clip_thought(action.replace("_", " ").capitalize())
 
 
@@ -723,7 +733,97 @@ def create_mcp_server(
         except FactorioApiError as exc:
             return format_mcp_response(exc.to_response_dict())
 
-    # --- Registry-Driven Gameplay Action Tools (all 19 actions from ACTION_REGISTRY) ---
+    @mcp.tool(
+        name="reserve_zone",
+        description=(
+            "Claim a spatial build zone and/or task_key for multi-agent coordination (default 120s TTL). "
+            "Returns advisory conflict warnings by default, or RESERVATION_CONFLICT when strict=true."
+        ),
+    )
+    async def reserve_zone(
+        label: Annotated[str, Field(description="Short human-readable zone/task label (<= 48 chars).")] = "zone",
+        left_top_x: Annotated[float | None, Field(description="Zone bounding box left_top X coordinate.")] = None,
+        left_top_y: Annotated[float | None, Field(description="Zone bounding box left_top Y coordinate.")] = None,
+        right_bottom_x: Annotated[float | None, Field(description="Zone bounding box right_bottom X coordinate.")] = None,
+        right_bottom_y: Annotated[float | None, Field(description="Zone bounding box right_bottom Y coordinate.")] = None,
+        task_key: Annotated[str | None, Field(description="Optional logical task key to claim (<= 64 chars).")] = None,
+        strict: Annotated[
+            bool,
+            Field(description="Reject overlapping claims with RESERVATION_CONFLICT when true."),
+        ] = False,
+        ttl_s: Annotated[
+            float,
+            Field(description="Reservation heartbeat TTL in seconds (10..600, default 120)."),
+        ] = 120.0,
+        agent_id: Annotated[
+            str | None,
+            Field(description="Target agent_id (defaults to session-bound agent)."),
+        ] = None,
+    ) -> str:
+        try:
+            target = session.resolve_agent_id(agent_id)
+            coords = (left_top_x, left_top_y, right_bottom_x, right_bottom_y)
+            area: dict[str, Any] | None = None
+            if any(c is not None for c in coords):
+                if not all(c is not None for c in coords):
+                    raise FactorioApiError(
+                        status_code=400,
+                        code="INVALID_PARAMS",
+                        message="All four area coordinates (left_top_x, left_top_y, right_bottom_x, right_bottom_y) must be provided together.",
+                        hint="Provide all four area coordinates or omit them and pass task_key.",
+                    )
+                area = {
+                    "left_top": {"x": float(left_top_x), "y": float(left_top_y)},  # type: ignore[arg-type]
+                    "right_bottom": {"x": float(right_bottom_x), "y": float(right_bottom_y)},  # type: ignore[arg-type]
+                }
+            res = await pool.get().create_reservation(
+                target,
+                label=label,
+                area=area,
+                task_key=task_key,
+                strict=strict,
+                ttl_s=ttl_s,
+            )
+            return format_mcp_response({"ok": True, **res})
+        except FactorioApiError as exc:
+            return format_mcp_response(exc.to_response_dict())
+
+    @mcp.tool(
+        name="list_reservations",
+        description="List active multi-agent zone and task reservations (optionally filtered by agent_id).",
+    )
+    async def list_reservations(
+        agent_id: Annotated[
+            str | None,
+            Field(description="Optional agent_id filter; omit to list all active reservations."),
+        ] = None,
+    ) -> str:
+        try:
+            validated_agent = (
+                _validate_identifier(agent_id, field_name="agent_id")
+                if agent_id is not None
+                else None
+            )
+            records = await pool.get().list_reservations(agent_id=validated_agent)
+            return format_mcp_response({"ok": True, "reservations": records})
+        except FactorioApiError as exc:
+            return format_mcp_response(exc.to_response_dict())
+
+    @mcp.tool(
+        name="release_reservation",
+        description="Release an active zone or task reservation by reservation_id.",
+    )
+    async def release_reservation(
+        reservation_id: Annotated[str, Field(description="Reservation ID returned by reserve_zone or list_reservations.")],
+    ) -> str:
+        try:
+            validated_id = _validate_identifier(reservation_id, field_name="reservation_id")
+            res = await pool.get().release_reservation(validated_id)
+            return format_mcp_response({"ok": True, **res})
+        except FactorioApiError as exc:
+            return format_mcp_response(exc.to_response_dict())
+
+    # --- Registry-Driven Gameplay Action Tools (all 21 actions from ACTION_REGISTRY) ---
 
     for spec in ACTION_REGISTRY.values():
         handler = _make_action_tool_handler(spec, session, pool)
