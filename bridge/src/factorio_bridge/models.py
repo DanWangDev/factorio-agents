@@ -219,6 +219,7 @@ class SpawnAgentRequest(BaseModel):
         pattern=r"^[A-Za-z0-9_-]+$",
     )
     role: str = Field(default="engineer", min_length=1, max_length=24)
+    color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     starter_kit: Literal["freeplay", "empty"] = "freeplay"
     position: Position | None = None
     force: str = "player"

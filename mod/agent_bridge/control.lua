@@ -316,7 +316,12 @@ local function handle_spawn_agent(req)
     )
   end
 
-  local color = pick_agent_color()
+  local color = nil
+  if type(params.color) == "string" and params.color:match("^#%x%x%x%x%x%x$") then
+    color = params.color:upper()
+  else
+    color = pick_agent_color()
+  end
   entity.color = overlay.hex_to_color(color)
 
   if starter_kit == "freeplay" then

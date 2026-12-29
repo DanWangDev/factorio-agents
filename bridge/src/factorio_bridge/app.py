@@ -26,6 +26,7 @@ from factorio_bridge.models import (
     RunIndex,
     RunSummary,
     SpawnAgentRequest,
+    TelemetrySnapshot,
 )
 from factorio_bridge.rcon_client import PriorityRconClient, load_rcon_config, parse_env_file
 
@@ -93,6 +94,10 @@ def create_app(
     async def get_health() -> HealthStatus:
         return active_broker.get_health()
 
+    @app.get("/api/telemetry", response_model=TelemetrySnapshot)
+    async def get_telemetry(fresh: bool = Query(default=False)) -> TelemetrySnapshot:
+        return await active_broker.get_telemetry(fresh=fresh)
+
     @app.post("/api/reset")
     async def post_reset() -> dict[str, Any]:
         return await active_broker.reset()
@@ -107,6 +112,7 @@ def create_app(
             req.agent_id,
             parent_agent_id=req.parent_agent_id,
             role=req.role,
+            color=req.color,
             starter_kit=req.starter_kit,
             position=req.position,
             force=req.force,
