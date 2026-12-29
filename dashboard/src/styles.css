@@ -616,6 +616,10 @@ button.btn-active {
   background: var(--status-active);
 }
 
+.scrubber-marker-tick.kind-reservation {
+  background: #2dd4bf;
+}
+
 .scrubber-marker-tick.kind-other {
   background: var(--status-event);
 }
@@ -1131,13 +1135,58 @@ button.btn-active {
   font-size: 12px;
 }
 
+.comparison-panel,
 .comparison-placeholder {
   flex: 1;
-  padding: 12px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
   overflow-y: auto;
+  min-height: 0;
+}
+
+.team-rollup-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.team-rollup-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  text-align: left;
+}
+
+.team-rollup-card.is-selected {
+  border-color: var(--accent-amber);
+  background: var(--accent-amber-soft);
+}
+
+.team-rollup-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.team-rollup-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.comparison-table-wrap {
+  overflow-x: auto;
+  flex: 1;
+  min-height: 0;
 }
 
 .comparison-table {
@@ -1151,6 +1200,7 @@ button.btn-active {
   padding: 4px 8px;
   border-bottom: 1px solid var(--border-subtle);
   text-align: left;
+  white-space: nowrap;
 }
 
 .comparison-table th {
@@ -1159,8 +1209,75 @@ button.btn-active {
   text-transform: uppercase;
 }
 
+.sort-header-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.sort-header-btn.is-active,
+.sort-header-btn:hover {
+  color: var(--text-primary);
+  background: transparent;
+}
+
+.comparison-agent-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.comparison-zone-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.badge-strict {
+  border-color: rgba(232, 155, 45, 0.55);
+  background: var(--accent-amber-soft);
+  color: #ffd38a;
+}
+
+.metric-bar-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 68px;
+}
+
+.metric-bar-value {
+  min-width: 24px;
+  text-align: right;
+}
+
+.metric-bar-track {
+  flex: 1;
+  height: 6px;
+  min-width: 36px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.metric-bar-fill {
+  height: 100%;
+  border-radius: 2px;
+  transition: width 0.2s ease;
+}
+
 .comparison-table tr.is-selected td {
   background: var(--accent-amber-soft);
+}
+
+.comparison-table tbody tr:focus-visible {
+  outline: 2px solid var(--accent-amber);
+  outline-offset: -2px;
 }
 
 .chevron-btn {

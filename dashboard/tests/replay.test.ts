@@ -4,6 +4,7 @@ import { performance } from "node:perf_hooks";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import { AgentComparison, computeTeamRollups } from "../src/components/AgentComparison";
 import { AgentRoster } from "../src/components/AgentRoster";
 import { ControlBar } from "../src/components/ControlBar";
 import { TelemetryCharts } from "../src/components/TelemetryCharts";
@@ -669,5 +670,214 @@ describe("PR-5 replay engine, hierarchy, health, and isolation", () => {
     expect(filteredHtml).toContain(`stroke="${OKABE_ITO_PALETTE[1]}"`);
     expect(filteredHtml).not.toContain(`stroke="${OKABE_ITO_PALETTE[0]}"`);
     expect(filteredHtml).toContain(`background-color:${OKABE_ITO_PALETTE[1]}`);
+  });
+
+  it("reconstructs active zone reservations across telemetry and reservation events and renders AgentComparison rollups", () => {
+    const baseTs = 1735400100000;
+    const events: EventEnvelope[] = [
+      {
+        seq: 1,
+        ts_ms: baseTs,
+        tick: 100,
+        kind: "telemetry",
+        agent_id: null,
+        parent_agent_id: null,
+        payload: {
+          tick: 100,
+          ups: 60,
+          overlay_enabled: true,
+          agents: [
+            {
+              id: "eng-1",
+              parent_agent_id: null,
+              role: "coordinator",
+              color: "#38BDF8",
+              position: { x: 10, y: -4 },
+              health: 250,
+              max_health: 250,
+              paused: false,
+              active_task: { kind: "mining", task_id: null, target: null, started_tick: 0, eta_tick: null },
+              path_waypoints: [],
+              thought_summary: "Iron smelting",
+              inventory: {},
+              crafting_queue: [],
+              stats: { mined: 12, crafted: 2, placed: 3 },
+              owned_entities: 3,
+              unacknowledged_directives: 0,
+            },
+            {
+              id: "eng-1-scout",
+              parent_agent_id: "eng-1",
+              role: "scout",
+              color: "#FACC15",
+              position: { x: 16, y: -8 },
+              health: 250,
+              max_health: 250,
+              paused: false,
+              active_task: { kind: "walking", task_id: null, target: null, started_tick: 0, eta_tick: null },
+              path_waypoints: [],
+              thought_summary: "Scouting",
+              inventory: {},
+              crafting_queue: [],
+              stats: { mined: 4, crafted: 1, placed: 1 },
+              owned_entities: 1,
+              unacknowledged_directives: 0,
+            },
+            {
+              id: "eng-2",
+              parent_agent_id: null,
+              role: "engineer",
+              color: "#F472B6",
+              position: { x: -12, y: 8 },
+              health: 250,
+              max_health: 250,
+              paused: false,
+              active_task: { kind: "idle", task_id: null, target: null, started_tick: 0, eta_tick: null },
+              path_waypoints: [],
+              thought_summary: "Copper smelting",
+              inventory: {},
+              crafting_queue: [],
+              stats: { mined: 8, crafted: 0, placed: 2 },
+              owned_entities: 2,
+              unacknowledged_directives: 0,
+            },
+          ],
+          landmarks: [],
+          reservations: [],
+          production: {
+            items_produced_total: {},
+            items_consumed_total: {},
+            items_produced_per_min: {},
+            items_consumed_per_min: {},
+          },
+          power: {
+            network_count: 0,
+            production_watts: 0,
+            consumption_watts: 0,
+            produced_joules: 0,
+            consumed_joules: 0,
+            accumulator_joules: 0,
+            networks: [],
+          },
+          research: { current_research: null, research_progress: 0 },
+        },
+      },
+      {
+        seq: 2,
+        ts_ms: baseTs + 200,
+        tick: 112,
+        kind: "reservation",
+        agent_id: "eng-1",
+        parent_agent_id: null,
+        payload: {
+          action: "created",
+          reservation_id: "res-iron01",
+          reservation: {
+            reservation_id: "res-iron01",
+            agent_id: "eng-1",
+            label: "Iron Smelting",
+            color: "#38BDF8",
+            area: { left_top: { x: 4, y: -12 }, right_bottom: { x: 18, y: 2 } },
+            task_key: "smelt-iron",
+            strict: true,
+            ttl_s: 120,
+            created_ts_ms: baseTs + 200,
+            expires_ts_ms: baseTs + 120200,
+          },
+        },
+      },
+      {
+        seq: 3,
+        ts_ms: baseTs + 400,
+        tick: 124,
+        kind: "agent_action",
+        agent_id: "eng-1",
+        parent_agent_id: null,
+        payload: { action: "say", data: { spoken: true } },
+      },
+      {
+        seq: 4,
+        ts_ms: baseTs + 500,
+        tick: 130,
+        kind: "error",
+        agent_id: "eng-2",
+        parent_agent_id: null,
+        payload: { code: "COLLISION", message: "Tile occupied" },
+      },
+      {
+        seq: 5,
+        ts_ms: baseTs + 700,
+        tick: 142,
+        kind: "reservation",
+        agent_id: "eng-1",
+        parent_agent_id: null,
+        payload: {
+          action: "released",
+          reservation_id: "res-iron01",
+        },
+      },
+    ];
+
+    const timeline = buildReplayTimeline(events);
+    expect(describeEvent(events[1])).toBe("zone created: Iron Smelting");
+
+    // At seq 4: reservation res-iron01 is active and eng-2 has 1 error (100% error rate)
+    const midState = reconstructStateAtSeq(timeline, 4);
+    expect(midState.reservations).toHaveLength(1);
+    expect(midState.reservations[0].reservation_id).toBe("res-iron01");
+    expect(midState.reservations[0].strict).toBe(true);
+    expect(midState.activityByAgent["eng-1"]?.actionCount).toBe(1);
+    expect(midState.activityByAgent["eng-1"]?.errorCount).toBe(0);
+    expect(midState.activityByAgent["eng-2"]?.errorCount).toBe(1);
+    expect(midState.activityByAgent["eng-2"]?.errorRate).toBe(1);
+
+    // At seq 5: reservation res-iron01 was released
+    const endState = reconstructStateAtSeq(timeline, 5);
+    expect(endState.reservations).toHaveLength(0);
+
+    // Coordinator -> Sub-Agent team rollup sums eng-1 + eng-1-scout accurately
+    const agents = midState.snapshot!.agents;
+    const rollups = computeTeamRollups(midState.agentTree, midState.reservations, midState.activityByAgent);
+    expect(rollups).toHaveLength(1);
+    expect(rollups[0].coordinator.id).toBe("eng-1");
+    expect(rollups[0].memberCount).toBe(2);
+    expect(rollups[0].mined).toBe(16);
+    expect(rollups[0].crafted).toBe(3);
+    expect(rollups[0].placed).toBe(4);
+    expect(rollups[0].ownedEntities).toBe(4);
+    expect(rollups[0].activeReservations).toBe(1);
+
+    // Render AgentComparison directly and via TelemetryCharts Tab 2
+    const compHtml = renderToStaticMarkup(
+      createElement(AgentComparison, {
+        agents,
+        agentTree: midState.agentTree,
+        reservations: midState.reservations,
+        activityByAgent: midState.activityByAgent,
+        selectedAgentId: "eng-1",
+        onSelectAgent: () => {},
+      }),
+    );
+    expect(compHtml).toContain("Team (2: +1 sub)");
+    expect(compHtml).toContain("Owned: 4");
+    expect(compHtml).toContain("eng-1-scout");
+    expect(compHtml).toContain("LOCK");
+    expect(compHtml).toContain("1 (100%)");
+
+    const tabHtml = renderToStaticMarkup(
+      createElement(TelemetryCharts, {
+        series: [],
+        power: null,
+        agents,
+        agentTree: midState.agentTree,
+        reservations: midState.reservations,
+        activityByAgent: midState.activityByAgent,
+        selectedAgentId: "eng-1",
+        onSelectAgent: () => {},
+        initialTab: "comparison",
+      }),
+    );
+    expect(tabHtml).toContain("Team (2: +1 sub)");
+    expect(tabHtml).toContain("Owned");
   });
 });

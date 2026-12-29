@@ -83,7 +83,27 @@ local function serialize_active_task(task)
   }
 end
 
-function M.serialize_agent(agent, include_details)
+local function count_owned_entities_by_agent()
+  local counts = {}
+  for _, owner_id in pairs(storage.entity_owners or {}) do
+    if type(owner_id) == "string" and owner_id ~= "" then
+      counts[owner_id] = (counts[owner_id] or 0) + 1
+    end
+  end
+  return counts
+end
+
+local function count_owned_for_agent(agent_id)
+  local count = 0
+  for _, owner_id in pairs(storage.entity_owners or {}) do
+    if owner_id == agent_id then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+function M.serialize_agent(agent, include_details, owned_counts)
   local entity = agent.entity
   local valid = entity ~= nil and entity.valid
   local pos = { x = 0, y = 0 }
@@ -111,6 +131,8 @@ function M.serialize_agent(agent, include_details)
     end
   end
 
+  local owned = owned_counts ~= nil and (owned_counts[agent.agent_id] or 0) or count_owned_for_agent(agent.agent_id)
+
   local record = {
     id = agent.agent_id,
     parent_agent_id = agent.parent_agent_id,
@@ -124,6 +146,7 @@ function M.serialize_agent(agent, include_details)
     active_task = serialize_active_task(agent.active_task),
     path_waypoints = waypoints,
     thought_summary = active_thought_for(agent),
+    owned_entities = owned,
     stats = {
       mined = (agent.stats and agent.stats.mined) or 0,
       crafted = (agent.stats and agent.stats.crafted) or 0,
@@ -311,11 +334,12 @@ local function collect_research(force)
 end
 
 function M.collect()
+  local owned_counts = count_owned_entities_by_agent()
   local agents = {}
   for _, agent_id in ipairs(sorted_agent_ids()) do
     local agent = storage.agents[agent_id]
     if agent and agent.entity and agent.entity.valid then
-      agents[#agents + 1] = M.serialize_agent(agent, true)
+      agents[#agents + 1] = M.serialize_agent(agent, true, owned_counts)
     end
   end
 

@@ -1,0 +1,149 @@
+# Run Single and Multi-Agent Factorio Games
+
+This tutorial walks from a fresh `git clone` to watching multiple fair-play AI agents smelt iron and copper concurrently in Factorio `2.1.28`, inspecting live overlays and zone reservations in the browser dashboard and desktop Factorio client, and replaying recorded runs offline.
+
+## Prerequisites
+
+- **Docker Engine or Docker Desktop** with Compose v2
+- **Python 3.11–3.14**
+- **Node.js 20+** (for the browser observability dashboard)
+- *(Optional)* Desktop **Factorio `2.1.28`** client with **Space Age disabled** to spectate live at 60 FPS over LAN
+
+---
+
+## Step 1: Clone and install dependencies
+
+```sh
+git clone <your-repo-url> factorio
+cd factorio
+python -m pip install -e ./bridge
+npm --prefix dashboard install
+```
+
+Create your local `.env` from `.env.example` (or let `scripts/dev.py` create it automatically on first boot):
+
+```sh
+cp .env.example .env
+```
+
+Default `.env` values pin `FACTORIO_VERSION=2.1.28`, `DLC_SPACE_AGE=false`, localhost-only RCON (`127.0.0.1:27025`), FastAPI bridge port `8000`, and dashboard origin `http://localhost:5173`.
+
+---
+
+## Step 2: Launch the full local stack in one command
+
+Start the Docker Factorio `2.1.28` server, the single-writer FastAPI bridge broker (`:8000`), and the Vite observability dashboard (`:5173`) together:
+
+```sh
+python scripts/dev.py stack
+```
+
+When ready, the terminal prints every endpoint:
+
+- **Observability Dashboard:** `http://127.0.0.1:5173`
+- **FastAPI Bridge & Swagger Docs:** `http://127.0.0.1:8000/docs`
+- **Factorio LAN Spectator:** `127.0.0.1:34197` (UDP)
+- **Factorio RCON:** `127.0.0.1:27025` (localhost only)
+
+> Press `Ctrl+C` in the `dev.py stack` terminal to stop the bridge and dashboard cleanly. The Factorio container continues running until you run `python scripts/dev.py down`.
+>
+> To check server health, active mods, `/agent_rpc`, and tick rate at any time, run `python scripts/dev.py doctor` in another terminal.
+
+---
+
+## Step 3: Open the Dashboard and (optional) Desktop Spectator
+
+### Browser Observability Dashboard
+
+Open [http://127.0.0.1:5173](http://127.0.0.1:5173) in your browser:
+
+- **Top Command Bar:** `LIVE` / `REPLAY` mode switcher, 4-state connection badge, live Tick / UPS / Research readout, `Pause All`, and the world-space `Overlay` toggle.
+- **2D Factory Map:** Y-down chunk grid (`32x32`), wheel-zoom-to-cursor, drag-pan, 60-step agent trails, parent-to-subagent delegation lines, landmarks, and colored **zone reservation rectangles**.
+- **Analytics Dock:** Switch between **Telemetry** (Top-5 items/min production/consumption + electric grid load) and **Agent Comparison** (per-agent `mined`, `crafted`, `placed`, server-attributed `owned_entities`, error rate, active zones, and Coordinator → Sub-Agent team rollups).
+- **Agent Roster:** Expandable Agent → Sub-Agent cards with per-agent `Pause` / `Resume`, inventory, recent events, and operator directives (`Send` or `Send & Pause`).
+
+### Desktop Factorio 2.1.28 LAN Spectator (Optional)
+
+1. Launch Factorio `2.1.28` and disable Space Age under **Mods** so only `base` is enabled (see [docs/setup-server.md](setup-server.md)).
+2. Go to **Multiplayer → Connect to address** and enter `127.0.0.1:34197`.
+3. Click the **Agents: N** button in the top-left corner to open the native `LuaGui` spectator sidebar, pin any bot to the `256x192` PiP camera, or click **Follow** to lock remote view onto a bot.
+
+---
+
+## Step 4: Run your first single-agent bot
+
+In a second terminal (while `dev.py stack` is running), run the minimal synchronous Python SDK example:
+
+```sh
+python examples/hello_bot.py
+```
+
+`hello_bot.py` spawns `hello-1` (`starter_kit="freeplay"`), scans for `iron-ore`, walks to the nearest tile along a dashed `request_path` line, and mines 5 iron ore over real mining time. Watch `hello-1` move simultaneously on the browser map and in the Factorio window.
+
+---
+
+## Step 5: Connect an LLM client via MCP
+
+`factorio-mcp` wraps the FastAPI broker over HTTP (never opening a competing RCON socket) and exposes all 21 `ACTION_REGISTRY` actions, `reserve_zone` / `list_reservations` / `release_reservation`, directives, and the `factorio://guide` resource.
+
+Copy-paste the snippet for **Claude Desktop**, **Cursor**, **Gemini CLI**, or **Streamable HTTP** from [docs/mcp-usage.md](mcp-usage.md). For example, in Claude Desktop (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "factorio": {
+      "command": "python",
+      "args": ["-m", "factorio_bridge.mcp_server", "--transport", "stdio"],
+      "env": {
+        "PYTHONPATH": "/ABS/PATH/TO/factorio/bridge/src",
+        "FACTORIO_BROKER_URL": "http://127.0.0.1:8000"
+      }
+    }
+  }
+}
+```
+
+Prompt your LLM: *"Read `factorio://guide`, spawn as `eng-1`, reserve a zone around the nearest iron patch, announce it with `say`, place a chart tag, and start smelting iron plates."*
+
+---
+
+## Step 6: Run coordinated multi-agent smelting (Iron + Copper)
+
+Multiple agents can bootstrap symmetrically on one server (`starter_kit="freeplay"` gives each engineer a starting burner mining drill and stone furnace) while coordinating work areas with **zone reservations**, **in-game chat (`say`)**, and **map chart tags (`add_chart_tag`)**.
+
+To run the full concurrent multi-agent scenario (resets the world to deterministic `seed: 424242`, spawns coordinator `eng-1`, child scout `eng-1-scout`, and engineer `eng-2`, reserves non-overlapping strict iron and copper smelting zones, smelts `>= 10 iron-plate` and `>= 10 copper-plate` concurrently, verifies per-agent `owned_entities` attribution, and measures UPS + RSS):
+
+```sh
+python scripts/verify_pr6_multiagent.py --perf-seconds 30
+```
+
+> If `python scripts/dev.py stack` is already running, pass `--bridge-url http://127.0.0.1:8000` so the verifier streams directly into your live dashboard session!
+
+### How zone reservations work
+
+- **Advisory vs. Strict locks:** `POST /api/reservations` (or MCP `reserve_zone`) checks axis-aligned bounding box overlaps and `task_key` collisions against other agents.
+  - With `strict: false` (default), overlapping claims succeed and return structured conflict warnings in `conflicts`.
+  - When either the incoming claim or an existing conflicting claim has `strict: true`, the broker rejects the overlap with HTTP `409 Conflict` (`RESERVATION_CONFLICT`).
+- **120-second heartbeat TTL:** Every reservation expires automatically after `ttl_s` (default `120 s`, configurable `10–600 s`) unless renewed via `POST /api/reservations/{reservation_id}/renew`. Reservations are also released automatically when an agent is despawned, dies, or `/api/reset` runs.
+- **Dual rendering:** Active spatial reservations appear as translucent colored boxes with corner labels (`agent_id: label`) in both Factorio (`LuaRendering`) and the browser dashboard's `LiveMapCanvas`.
+
+---
+
+## Step 7: Replay recorded runs offline
+
+Every broker session writes an atomic JSONL event log to `runs/<run_id>.jsonl` containing telemetry snapshots, actions, thoughts, control events, errors, landmarks, and zone reservation transitions.
+
+1. In the browser dashboard (`http://127.0.0.1:5173`), click **REPLAY** in the top bar (or pick any run from the run dropdown).
+2. The top bar switches to **READ-ONLY REPLAY** and locks all live mutation buttons (`Pause`, `Overlay`, directives).
+3. Use the scrubber, **Play / Pause** (`Space`), **1x / 2x / 5x / 10x** speed, **Prev / Next Event** (`ArrowLeft` / `ArrowRight`), and **Stride** (`1x / 5x / 10x` telemetry downsampling that keeps every discrete event) to inspect any moment of the run, including the **Agent Comparison** tab and historical zone rectangles.
+4. Click **LIVE** (or **Return to Live**) to resume live WebSocket streaming with automatic `after_seq` catch-up.
+
+Replay works even when the Docker Factorio container is stopped (`python scripts/dev.py down`) as long as the FastAPI bridge (`factorio-bridge`) is serving `/api/runs`.
+
+---
+
+## Next steps
+
+- Full REST, WebSocket, MCP tool, and error code catalog: [docs/reference.md](reference.md)
+- MCP client configuration details and optional LLM smoke test: [docs/mcp-usage.md](mcp-usage.md)
+- Headless server internals and desktop spectator troubleshooting: [docs/setup-server.md](setup-server.md)

@@ -73,35 +73,37 @@ flowchart TD
 
 ## Quickstart
 
-Prerequisites: Docker Engine or Docker Desktop with Compose v2, and Python 3.11 or newer.
+Prerequisites: Docker Engine or Docker Desktop with Compose v2, Python 3.11–3.14, and Node.js 20+.
 
-1. Start the headless Factorio `2.1.28` base-game server and wait for RCON readiness:
-
-```sh
-python scripts/dev.py up
-```
-
-2. Verify active mods (`base` only, zero DLC mods), tick advancement at 60 UPS, and RCON latency:
+1. Install the bridge package and dashboard dependencies:
 
 ```sh
-python scripts/probe_rcon.py
+python -m pip install -e "./bridge[dev]"
+npm --prefix dashboard install
 ```
 
-3. Run local diagnostics, reset the deterministic world save (`seed: 424242`), or run the zero-Docker unit test suite:
+2. Launch the full stack in one command (Docker Factorio `2.1.28`, FastAPI bridge on `:8000`, and Vite dashboard on `:5173`):
+
+```sh
+python scripts/dev.py stack
+```
+
+3. Open the observability dashboard at `http://127.0.0.1:5173`, join as an optional 60 FPS LAN spectator at `127.0.0.1:34197`, and run the minimal custom bot or connect an LLM via MCP:
+
+```sh
+python examples/hello_bot.py
+```
+
+4. Run diagnostics, reset the deterministic world save (`seed: 424242`), or run the zero-Docker unit test suites:
 
 ```sh
 python scripts/dev.py doctor
 python scripts/reset_world.py
-python scripts/dev.py test
-```
-
-You can also invoke pytest directly:
-
-```sh
 python -m pytest -m unit -v -W error
+npm --prefix dashboard test
 ```
 
-To join the running server from a desktop Factorio `2.1.28` client (with Space Age disabled), follow [docs/setup-server.md](docs/setup-server.md).
+Follow the complete step-by-step tutorial in [docs/run-agents.md](docs/run-agents.md) for multi-agent smelting, zone reservations, MCP setup ([docs/mcp-usage.md](docs/mcp-usage.md)), offline Replay mode, and desktop Factorio `2.1.28` spectating ([docs/setup-server.md](docs/setup-server.md)).
 
 ## Roadmap
 
@@ -113,8 +115,8 @@ Delivery is organized into six phased pull requests (`PR-1` through `PR-6`) trac
 | `PR-2` | Companion Lua mod core (`mod/agent_bridge/`), native `LuaRendering` and `LuaGui` overlay, FastAPI broker, WebSocket bus, JSONL `RunLogger`, paged replay API, sample fixture | `PR-1` | Complete |
 | `PR-3` | Hybrid fair-play character actions (`move_to`, tick-timed `mine_nearest`, `craft_item`, `place_entity`), wide map scans, single-source Pydantic action registry, smelting bot verifier | `PR-2` | Complete |
 | `PR-4` | Async and sync Python SDK (`sdk.py`), HTTP-only `FastMCP` server (`mcp_server.py`), `examples/hello_bot.py`, MCP client docs, optional real-LLM smoke runner | `PR-3` | Complete |
-| `PR-5` | TypeScript Vite browser observability dashboard (`dashboard/`), Factorio Industrial Dark layout, `LiveMapCanvas`, `TelemetryCharts`, `AgentRoster`, Live vs. Replay mode isolation | `PR-2` | In progress |
-| `PR-6` | Multi-agent coordination (`say`, chart tags, zone reservations with 120s TTL), per-agent comparison panel, 2-agent iron and copper verifier, full replay tutorial | `PR-4`, `PR-5` | Planned |
+| `PR-5` | TypeScript Vite browser observability dashboard (`dashboard/`), Factorio Industrial Dark layout, `LiveMapCanvas`, `TelemetryCharts`, `AgentRoster`, Live vs. Replay mode isolation | `PR-2` | Complete |
+| `PR-6` | Multi-agent coordination (`say`, chart tags, zone reservations with 120s TTL), per-agent comparison panel, 2-agent iron and copper verifier, full replay tutorial | `PR-4`, `PR-5` | Complete |
 
 ## Documentation and ADRs
 
@@ -122,6 +124,7 @@ Delivery is organized into six phased pull requests (`PR-1` through `PR-6`) trac
 
 | Document | Type | Description |
 | :--- | :--- | :--- |
+| [docs/run-agents.md](docs/run-agents.md) | Tutorial | End-to-end walkthrough: `dev.py stack`, dashboard, LAN spectator, `examples/hello_bot.py`, MCP, multi-agent zones, and Replay mode. |
 | [docs/setup-server.md](docs/setup-server.md) | How-to | Boot the Docker base-game server, probe RCON, reset the save, and join from desktop Factorio. |
 | [docs/mcp-usage.md](docs/mcp-usage.md) | How-to | Configure `factorio-mcp` for Claude Desktop, Cursor, Gemini CLI, and streamable HTTP, plus `factorio://guide`. |
 | [docs/reference.md](docs/reference.md) | Reference | REST API endpoints, `WS /ws/events` contract, MCP tool catalog, and structured error codes. |

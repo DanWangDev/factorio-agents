@@ -8,6 +8,7 @@ import dataclasses
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import time
@@ -434,6 +435,159 @@ def cmd_test(args: argparse.Namespace) -> int:
     return res.returncode
 
 
+def _wait_for_http_ok(url: str, *, timeout_s: float = 15.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as resp:
+                if 200 <= resp.status < 400:
+                    return True
+        except (urllib.error.URLError, TimeoutError, OSError):
+            pass
+        time.sleep(0.25)
+    return False
+
+
+def _terminate_process_tree(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3.0)
+
+
+def _merge_dashboard_origins(existing: str, dashboard_port: int) -> str:
+    """Merge configured CORS origins with localhost and 127.0.0.1 for dashboard_port."""
+    origins: list[str] = []
+    for item in existing.split(","):
+        cleaned = item.strip()
+        if cleaned and cleaned not in origins:
+            origins.append(cleaned)
+    for host in ("127.0.0.1", "localhost"):
+        origin = f"http://{host}:{dashboard_port}"
+        if origin not in origins:
+            origins.append(origin)
+    return ",".join(origins)
+
+
+def cmd_stack(args: argparse.Namespace) -> int:
+    """Start Docker Factorio server, FastAPI bridge, and Vite dashboard in one command."""
+    up_rc = cmd_up(args)
+    if up_rc != 0:
+        return up_rc
+
+    env_path = REPO_ROOT / ".env"
+    env_values = probe_rcon.parse_env_file(env_path)
+    rcon_config = probe_rcon.load_rcon_config(env_path)
+    bridge_port = args.bridge_port if args.bridge_port is not None else _resolve_bridge_port(env_path)
+    dashboard_port = int(args.dashboard_port)
+
+    bridge_env = os.environ.copy()
+    bridge_src = str(REPO_ROOT / "bridge" / "src")
+    existing_pp = bridge_env.get("PYTHONPATH", "")
+    bridge_env["PYTHONPATH"] = f"{bridge_src}{os.pathsep}{existing_pp}" if existing_pp else bridge_src
+    bridge_env["BRIDGE_PORT"] = str(bridge_port)
+    if not args.no_dashboard:
+        existing_origins = bridge_env.get("DASHBOARD_ORIGIN") or env_values.get("DASHBOARD_ORIGIN") or ""
+        bridge_env["DASHBOARD_ORIGIN"] = _merge_dashboard_origins(existing_origins, dashboard_port)
+
+    processes: list[tuple[str, subprocess.Popen[str]]] = []
+    try:
+        print(f"Starting FastAPI bridge on http://127.0.0.1:{bridge_port} ...")
+        bridge_proc = subprocess.Popen(
+            [sys.executable, "-m", "factorio_bridge.app"],
+            cwd=REPO_ROOT,
+            env=bridge_env,
+            text=True,
+        )
+        processes.append(("bridge", bridge_proc))
+
+        health_url = f"http://127.0.0.1:{bridge_port}/api/health"
+        if not _wait_for_http_ok(health_url, timeout_s=20.0):
+            print(f"error: FastAPI bridge did not become ready at {health_url}", file=sys.stderr)
+            return 1
+
+        if not args.no_dashboard:
+            npm_bin = shutil.which("npm.cmd") if os.name == "nt" else shutil.which("npm")
+            if npm_bin is None:
+                npm_bin = shutil.which("npm")
+            if npm_bin is None:
+                print(
+                    "error: npm not found on PATH; install Node.js or run with --no-dashboard",
+                    file=sys.stderr,
+                )
+                return 1
+            if not (REPO_ROOT / "dashboard" / "node_modules").is_dir():
+                print(
+                    "error: dashboard/node_modules missing; run `npm --prefix dashboard install` first",
+                    file=sys.stderr,
+                )
+                return 1
+
+            dash_env = {**os.environ, "VITE_BRIDGE_URL": f"http://127.0.0.1:{bridge_port}"}
+            print(f"Starting Vite dashboard on http://127.0.0.1:{dashboard_port} ...")
+            dash_proc = subprocess.Popen(
+                [
+                    npm_bin,
+                    "--prefix",
+                    str(REPO_ROOT / "dashboard"),
+                    "run",
+                    "dev",
+                    "--",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(dashboard_port),
+                ],
+                cwd=REPO_ROOT,
+                env=dash_env,
+                text=True,
+            )
+            processes.append(("dashboard", dash_proc))
+            dashboard_url = f"http://127.0.0.1:{dashboard_port}"
+            if not _wait_for_http_ok(dashboard_url, timeout_s=20.0):
+                print(
+                    f"error: Vite dashboard did not become ready at {dashboard_url}",
+                    file=sys.stderr,
+                )
+                return 1
+
+        print("")
+        print("=== Factorio Multi-Agent Stack Ready ===")
+        print("  Factorio LAN Spectator : 127.0.0.1:34197 (UDP)")
+        print(f"  Factorio RCON          : {rcon_config.host}:{rcon_config.port}")
+        print(f"  FastAPI Bridge Docs    : http://127.0.0.1:{bridge_port}/docs")
+        if not args.no_dashboard:
+            print(f"  Observability Dashboard: http://127.0.0.1:{dashboard_port}")
+        print("Press Ctrl+C to stop the bridge and dashboard (Docker Factorio keeps running until `python scripts/dev.py down`).")
+        print("")
+
+        while True:
+            for name, proc in processes:
+                rc = proc.poll()
+                if rc is not None:
+                    print(f"error: {name} exited unexpectedly with code {rc}", file=sys.stderr)
+                    return rc if rc != 0 else 1
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nShutting down bridge and dashboard...")
+        return 0
+    finally:
+        for _name, proc in reversed(processes):
+            _terminate_process_tree(proc)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Factorio multi-agent developer CLI.")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -441,6 +595,16 @@ def build_parser() -> argparse.ArgumentParser:
     up_parser = subparsers.add_parser("up", help="Ensure .env exists, start Factorio, and wait for RCON.")
     up_parser.add_argument("--timeout", type=float, default=60.0)
     up_parser.set_defaults(func=cmd_up)
+
+    stack_parser = subparsers.add_parser(
+        "stack",
+        help="Start Factorio server, FastAPI bridge (:8000), and Vite dashboard (:5173) together.",
+    )
+    stack_parser.add_argument("--timeout", type=float, default=60.0)
+    stack_parser.add_argument("--bridge-port", type=int, default=None)
+    stack_parser.add_argument("--dashboard-port", type=int, default=5173)
+    stack_parser.add_argument("--no-dashboard", action="store_true", help="Skip launching Vite dashboard.")
+    stack_parser.set_defaults(func=cmd_stack)
 
     down_parser = subparsers.add_parser("down", help="Stop and remove the Factorio container.")
     down_parser.set_defaults(func=cmd_down)

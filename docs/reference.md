@@ -20,7 +20,11 @@ Base URL default: `http://127.0.0.1:8000`.
 | `POST` | `/api/agents/{agent_id}/resume` | Lua-first resume (`set_agent_paused(false)` then clears broker pause state). |
 | `POST` | `/api/agents/{agent_id}/directive` | Appends an operator directive (`text`, optional `pause: true` for atomic Send & Pause) in `"queued"` state. |
 | `POST` | `/api/agents/{agent_id}/directives/{directive_id}/ack` | Marks a directive `"acknowledged"` or `"failed"` with an optional `note`. |
-| `POST` | `/api/overlay` | Idempotently toggles world-space `LuaRendering` overlays (`{"enabled": true \| false}`). |
+| `POST` | `/api/overlay` | Idempotently toggles world-space `LuaRendering` overlays (`{"enabled": true \| false}`), including zone reservation boxes. |
+| `GET` | `/api/reservations?agent_id=...` | Lists active multi-agent zone and `task_key` reservations (purging expired TTL entries first). |
+| `POST` | `/api/reservations` | Claims a spatial `area` and/or `task_key` with `label`, `strict`, and `ttl_s` (`10–600`, default `120`). Returns `201` (with advisory `conflicts` if non-strict) or `409` (`RESERVATION_CONFLICT`) when strict. |
+| `POST` | `/api/reservations/{reservation_id}/renew` | Extends an active reservation's heartbeat TTL (`{"ttl_s": 120.0}`). |
+| `DELETE` | `/api/reservations/{reservation_id}` | Releases an active reservation and updates Factorio zone overlays. |
 | `GET` | `/api/runs` | Lists recorded `runs/*.jsonl` files with active status, byte size, and mtime. |
 | `GET` | `/api/runs/{run_id}/index` | Returns tick range, duration, agent list, and discrete event markers for replay scrubbing (`run_id` validated against `^[A-Za-z0-9_-]{1,64}$`). |
 | `GET` | `/api/runs/{run_id}/events?after_seq=0&limit=500&stride=1` | Cursor-paged replay stream via sparse byte-offset index. `stride` downsamples `telemetry` snapshots while preserving all discrete events. |
@@ -41,7 +45,7 @@ Every JSONL line in `runs/<run_id>.jsonl` and every WebSocket text frame shares 
 }
 ```
 
-- **Current `kind` values:** `"telemetry"`, `"agent_action"`, `"agent_thought"`, `"control"`, `"error"`, `"map_landmark"`. Future Phase 2 releases may add additive kinds (such as `"world_event"` per [ADR 0006](adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md)); consumers should ignore or render unknown kinds gracefully.
+- **Current `kind` values:** `"telemetry"`, `"agent_action"`, `"agent_thought"`, `"control"`, `"error"`, `"map_landmark"`, `"reservation"`. Future Phase 2 releases may add additive kinds (such as `"world_event"` per [ADR 0006](adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md)); consumers should ignore or render unknown kinds gracefully.
 - **Backpressure:** Each WebSocket client has a bounded 64-frame queue and 5 s send timeout. Oldest `telemetry` frames are dropped first; slow consumers blocking discrete events are closed with code `1008`.
 - **SDK streaming:** `FactorioAgentClient.stream_events(after_seq=...)` replays missed events via `/api/runs/{run_id}/events` and seamlessly continues over `WS /ws/events` without duplicating `seq` numbers.
 
@@ -59,6 +63,9 @@ All MCP tools return compact JSON (`< 2 KB` typical) and default `agent_id` to t
 | `get_telemetry_summary` | Return compact factory tick/UPS, agent summaries, top production totals/rates, power watts, and active research. |
 | `get_pending_directives` | List queued operator directives awaiting acknowledgement. |
 | `acknowledge_directive` | Mark a queued directive `"acknowledged"` or `"failed"` with an optional `note`. |
+| `reserve_zone` | Claim a spatial bounding box (`left_top_x/y`, `right_bottom_x/y`) and/or `task_key` with advisory warnings or `strict: true` lock (`120 s` default TTL). |
+| `list_reservations` | List active multi-agent zone and task reservations (optionally filtered by `agent_id`). |
+| `release_reservation` | Release an active reservation by `reservation_id`. |
 
 ### Gameplay actions (generated from `ACTION_REGISTRY`)
 
@@ -83,6 +90,8 @@ All MCP tools return compact JSON (`< 2 KB` typical) and default `agent_id` to t
 | `check_placement` | inspection | No | `name`, `x`, `y`, `direction="north"` |
 | `get_recipes` | inspection | No | `category`, `craftable_only=false`, `search`, `limit=20`, `offset=0` |
 | `get_technologies` | inspection | No | `researchable_only=true`, `search`, `limit=20`, `offset=0` |
+| `say` | coordination | No | `message` (`<= 200` chars; broadcasts color-coded chat via `game.print`) |
+| `add_chart_tag` | coordination | No | `x`, `y`, `text` (`<= 80` chars), optional `icon` (valid item, fluid, or virtual signal) |
 
 ### Admin / operator tools (`--expose-admin-tools` only)
 
@@ -114,4 +123,8 @@ All REST, SDK (`FactorioApiError`), and MCP errors follow `{ "ok": false, "error
 | `RESOURCE_NOT_FOUND` / `ENTITY_NOT_FOUND` | `400` | No matching resource or entity in range. Call `scan_resources` or `scan_entities`. |
 | `REQUIRES_FLUID` / `CANNOT_HAND_CRAFT` / `RECIPE_LOCKED` | `400` | Resource needs mining fluid or recipe cannot be hand-crafted / is locked. |
 | `PATH_BLOCKED` | `400` | `request_path` could not reach destination; pick an unobstructed waypoint. |
+| `RESERVATION_CONFLICT` | `409` | Overlapping zone or `task_key` blocked by a `strict: true` reservation (`details.conflicts`). |
+| `RESERVATION_NOT_FOUND` | `404` | Reservation ID unknown or already expired by TTL. Inspect `GET /api/reservations`. |
+| `INVALID_ICON` | `400` | `add_chart_tag` icon is not a valid base-game item, fluid, or virtual signal prototype. |
+| `CHART_TAG_FAILED` | `400` | Target chunk is not charted yet; call `scan_resources` near the coordinates and retry. |
 | `INVALID_RUN_ID` / `RUN_NOT_FOUND` | `400` / `404` | Run ID failed `^[A-Za-z0-9_-]{1,64}$` or JSONL file does not exist. |

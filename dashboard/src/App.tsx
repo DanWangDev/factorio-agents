@@ -75,7 +75,10 @@ export function App() {
       }
 
       if (event.key === " " && mode === "replay") {
-        if ((event.target as HTMLElement | null)?.closest?.("button, a, summary")) {
+        if (
+          event.defaultPrevented ||
+          (event.target as HTMLElement | null)?.closest?.("button, a, summary, tr[tabindex]")
+        ) {
           return;
         }
         event.preventDefault();
@@ -180,6 +183,7 @@ export function App() {
             mode={stream.mode}
             agents={agents}
             landmarks={snapshot?.landmarks ?? []}
+            reservations={stream.state.reservations}
             trails={stream.state.trails}
             selectedAgentId={selectedAgentId}
             onSelectAgent={setSelectedAgentId}
@@ -212,6 +216,9 @@ export function App() {
             series={stream.state.series}
             power={snapshot?.power ?? null}
             agents={agents}
+            agentTree={stream.state.agentTree}
+            reservations={stream.state.reservations}
+            activityByAgent={stream.state.activityByAgent}
             selectedAgentId={selectedAgentId}
             onSelectAgent={setSelectedAgentId}
           />

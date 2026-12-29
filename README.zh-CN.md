@@ -73,35 +73,37 @@ flowchart TD
 
 ## 快速开始
 
-前置依赖：Docker Engine 或 Docker Desktop（支持 Compose v2），以及 Python 3.11 或更高版本。
+前置依赖：Docker Engine 或 Docker Desktop（支持 Compose v2）、Python 3.11–3.14 以及 Node.js 20+。
 
-1. 启动 Factorio `2.1.28` 纯基础版无头服务器并等待 RCON 就绪：
-
-```sh
-python scripts/dev.py up
-```
-
-2. 校验激活 Mod（仅含 `base`，无任何 DLC）、60 UPS Tick 推进以及 RCON 延迟：
+1. 安装桥接包与浏览器控制台依赖：
 
 ```sh
-python scripts/probe_rcon.py
+python -m pip install -e "./bridge[dev]"
+npm --prefix dashboard install
 ```
 
-3. 运行环境自检、重置确定性存档（`seed: 424242`）或运行无需 Docker 的单元测试：
+2. 一键启动完整本地栈（Docker Factorio `2.1.28` 服务器、FastAPI 桥接服务 `:8000` 与 Vite 控制台 `:5173`）：
+
+```sh
+python scripts/dev.py stack
+```
+
+3. 打开浏览器控制台 `http://127.0.0.1:5173`（可选使用桌面客户端连接 `127.0.0.1:34197` 观战），并运行示例脚本或通过 MCP 接入大模型：
+
+```sh
+python examples/hello_bot.py
+```
+
+4. 运行环境自检、重置确定性存档（`seed: 424242`）或运行无需 Docker 的单元测试：
 
 ```sh
 python scripts/dev.py doctor
 python scripts/reset_world.py
-python scripts/dev.py test
-```
-
-也可以直接运行 pytest：
-
-```sh
 python -m pytest -m unit -v -W error
+npm --prefix dashboard test
 ```
 
-如需使用本机 Factorio `2.1.28` 桌面客户端（需禁用 Space Age）加入观战，请参阅 [docs/setup-server.md](docs/setup-server.md)。
+完整端到端实战教程（含多智能体协同、区域预约、MCP 接入 [docs/mcp-usage.md](docs/mcp-usage.md)、离线回放模式与桌面观战 [docs/setup-server.md](docs/setup-server.md)）请参阅 [docs/run-agents.md](docs/run-agents.md)。
 
 ## 交付路线图
 
@@ -113,8 +115,8 @@ python -m pytest -m unit -v -W error
 | `PR-2` | 配套 Lua Mod 核心（`mod/agent_bridge/`）、原生 `LuaRendering` 与 `LuaGui` 观战叠加层、FastAPI Broker、WebSocket 总线、`RunLogger` JSONL 日志、分页回放接口与样例回放数据 | `PR-1` | 已完成 |
 | `PR-3` | 混合公平角色动作（`move_to`、计时 `mine_nearest`、`craft_item`、`place_entity`）、有界地图扫描、单一来源 Pydantic 动作注册表、炼铁验证脚本 | `PR-2` | 已完成 |
 | `PR-4` | 异步与同步 Python SDK（`sdk.py`）、仅走 HTTP 的 `FastMCP` 服务（`mcp_server.py`）、`examples/hello_bot.py`、MCP 客户端配置文档、可选真实大模型冒烟测试 | `PR-3` | 已完成 |
-| `PR-5` | TypeScript Vite 浏览器可观测性控制台（`dashboard/`）、Factorio 工业暗色界面、`LiveMapCanvas`、`TelemetryCharts`、`AgentRoster`、实时与回放模式严格隔离 | `PR-2` | 进行中 |
-| `PR-6` | 多智能体协同（聊天广播、地图标记、带 120 秒 TTL 的区域预约）、多智能体对比面板、双智能体铁铜冶炼验证脚本与完整复现教程 | `PR-4`、`PR-5` | 计划中 |
+| `PR-5` | TypeScript Vite 浏览器可观测性控制台（`dashboard/`）、Factorio 工业暗色界面、`LiveMapCanvas`、`TelemetryCharts`、`AgentRoster`、实时与回放模式严格隔离 | `PR-2` | 已完成 |
+| `PR-6` | 多智能体协同（聊天广播、地图标记、带 120 秒 TTL 的区域预约）、多智能体对比面板、双智能体铁铜冶炼验证脚本与完整复现教程 | `PR-4`、`PR-5` | 已完成 |
 
 ## 文档与架构决策记录（ADR）
 
@@ -122,6 +124,7 @@ python -m pytest -m unit -v -W error
 
 | 文档 | 类型 | 说明 |
 | :--- | :--- | :--- |
+| [docs/run-agents.md](docs/run-agents.md) | 实战教程 | 从克隆仓库到 `dev.py stack`、浏览器控制台、桌面观战、`examples/hello_bot.py`、MCP、多智能体区域预约与离线回放。 |
 | [docs/setup-server.md](docs/setup-server.md) | 操作指南 | 启动无头基础版服务器、探测 RCON、重置存档以及桌面客户端联机观战步骤。 |
 | [docs/mcp-usage.md](docs/mcp-usage.md) | 操作指南 | 在 Claude Desktop、Cursor、Gemini CLI 与 Streamable HTTP 中接入 `factorio-mcp` 及 `factorio://guide`。 |
 | [docs/reference.md](docs/reference.md) | 接口参考 | FastAPI REST 接口、`WS /ws/events` 契约、MCP 工具目录与结构化错误码。 |

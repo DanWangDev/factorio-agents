@@ -32,6 +32,9 @@ from factorio_bridge.models import (
     EventKind,
     HealthStatus,
     Position,
+    ReservationRecord,
+    ReservationRequest,
+    ReservationResponse,
     RpcResponse,
     RunEventsPage,
     RunIndex,
@@ -44,6 +47,11 @@ from factorio_bridge.rcon_client import (
     PRIORITY_TELEMETRY,
     PriorityRconClient,
     RconError,
+)
+from factorio_bridge.reservations import (
+    ReservationConflictError,
+    ReservationManager,
+    ReservationNotFoundError,
 )
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -545,12 +553,14 @@ class FactorioBroker:
         run_logger: RunLogger,
         *,
         ws_manager: WsClientManager | None = None,
+        reservations: ReservationManager | None = None,
         poll_interval_s: float = 0.5,
         task_poll_interval_s: float = 0.15,
     ) -> None:
         self.rcon = rcon
         self.run_logger = run_logger
         self.ws_manager = ws_manager or WsClientManager()
+        self.reservations = reservations if reservations is not None else ReservationManager()
         self._poll_interval_s = poll_interval_s
         self._task_poll_interval_s = task_poll_interval_s
 
@@ -653,8 +663,74 @@ class FactorioBroker:
         agent.unacknowledged_directives = len(self._pending_directives_for(agent.id))
         return agent
 
-    def _prune_removed_agents(self, hydrated: dict[str, AgentSummary]) -> None:
+    async def _sync_zone_overlays_best_effort(self) -> None:
+        if not (self.rcon.is_connected and self._rcon_ok):
+            return
+        zones = [
+            {
+                "reservation_id": r.reservation_id,
+                "agent_id": r.agent_id,
+                "label": r.label,
+                "color": r.color,
+                "strict": r.strict,
+                "area": r.area.model_dump(),
+            }
+            for r in self.reservations.list_reservations()
+            if r.area is not None
+        ]
+        with contextlib.suppress(RconError, TimeoutError, BrokerError):
+            await self.rcon.send_rpc(
+                "sync_zone_overlays",
+                params={"zones": zones},
+                priority=PRIORITY_CONTROL,
+            )
+
+    async def _emit_expired_reservations(self, expired: list[ReservationRecord]) -> None:
+        if not expired:
+            return
+        has_spatial = False
+        for record in expired:
+            if record.area is not None:
+                has_spatial = True
+            await self._emit(
+                "reservation",
+                {
+                    "action": "expired",
+                    "reservation_id": record.reservation_id,
+                    "reservation": record.model_dump(),
+                },
+                agent_id=record.agent_id,
+            )
+        if has_spatial:
+            await self._sync_zone_overlays_best_effort()
+
+    async def _release_reservations_for_removed_agents(
+        self,
+        removed_agent_ids: list[str],
+        *,
+        reason: str,
+    ) -> None:
+        released_any = False
+        for aid in removed_agent_ids:
+            removed_records = self.reservations.release_for_agent(aid)
+            for record in removed_records:
+                released_any = True
+                await self._emit(
+                    "reservation",
+                    {
+                        "action": "released",
+                        "reason": reason,
+                        "reservation_id": record.reservation_id,
+                        "reservation": record.model_dump(),
+                    },
+                    agent_id=aid,
+                )
+        if released_any:
+            await self._sync_zone_overlays_best_effort()
+
+    def _prune_removed_agents(self, hydrated: dict[str, AgentSummary]) -> list[str]:
         """Prune stale per-agent directives and pause events for removed/dead agents."""
+        removed_ids = [aid for aid in self._agents if aid not in hydrated]
         for stale_id in [aid for aid in self._directives if aid not in hydrated]:
             self._directives.pop(stale_id, None)
         for stale_id in [aid for aid in self._pause_events if aid not in hydrated]:
@@ -668,6 +744,7 @@ class FactorioBroker:
                 ev.set()
             elif ev is not None:
                 ev.clear()
+        return removed_ids
 
     async def _rpc_or_raise(
         self,
@@ -725,8 +802,11 @@ class FactorioBroker:
         for item in raw_agents:
             summary = self._annotate_agent(AgentSummary.model_validate(item))
             hydrated[summary.id] = summary
+        removed_ids = self._prune_removed_agents(hydrated)
         self._agents = hydrated
-        self._prune_removed_agents(hydrated)
+        if removed_ids:
+            await self._release_reservations_for_removed_agents(removed_ids, reason="reconciled")
+        await self._sync_zone_overlays_best_effort()
         return list(hydrated.values())
 
     async def poll_telemetry_once(self) -> TelemetrySnapshot | None:
@@ -753,8 +833,14 @@ class FactorioBroker:
             for agent in snap.agents:
                 self._annotate_agent(agent)
                 hydrated[agent.id] = agent
+            removed_ids = self._prune_removed_agents(hydrated)
             self._agents = hydrated
-            self._prune_removed_agents(hydrated)
+            if removed_ids:
+                await self._release_reservations_for_removed_agents(removed_ids, reason="agent_removed")
+            expired = self.reservations.purge_expired()
+            if expired:
+                await self._emit_expired_reservations(expired)
+            snap.reservations = self.reservations.list_reservations()
             self._overlay_enabled = snap.overlay_enabled
             self._last_tick = snap.tick
             self._last_telemetry = snap
@@ -825,15 +911,20 @@ class FactorioBroker:
 
     async def get_telemetry(self, *, fresh: bool = False) -> TelemetrySnapshot:
         """Return latest cached telemetry snapshot, or fetch one on demand over RCON."""
+        expired = self.reservations.purge_expired()
+        if expired:
+            await self._emit_expired_reservations(expired)
         if not fresh and self._last_telemetry is not None:
             for agent in self._last_telemetry.agents:
                 self._annotate_agent(agent)
+            self._last_telemetry.reservations = self.reservations.list_reservations()
             return self._last_telemetry
         resp = await self._rpc_or_raise("get_telemetry", priority=PRIORITY_TELEMETRY)
         snap = TelemetrySnapshot.model_validate(resp.data if isinstance(resp.data, dict) else {})
         snap.ups = self._last_ups
         for agent in snap.agents:
             self._annotate_agent(agent)
+        snap.reservations = self.reservations.list_reservations()
         self._last_telemetry = snap
         self._last_tick = max(self._last_tick, snap.tick)
         self._overlay_enabled = snap.overlay_enabled
@@ -894,6 +985,7 @@ class FactorioBroker:
         removed = self._agents.pop(agent_id, None)
         self._directives.pop(agent_id, None)
         self._pause_events.pop(agent_id, None)
+        await self._release_reservations_for_removed_agents([agent_id], reason="despawned")
         await self._emit(
             "control",
             {"action": "despawn_agent"},
@@ -1054,6 +1146,87 @@ class FactorioBroker:
             tick=resp.tick,
         )
         return {"enabled": self._overlay_enabled}
+
+    async def create_reservation(self, request: ReservationRequest) -> ReservationResponse:
+        expired = self.reservations.purge_expired()
+        if expired:
+            await self._emit_expired_reservations(expired)
+        agent = self._agents.get(request.agent_id)
+        color = agent.color if agent is not None else "#38BDF8"
+        try:
+            record, conflicts = self.reservations.reserve(request, color=color)
+        except ReservationConflictError as exc:
+            err = exc.to_error_detail()
+            await self._emit("error", err.model_dump(), agent_id=request.agent_id)
+            raise BrokerError(409, err) from exc
+
+        await self._emit(
+            "reservation",
+            {
+                "action": "created",
+                "reservation_id": record.reservation_id,
+                "reservation": record.model_dump(),
+                "conflicts": [c.model_dump() for c in conflicts],
+            },
+            agent_id=record.agent_id,
+        )
+        if record.area is not None:
+            await self._sync_zone_overlays_best_effort()
+        return ReservationResponse(reservation=record, conflicts=conflicts)
+
+    async def list_reservations(self, *, agent_id: str | None = None) -> list[ReservationRecord]:
+        expired = self.reservations.purge_expired()
+        if expired:
+            await self._emit_expired_reservations(expired)
+        return self.reservations.list_reservations(agent_id=agent_id)
+
+    async def renew_reservation(
+        self,
+        reservation_id: str,
+        *,
+        ttl_s: float | None = None,
+    ) -> ReservationRecord:
+        expired = self.reservations.purge_expired()
+        if expired:
+            await self._emit_expired_reservations(expired)
+        try:
+            record = self.reservations.renew(reservation_id, ttl_s=ttl_s)
+        except ReservationNotFoundError as exc:
+            raise BrokerError(404, exc.to_error_detail()) from exc
+
+        await self._emit(
+            "reservation",
+            {
+                "action": "renewed",
+                "reservation_id": record.reservation_id,
+                "reservation": record.model_dump(),
+            },
+            agent_id=record.agent_id,
+        )
+        return record
+
+    async def release_reservation(self, reservation_id: str) -> dict[str, Any]:
+        expired = self.reservations.purge_expired()
+        if expired:
+            await self._emit_expired_reservations(expired)
+        try:
+            record = self.reservations.release(reservation_id)
+        except ReservationNotFoundError as exc:
+            raise BrokerError(404, exc.to_error_detail()) from exc
+
+        await self._emit(
+            "reservation",
+            {
+                "action": "released",
+                "reason": "manual",
+                "reservation_id": record.reservation_id,
+                "reservation": record.model_dump(),
+            },
+            agent_id=record.agent_id,
+        )
+        if record.area is not None:
+            await self._sync_zone_overlays_best_effort()
+        return {"reservation_id": reservation_id, "released": True}
 
     async def _await_task_completion(
         self,
@@ -1314,10 +1487,11 @@ class FactorioBroker:
         }
 
     async def reset(self) -> dict[str, Any]:
-        """Clear in-memory directives/state, rotate RunLogger atomically, and reconcile Lua."""
+        """Clear in-memory directives/reservations/state, rotate RunLogger atomically, and reconcile Lua."""
         self._directives.clear()
         self._pause_events.clear()
         self._seen_landmarks.clear()
+        self.reservations.clear()
         self._last_telemetry = None
         self._last_poll_tick = None
         self._last_poll_mono = None
