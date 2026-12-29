@@ -6,9 +6,13 @@ import argparse
 import asyncio
 import dataclasses
 import json
+import os
 import pathlib
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 from collections.abc import Sequence
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
@@ -98,12 +102,78 @@ def cmd_down(_args: argparse.Namespace) -> int:
     return res.returncode
 
 
+def _resolve_bridge_port(env_path: pathlib.Path) -> int:
+    env_values = probe_rcon.parse_env_file(env_path)
+    raw_port = os.environ.get("BRIDGE_PORT") or env_values.get("BRIDGE_PORT") or "8000"
+    try:
+        return int(raw_port)
+    except ValueError as exc:
+        raise ValueError(f"Invalid BRIDGE_PORT value: {raw_port!r}") from exc
+
+
+async def _wait_for_agent_rpc_ping(
+    config: probe_rcon.RconConfig,
+    *,
+    timeout_s: float = 60.0,
+    poll_interval_s: float = 1.0,
+) -> dict[str, object]:
+    """Wait until Factorio RCON accepts `/agent_rpc` ping and returns ok=true."""
+    deadline = time.monotonic() + timeout_s
+    last_error: Exception | None = None
+    ping_cmd = '/agent_rpc {"req_id":"reload-ping","action":"ping","params":{}}'
+
+    while time.monotonic() < deadline:
+        try:
+            async with probe_rcon.AsyncRconClient(config) as client:
+                raw = await client.command(ping_cmd)
+                parsed = json.loads(raw.strip())
+                if isinstance(parsed, dict) and parsed.get("ok") is True:
+                    return parsed
+                last_error = RuntimeError(f"Unexpected /agent_rpc ping response: {raw!r}")
+        except probe_rcon.RconAuthError:
+            raise
+        except Exception as exc:
+            last_error = exc
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(poll_interval_s, remaining))
+
+    raise TimeoutError(
+        f"/agent_rpc ping did not succeed at {config.host}:{config.port} within {timeout_s:.1f}s"
+        + (f" (last error: {last_error})" if last_error else "")
+    )
+
+
 def cmd_reset(args: argparse.Namespace) -> int:
     try:
         reset_world.reset_world(timeout_s=args.timeout)
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    return 0
+
+
+def cmd_reload_mod(args: argparse.Namespace) -> int:
+    env_path = REPO_ROOT / ".env"
+    res = _run_subprocess(["docker", "compose", "restart", "factorio"])
+    if res.returncode != 0:
+        print("error: docker compose restart factorio failed", file=sys.stderr)
+        return res.returncode
+
+    config = probe_rcon.load_rcon_config(env_path)
+    print(f"Waiting up to {args.timeout:.0f}s for /agent_rpc ping after mod reload...")
+    try:
+        resp = asyncio.run(_wait_for_agent_rpc_ping(config, timeout_s=args.timeout))
+    except Exception as exc:
+        print(f"error: mod reload verification failed: {exc}", file=sys.stderr)
+        return 1
+
+    data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+    print(
+        f"Mod reloaded | tick={resp.get('tick')} | "
+        f"active_mods={json.dumps(data.get('active_mods', {}), sort_keys=True)}"
+    )
     return 0
 
 
@@ -216,6 +286,8 @@ def _run_doctor_checks() -> list[DiagnosticCheck]:
         try:
             mods, _ = await probe_rcon.query_active_mods(client)
             mod_errors = probe_rcon.check_active_mods(mods)
+            if "agent_bridge" not in mods:
+                mod_errors.append("Required companion mod 'agent_bridge' is not loaded")
             if not mod_errors:
                 rcon_checks.append(
                     DiagnosticCheck(
@@ -231,8 +303,34 @@ def _run_doctor_checks() -> list[DiagnosticCheck]:
                         ok=False,
                         detail="",
                         problem="; ".join(mod_errors),
-                        cause="Space Age DLC mods were loaded from an existing save or DLC_SPACE_AGE was not false.",
-                        fix="Verify DLC_SPACE_AGE=false in docker-compose.yml and run `python scripts/reset_world.py`.",
+                        cause="Either Space Age DLC mods are active or agent_bridge was not enabled/copied into /factorio/mods.",
+                        fix="Verify server/mods/mod-list.json and DLC_SPACE_AGE=false, then run `python scripts/dev.py reload-mod` or `python scripts/reset_world.py`.",
+                    )
+                )
+
+            ping_raw = await client.command('/agent_rpc {"req_id":"doctor","action":"ping","params":{}}')
+            try:
+                ping_data = json.loads(ping_raw.strip())
+                ping_ok = isinstance(ping_data, dict) and ping_data.get("ok") is True
+            except json.JSONDecodeError:
+                ping_ok = False
+            if ping_ok:
+                rcon_checks.append(
+                    DiagnosticCheck(
+                        name="agent_rpc",
+                        ok=True,
+                        detail=f"agent_bridge RPC responding at tick={ping_data.get('tick')}",
+                    )
+                )
+            else:
+                rcon_checks.append(
+                    DiagnosticCheck(
+                        name="agent_rpc",
+                        ok=False,
+                        detail="",
+                        problem=f"/agent_rpc ping failed: {ping_raw.strip()[:120]!r}",
+                        cause="The agent_bridge mod is not loaded or failed to register /agent_rpc.",
+                        fix="Run `python scripts/dev.py reload-mod` and inspect `docker compose logs factorio`.",
                     )
                 )
 
@@ -265,6 +363,53 @@ def _run_doctor_checks() -> list[DiagnosticCheck]:
         return rcon_checks
 
     checks.extend(asyncio.run(_probe_rcon_checks()))
+
+    try:
+        bridge_port = _resolve_bridge_port(env_path)
+        url = f"http://127.0.0.1:{bridge_port}/api/health"
+        try:
+            with urllib.request.urlopen(url, timeout=2.0) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            if body.get("bridge_ok") and body.get("rcon_ok"):
+                checks.append(
+                    DiagnosticCheck(
+                        name="bridge_api",
+                        ok=True,
+                        detail=f"FastAPI bridge healthy on 127.0.0.1:{bridge_port} (run_id={body.get('run_id')})",
+                    )
+                )
+            else:
+                err_info = body.get("rcon_error") or {}
+                checks.append(
+                    DiagnosticCheck(
+                        name="bridge_api",
+                        ok=False,
+                        detail="",
+                        problem=f"Bridge reachable on 127.0.0.1:{bridge_port} but rcon_ok={body.get('rcon_ok')}",
+                        cause=str(err_info.get("message") or "Bridge RCON session is unhealthy."),
+                        fix=str(err_info.get("hint") or "Inspect bridge logs and restart factorio-bridge."),
+                    )
+                )
+        except (urllib.error.URLError, TimeoutError, OSError):
+            checks.append(
+                DiagnosticCheck(
+                    name="bridge_api",
+                    ok=True,
+                    detail=f"Not running on 127.0.0.1:{bridge_port} (optional; start with `factorio-bridge`)",
+                )
+            )
+    except ValueError as exc:
+        checks.append(
+            DiagnosticCheck(
+                name="bridge_api",
+                ok=False,
+                detail="",
+                problem=str(exc),
+                cause="BRIDGE_PORT in .env is not a valid integer.",
+                fix="Set BRIDGE_PORT=8000 in .env.",
+            )
+        )
+
     return checks
 
 
@@ -304,7 +449,17 @@ def build_parser() -> argparse.ArgumentParser:
     reset_parser.add_argument("--timeout", type=float, default=60.0)
     reset_parser.set_defaults(func=cmd_reset)
 
-    doctor_parser = subparsers.add_parser("doctor", help="Check Docker, container, RCON, mods, and tick rate.")
+    reload_parser = subparsers.add_parser(
+        "reload-mod",
+        help="Restart Factorio to recopy mod/agent_bridge and wait for /agent_rpc ping.",
+    )
+    reload_parser.add_argument("--timeout", type=float, default=60.0)
+    reload_parser.set_defaults(func=cmd_reload_mod)
+
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Check Docker, container, RCON, mods, agent_bridge RPC, tick rate, and optional FastAPI bridge.",
+    )
     doctor_parser.set_defaults(func=cmd_doctor)
 
     test_parser = subparsers.add_parser("test", help="Run pytest unit tests.")

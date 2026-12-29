@@ -78,9 +78,25 @@ def test_mod_list_disables_dlc_mods() -> None:
 
     by_name = {entry["name"]: entry["enabled"] for entry in data["mods"]}
     assert by_name["base"] is True
+    assert by_name["agent_bridge"] is True
     assert by_name["elevated-rails"] is False
     assert by_name["quality"] is False
     assert by_name["space-age"] is False
+
+
+@pytest.mark.unit
+def test_agent_bridge_mod_manifest_and_lua_syntax() -> None:
+    mod_dir = REPO_ROOT / "mod" / "agent_bridge"
+    info = json.loads((mod_dir / "info.json").read_text(encoding="utf-8"))
+    assert info["name"] == "agent_bridge"
+    assert info["version"] == "0.1.0"
+    assert info["factorio_version"] == "2.1"
+    assert "base >= 2.1" in info["dependencies"]
+
+    for lua_name in ("control.lua", "overlay.lua", "telemetry.lua"):
+        raw = (mod_dir / lua_name).read_bytes()
+        assert b"\r" not in raw, f"{lua_name} must use LF line endings only"
+        assert len(raw) > 100
 
 
 @pytest.mark.unit

@@ -1,0 +1,682 @@
+-- Native Factorio 2.1 world-space LuaRendering and LuaGui spectator overlay.
+-- All mutable state lives in `storage`; zero mutable file-local caches.
+
+local mod_gui = require("mod-gui")
+
+local M = {}
+
+local BACKING_COLOR = { r = 0.06, g = 0.07, b = 0.09, a = 0.80 }
+local TEXT_COLOR = { r = 0.94, g = 0.96, b = 0.98, a = 1.0 }
+local MUTED_COLOR = { r = 0.72, g = 0.76, b = 0.82, a = 1.0 }
+local THOUGHT_TTL_TICKS = 900
+local THOUGHT_MAX_CHARS = 48
+local STAGGER_RADIUS_SQ = 16.0
+local STAGGER_STEP_Y = 1.15
+local ZOOM_LEVELS = { 0.25, 0.5, 1.0 }
+
+function M.hex_to_color(hex)
+  local cleaned = tostring(hex or "#38BDF8"):gsub("^#", "")
+  if #cleaned ~= 6 then
+    return { r = 0.22, g = 0.74, b = 0.97, a = 1.0 }
+  end
+  local r = tonumber(cleaned:sub(1, 2), 16) or 56
+  local g = tonumber(cleaned:sub(3, 4), 16) or 189
+  local b = tonumber(cleaned:sub(5, 6), 16) or 248
+  return { r = r / 255.0, g = g / 255.0, b = b / 255.0, a = 1.0 }
+end
+
+function M.sanitize_thought(text)
+  if text == nil then
+    return ""
+  end
+  local single = tostring(text):gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+  if #single > THOUGHT_MAX_CHARS then
+    return single:sub(1, THOUGHT_MAX_CHARS - 3) .. "..."
+  end
+  return single
+end
+
+local function sorted_agent_ids()
+  local ids = {}
+  for agent_id, _ in pairs(storage.agents or {}) do
+    ids[#ids + 1] = agent_id
+  end
+  table.sort(ids)
+  return ids
+end
+
+local function count_valid_agents()
+  local count = 0
+  for _, agent in pairs(storage.agents or {}) do
+    if agent.entity and agent.entity.valid then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+local function destroy_render_obj(obj)
+  if obj and obj.valid then
+    obj.destroy()
+  end
+end
+
+function M.destroy_agent_overlay(agent)
+  if not agent or not agent.render_objects then
+    return
+  end
+  local objs = agent.render_objects
+  destroy_render_obj(objs.backing)
+  destroy_render_obj(objs.accent)
+  destroy_render_obj(objs.label)
+  destroy_render_obj(objs.thought)
+  if type(objs.path_lines) == "table" then
+    for _, line in ipairs(objs.path_lines) do
+      destroy_render_obj(line)
+    end
+  end
+  agent.render_objects = {}
+end
+
+local function compute_stagger_slots()
+  local slots = {}
+  local placed = {}
+  for _, agent_id in ipairs(sorted_agent_ids()) do
+    local agent = storage.agents[agent_id]
+    if agent and agent.entity and agent.entity.valid then
+      local pos = agent.entity.position
+      local surface_index = agent.entity.surface.index
+      local overlap = 0
+      for _, prev in ipairs(placed) do
+        if prev.surface_index == surface_index then
+          local dx = pos.x - prev.x
+          local dy = pos.y - prev.y
+          if (dx * dx + dy * dy) <= STAGGER_RADIUS_SQ then
+            overlap = overlap + 1
+          end
+        end
+      end
+      slots[agent_id] = overlap
+      placed[#placed + 1] = {
+        surface_index = surface_index,
+        x = pos.x,
+        y = pos.y,
+      }
+    end
+  end
+  return slots
+end
+
+local function label_text_for(agent)
+  local status = (agent.active_task and agent.active_task.kind) or "idle"
+  if agent.paused then
+    status = "PAUSED"
+  end
+  if agent.parent_agent_id and agent.parent_agent_id ~= "" then
+    return "[" .. agent.agent_id .. " <- " .. agent.parent_agent_id .. " · " .. string.upper(status) .. "]"
+  end
+  return "[" .. agent.agent_id .. "] " .. status
+end
+
+local function ordered_roster_entries()
+  local ids = sorted_agent_ids()
+  local valid_agents = {}
+  for _, agent_id in ipairs(ids) do
+    local agent = storage.agents[agent_id]
+    if agent and agent.entity and agent.entity.valid then
+      valid_agents[agent_id] = agent
+    end
+  end
+
+  local children_by_parent = {}
+  local roots = {}
+  for _, agent_id in ipairs(ids) do
+    local agent = valid_agents[agent_id]
+    if agent then
+      local parent_id = agent.parent_agent_id
+      if parent_id and parent_id ~= "" and parent_id ~= agent_id and valid_agents[parent_id] then
+        children_by_parent[parent_id] = children_by_parent[parent_id] or {}
+        local kids = children_by_parent[parent_id]
+        kids[#kids + 1] = agent_id
+      else
+        roots[#roots + 1] = agent_id
+      end
+    end
+  end
+
+  local ordered = {}
+  local visited = {}
+  local function visit(agent_id, depth)
+    if visited[agent_id] then
+      return
+    end
+    visited[agent_id] = true
+    ordered[#ordered + 1] = {
+      agent_id = agent_id,
+      agent = valid_agents[agent_id],
+      depth = depth,
+    }
+    local kids = children_by_parent[agent_id]
+    if kids then
+      for _, child_id in ipairs(kids) do
+        visit(child_id, depth + 1)
+      end
+    end
+  end
+
+  for _, root_id in ipairs(roots) do
+    visit(root_id, 0)
+  end
+  for _, agent_id in ipairs(ids) do
+    if valid_agents[agent_id] and not visited[agent_id] then
+      visit(agent_id, 0)
+    end
+  end
+
+  return ordered
+end
+
+local function visible_thought_for(agent)
+  local thought = agent.thought_summary or ""
+  if thought == "" then
+    return ""
+  end
+  local age = game.tick - (agent.thought_tick or 0)
+  if age > THOUGHT_TTL_TICKS then
+    return ""
+  end
+  return thought
+end
+
+function M.sync_agent_overlay(agent, stagger_slot)
+  if not agent or not agent.entity or not agent.entity.valid then
+    M.destroy_agent_overlay(agent)
+    return
+  end
+
+  local entity = agent.entity
+  local surface = entity.surface
+  local visible = storage.overlay_enabled == true
+  local accent_color = M.hex_to_color(agent.color)
+  local thought = visible_thought_for(agent)
+  local has_thought = thought ~= ""
+  local slot = stagger_slot or 0
+
+  local base_y = -1.75 - (slot * STAGGER_STEP_Y)
+  local box_height = has_thought and 0.92 or 0.48
+  local y_top = base_y - box_height
+  local y_bottom = base_y
+  local x_left = -2.35
+  local x_accent_right = -2.23
+  local x_right = 2.35
+
+  agent.render_objects = agent.render_objects or {}
+  local objs = agent.render_objects
+
+  if not objs.backing or not objs.backing.valid then
+    objs.backing = rendering.draw_rectangle({
+      color = BACKING_COLOR,
+      filled = true,
+      left_top = { entity = entity, offset = { x_accent_right, y_top } },
+      right_bottom = { entity = entity, offset = { x_right, y_bottom } },
+      surface = surface,
+      visible = visible,
+    })
+  else
+    objs.backing.left_top = { entity = entity, offset = { x_accent_right, y_top } }
+    objs.backing.right_bottom = { entity = entity, offset = { x_right, y_bottom } }
+    objs.backing.visible = visible
+  end
+
+  if not objs.accent or not objs.accent.valid then
+    objs.accent = rendering.draw_rectangle({
+      color = accent_color,
+      filled = true,
+      left_top = { entity = entity, offset = { x_left, y_top } },
+      right_bottom = { entity = entity, offset = { x_accent_right, y_bottom } },
+      surface = surface,
+      visible = visible,
+    })
+  else
+    objs.accent.color = accent_color
+    objs.accent.left_top = { entity = entity, offset = { x_left, y_top } }
+    objs.accent.right_bottom = { entity = entity, offset = { x_accent_right, y_bottom } }
+    objs.accent.visible = visible
+  end
+
+  local label_text = label_text_for(agent)
+  local label_offset = { x_accent_right + 0.12, y_top + 0.06 }
+  if not objs.label or not objs.label.valid then
+    objs.label = rendering.draw_text({
+      text = label_text,
+      surface = surface,
+      target = { entity = entity, offset = label_offset },
+      color = TEXT_COLOR,
+      scale = 0.85,
+      alignment = "left",
+      scale_with_zoom = false,
+      visible = visible,
+    })
+  else
+    objs.label.text = label_text
+    objs.label.target = { entity = entity, offset = label_offset }
+    objs.label.visible = visible
+  end
+
+  local thought_offset = { x_accent_right + 0.12, y_top + 0.46 }
+  if not objs.thought or not objs.thought.valid then
+    objs.thought = rendering.draw_text({
+      text = thought,
+      surface = surface,
+      target = { entity = entity, offset = thought_offset },
+      color = MUTED_COLOR,
+      scale = 0.72,
+      alignment = "left",
+      scale_with_zoom = false,
+      visible = visible and has_thought,
+    })
+  else
+    objs.thought.text = thought
+    objs.thought.target = { entity = entity, offset = thought_offset }
+    objs.thought.visible = visible and has_thought
+  end
+end
+
+function M.sync_all_overlays()
+  local slots = compute_stagger_slots()
+  for _, agent_id in ipairs(sorted_agent_ids()) do
+    local agent = storage.agents[agent_id]
+    if agent then
+      M.sync_agent_overlay(agent, slots[agent_id] or 0)
+    end
+  end
+end
+
+function M.check_all_overlays()
+  local report = {}
+  local all_valid = true
+  for _, agent_id in ipairs(sorted_agent_ids()) do
+    local agent = storage.agents[agent_id]
+    local objs = (agent and agent.render_objects) or {}
+    local backing_ok = objs.backing ~= nil and objs.backing.valid == true
+    local accent_ok = objs.accent ~= nil and objs.accent.valid == true
+    local label_ok = objs.label ~= nil and objs.label.valid == true
+    local thought_ok = objs.thought ~= nil and objs.thought.valid == true
+    local valid = backing_ok and accent_ok and label_ok and thought_ok
+    if not valid then
+      all_valid = false
+    end
+    report[#report + 1] = {
+      agent_id = agent_id,
+      valid = valid,
+      visible = label_ok and (objs.label.visible == true) or false,
+      objects = {
+        backing = backing_ok,
+        accent = accent_ok,
+        label = label_ok,
+        thought = thought_ok,
+      },
+    }
+  end
+  return {
+    overlay_enabled = storage.overlay_enabled == true,
+    all_valid = all_valid,
+    agent_count = #report,
+    agents = report,
+  }
+end
+
+function M.ensure_spectator(player_index)
+  storage.spectators = storage.spectators or {}
+  local spec = storage.spectators[player_index]
+  if not spec then
+    spec = {
+      sidebar_open = false,
+      pip_agent_id = nil,
+      pip_zoom = 0.5,
+      follow_agent_id = nil,
+      prev_controller_type = nil,
+      prev_character = nil,
+      notice = nil,
+    }
+    storage.spectators[player_index] = spec
+  end
+  return spec
+end
+
+local function ensure_toggle_chip(player)
+  local flow = mod_gui.get_button_flow(player)
+  local caption = "Agents: " .. tostring(count_valid_agents())
+  local btn = flow["agent_bridge_toggle_btn"]
+  if btn and btn.valid then
+    btn.caption = caption
+  else
+    flow.add({
+      type = "button",
+      name = "agent_bridge_toggle_btn",
+      caption = caption,
+      style = mod_gui.button_style,
+      tooltip = "Toggle Agent Bridge spectator sidebar",
+    })
+  end
+end
+
+function M.render_player_gui(player)
+  if not player or not player.valid then
+    return
+  end
+  local spec = M.ensure_spectator(player.index)
+  ensure_toggle_chip(player)
+
+  local existing = player.gui.left["agent_bridge_sidebar"]
+  if not spec.sidebar_open then
+    if existing and existing.valid then
+      existing.destroy()
+    end
+    return
+  end
+
+  if existing and existing.valid then
+    existing.destroy()
+  end
+
+  local frame = player.gui.left.add({
+    type = "frame",
+    name = "agent_bridge_sidebar",
+    direction = "vertical",
+    caption = "Agent Bridge",
+  })
+  frame.style.maximal_width = 280
+  frame.style.maximal_height = 680
+
+  local top_row = frame.add({ type = "flow", direction = "horizontal" })
+  top_row.add({
+    type = "button",
+    name = "agent_bridge_overlay_toggle",
+    caption = (storage.overlay_enabled and "Overlay: ON" or "Overlay: OFF"),
+  })
+
+  if spec.follow_agent_id then
+    local follow_bar = frame.add({ type = "flow", direction = "horizontal" })
+    follow_bar.add({
+      type = "label",
+      caption = "Following: " .. tostring(spec.follow_agent_id),
+    })
+    follow_bar.add({
+      type = "button",
+      name = "agent_bridge_exit_follow",
+      caption = "Exit Follow",
+    })
+  end
+
+  if spec.notice and spec.notice ~= "" then
+    frame.add({
+      type = "label",
+      name = "agent_bridge_notice",
+      caption = spec.notice,
+    })
+  end
+
+  local scroll = frame.add({
+    type = "scroll-pane",
+    name = "agent_bridge_roster_scroll",
+    direction = "vertical",
+  })
+  scroll.style.maximal_height = 300
+  scroll.style.minimal_width = 256
+
+  local entries = ordered_roster_entries()
+  if #entries == 0 then
+    scroll.add({
+      type = "label",
+      caption = "No active agents.",
+    })
+  else
+    for _, entry in ipairs(entries) do
+      local agent_id = entry.agent_id
+      local agent = entry.agent
+      local row = scroll.add({ type = "flow", direction = "horizontal" })
+      if entry.depth > 0 then
+        row.style.left_padding = entry.depth * 12
+      end
+      local state_text = agent.paused and "PAUSED" or ((agent.active_task and agent.active_task.kind) or "idle")
+      local prefix = entry.depth > 0 and "|- " or ""
+      local role_tag = (agent.role and agent.role ~= "" and agent.role ~= "engineer") and (" [" .. agent.role .. "]") or ""
+      local orphan_tag = (entry.depth == 0 and agent.parent_agent_id and agent.parent_agent_id ~= "") and (" <- " .. agent.parent_agent_id) or ""
+      local lbl = row.add({
+        type = "label",
+        caption = prefix .. agent_id .. orphan_tag .. role_tag .. " (" .. state_text .. ")",
+      })
+      lbl.style.font_color = M.hex_to_color(agent.color)
+
+      row.add({
+        type = "button",
+        name = "agent_bridge_pip_" .. agent_id,
+        caption = "PiP",
+        tags = { action = "pip", agent_id = agent_id },
+      })
+      row.add({
+        type = "button",
+        name = "agent_bridge_follow_" .. agent_id,
+        caption = "Follow",
+        tags = { action = "follow", agent_id = agent_id },
+      })
+    end
+  end
+
+  if spec.pip_agent_id then
+    local pip_header = frame.add({ type = "flow", direction = "horizontal" })
+    pip_header.add({
+      type = "label",
+      caption = "PiP: " .. tostring(spec.pip_agent_id),
+    })
+    for _, zoom in ipairs(ZOOM_LEVELS) do
+      pip_header.add({
+        type = "button",
+        name = "agent_bridge_zoom_" .. tostring(zoom):gsub("%.", "_"),
+        caption = tostring(zoom) .. "x",
+        tags = { action = "pip_zoom", zoom = zoom },
+      })
+    end
+    pip_header.add({
+      type = "button",
+      name = "agent_bridge_pip_close",
+      caption = "X",
+      tags = { action = "pip_close" },
+    })
+
+    local pip_agent = storage.agents[spec.pip_agent_id]
+    if pip_agent and pip_agent.entity and pip_agent.entity.valid then
+      local cam = frame.add({
+        type = "camera",
+        name = "agent_bridge_pip_camera",
+        position = pip_agent.entity.position,
+        surface_index = pip_agent.entity.surface.index,
+        zoom = spec.pip_zoom or 0.5,
+      })
+      cam.entity = pip_agent.entity
+      cam.style.minimal_width = 256
+      cam.style.minimal_height = 192
+      cam.style.maximal_width = 256
+      cam.style.maximal_height = 192
+    else
+      local placeholder = frame.add({
+        type = "frame",
+        name = "agent_bridge_pip_offline",
+        direction = "vertical",
+      })
+      placeholder.style.minimal_width = 256
+      placeholder.style.minimal_height = 192
+      placeholder.add({
+        type = "label",
+        caption = "Target offline",
+      })
+    end
+  end
+end
+
+function M.refresh_all_guis()
+  for _, player in pairs(game.connected_players) do
+    if player and player.valid then
+      M.render_player_gui(player)
+    end
+  end
+end
+
+function M.update_pip_cameras()
+  for _, player in pairs(game.connected_players) do
+    if player and player.valid then
+      local spec = storage.spectators and storage.spectators[player.index]
+      if spec and spec.sidebar_open and spec.pip_agent_id then
+        local sidebar = player.gui.left["agent_bridge_sidebar"]
+        if sidebar and sidebar.valid then
+          local cam = sidebar["agent_bridge_pip_camera"]
+          local agent = storage.agents[spec.pip_agent_id]
+          if agent and agent.entity and agent.entity.valid then
+            if cam and cam.valid then
+              cam.position = agent.entity.position
+              cam.surface_index = agent.entity.surface.index
+              cam.zoom = spec.pip_zoom or 0.5
+              cam.entity = agent.entity
+            else
+              M.render_player_gui(player)
+            end
+          elseif cam and cam.valid then
+            M.render_player_gui(player)
+          end
+        end
+      end
+    end
+  end
+end
+
+local function exit_follow(player, spec)
+  pcall(function()
+    player.centered_on = nil
+  end)
+  pcall(function()
+    player.exit_remote_view()
+  end)
+  if spec.prev_character and spec.prev_character.valid and player.controller_type == defines.controllers.remote then
+    pcall(function()
+      player.set_controller({
+        type = defines.controllers.character,
+        character = spec.prev_character,
+      })
+    end)
+  end
+  spec.follow_agent_id = nil
+  spec.prev_controller_type = nil
+  spec.prev_character = nil
+end
+
+function M.on_agent_removed(agent_id, reason)
+  local agent = storage.agents and storage.agents[agent_id]
+  if agent then
+    M.destroy_agent_overlay(agent)
+  end
+
+  local label_reason = tostring(reason or "offline")
+  for _, player in pairs(game.connected_players) do
+    if player and player.valid then
+      local spec = M.ensure_spectator(player.index)
+      local changed = false
+      if spec.follow_agent_id == agent_id then
+        exit_follow(player, spec)
+        spec.notice = agent_id .. " went offline (" .. label_reason .. ")"
+        changed = true
+      end
+      if spec.pip_agent_id == agent_id then
+        spec.notice = agent_id .. " went offline (" .. label_reason .. ")"
+        changed = true
+      end
+      if changed or spec.sidebar_open then
+        M.render_player_gui(player)
+      else
+        ensure_toggle_chip(player)
+      end
+    end
+  end
+end
+
+function M.handle_gui_click(event)
+  local element = event.element
+  if not element or not element.valid then
+    return
+  end
+  local player = game.get_player(event.player_index)
+  if not player or not player.valid then
+    return
+  end
+  local spec = M.ensure_spectator(player.index)
+  local name = element.name or ""
+  local tags = element.tags or {}
+
+  if name == "agent_bridge_toggle_btn" then
+    spec.sidebar_open = not spec.sidebar_open
+    spec.notice = nil
+    M.render_player_gui(player)
+    return
+  end
+
+  if name == "agent_bridge_overlay_toggle" then
+    storage.overlay_enabled = not (storage.overlay_enabled == true)
+    M.sync_all_overlays()
+    M.refresh_all_guis()
+    return
+  end
+
+  if name == "agent_bridge_exit_follow" then
+    exit_follow(player, spec)
+    spec.notice = nil
+    M.render_player_gui(player)
+    return
+  end
+
+  if tags.action == "pip" and tags.agent_id then
+    spec.pip_agent_id = tostring(tags.agent_id)
+    spec.notice = nil
+    M.render_player_gui(player)
+    return
+  end
+
+  if tags.action == "pip_zoom" and type(tags.zoom) == "number" then
+    spec.pip_zoom = tags.zoom
+    M.render_player_gui(player)
+    return
+  end
+
+  if tags.action == "pip_close" then
+    spec.pip_agent_id = nil
+    M.render_player_gui(player)
+    return
+  end
+
+  if tags.action == "follow" and tags.agent_id then
+    local target_id = tostring(tags.agent_id)
+    local agent = storage.agents[target_id]
+    if agent and agent.entity and agent.entity.valid then
+      if not spec.follow_agent_id then
+        spec.prev_controller_type = player.controller_type
+        spec.prev_character = player.character
+      end
+      local ok = pcall(function()
+        player.set_controller({
+          type = defines.controllers.remote,
+          surface = agent.entity.surface,
+          position = agent.entity.position,
+        })
+        player.centered_on = agent.entity
+      end)
+      if ok then
+        spec.follow_agent_id = target_id
+        spec.notice = nil
+      end
+    else
+      spec.notice = target_id .. " is offline"
+    end
+    M.render_player_gui(player)
+  end
+end
+
+return M

@@ -1,0 +1,245 @@
+"""FastAPI REST and WebSocket server exposing the Factorio single-writer broker."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import pathlib
+from collections.abc import AsyncIterator
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from factorio_bridge.broker import BrokerError, FactorioBroker, RunLogger
+from factorio_bridge.models import (
+    AgentSummary,
+    DirectiveAckRequest,
+    DirectiveRecord,
+    DirectiveRequest,
+    ErrorDetail,
+    HealthStatus,
+    OverlayRequest,
+    RunEventsPage,
+    RunIndex,
+    RunSummary,
+    SpawnAgentRequest,
+)
+from factorio_bridge.rcon_client import PriorityRconClient, load_rcon_config, parse_env_file
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+
+
+def _resolve_cors_origins(env_path: pathlib.Path | None = None) -> list[str]:
+    file_values = parse_env_file(env_path if env_path is not None else REPO_ROOT / ".env")
+    raw = os.environ.get("DASHBOARD_ORIGIN") or file_values.get("DASHBOARD_ORIGIN") or "http://localhost:5173"
+    origins = [item.strip() for item in raw.split(",") if item.strip()]
+    if "http://localhost:5173" in origins and "http://127.0.0.1:5173" not in origins:
+        origins.append("http://127.0.0.1:5173")
+    return origins
+
+
+def _build_default_broker() -> FactorioBroker:
+    env_path = REPO_ROOT / ".env"
+    rcon_config = load_rcon_config(env_path)
+    runs_dir = pathlib.Path(os.environ.get("FACTORIO_RUNS_DIR") or (REPO_ROOT / "runs"))
+    rcon_client = PriorityRconClient(rcon_config)
+    run_logger = RunLogger(runs_dir)
+    return FactorioBroker(rcon_client, run_logger)
+
+
+def create_app(
+    broker: FactorioBroker | None = None,
+    *,
+    start_poller: bool = True,
+    cors_origins: list[str] | None = None,
+) -> FastAPI:
+    active_broker = broker if broker is not None else _build_default_broker()
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await active_broker.start(start_poller=start_poller)
+        try:
+            yield
+        finally:
+            await active_broker.stop()
+
+    app = FastAPI(
+        title="Factorio Agent Bridge",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.state.broker = active_broker
+
+    origins = cors_origins if cors_origins is not None else _resolve_cors_origins()
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.exception_handler(BrokerError)
+    async def _broker_error_handler(_request: Any, exc: BrokerError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"ok": False, "error": exc.error.model_dump()},
+        )
+
+    @app.get("/api/health", response_model=HealthStatus)
+    async def get_health() -> HealthStatus:
+        return active_broker.get_health()
+
+    @app.post("/api/reset")
+    async def post_reset() -> dict[str, Any]:
+        return await active_broker.reset()
+
+    @app.get("/api/agents", response_model=list[AgentSummary])
+    async def get_agents() -> list[AgentSummary]:
+        return await active_broker.list_agents()
+
+    @app.post("/api/agents", response_model=AgentSummary, status_code=201)
+    async def post_agent(req: SpawnAgentRequest) -> AgentSummary:
+        return await active_broker.spawn_agent(
+            req.agent_id,
+            parent_agent_id=req.parent_agent_id,
+            role=req.role,
+            starter_kit=req.starter_kit,
+            position=req.position,
+            force=req.force,
+        )
+
+    @app.delete("/api/agents/{agent_id}")
+    async def delete_agent(agent_id: str) -> dict[str, Any]:
+        return await active_broker.despawn_agent(agent_id)
+
+    @app.get("/api/agents/{agent_id}/state")
+    async def get_agent_state(agent_id: str) -> dict[str, Any]:
+        return await active_broker.get_agent_state(agent_id)
+
+    @app.post("/api/agents/{agent_id}/actions/{action}")
+    async def post_agent_action(
+        agent_id: str,
+        action: str,
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await active_broker.dispatch_action(agent_id, action, body or {})
+
+    @app.post("/api/agents/{agent_id}/pause")
+    async def post_agent_pause(agent_id: str) -> dict[str, Any]:
+        return await active_broker.pause_agent(agent_id)
+
+    @app.post("/api/agents/{agent_id}/resume")
+    async def post_agent_resume(agent_id: str) -> dict[str, Any]:
+        return await active_broker.resume_agent(agent_id)
+
+    @app.post("/api/agents/{agent_id}/directive", response_model=DirectiveRecord, status_code=201)
+    async def post_agent_directive(agent_id: str, req: DirectiveRequest) -> DirectiveRecord:
+        return await active_broker.add_directive(agent_id, req.text, pause=req.pause)
+
+    @app.post(
+        "/api/agents/{agent_id}/directives/{directive_id}/ack",
+        response_model=DirectiveRecord,
+    )
+    async def post_agent_directive_ack(
+        agent_id: str,
+        directive_id: str,
+        req: DirectiveAckRequest,
+    ) -> DirectiveRecord:
+        return await active_broker.ack_directive(
+            agent_id,
+            directive_id,
+            status=req.status,
+            note=req.note,
+        )
+
+    @app.post("/api/overlay")
+    async def post_overlay(req: OverlayRequest) -> dict[str, Any]:
+        return await active_broker.set_overlay_enabled(req.enabled)
+
+    @app.get("/api/runs", response_model=list[RunSummary])
+    async def get_runs() -> list[RunSummary]:
+        return active_broker.run_logger.list_runs()
+
+    @app.get("/api/runs/{run_id:path}/index", response_model=RunIndex)
+    async def get_run_index(run_id: str) -> RunIndex:
+        try:
+            return active_broker.run_logger.get_run_index(run_id)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=ErrorDetail(
+                    code="INVALID_RUN_ID",
+                    message=str(exc),
+                    hint="Use a run_id matching ^[A-Za-z0-9_-]{1,64}$.",
+                ).model_dump(),
+            ) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=ErrorDetail(
+                    code="RUN_NOT_FOUND",
+                    message=str(exc),
+                    hint="List available runs via GET /api/runs.",
+                ).model_dump(),
+            ) from exc
+
+    @app.get("/api/runs/{run_id:path}/events", response_model=RunEventsPage)
+    async def get_run_events(
+        run_id: str,
+        after_seq: int = Query(default=0, ge=0),
+        limit: int = Query(default=500, ge=1, le=5000),
+        stride: int = Query(default=1, ge=1),
+    ) -> RunEventsPage:
+        try:
+            return active_broker.run_logger.get_run_events(
+                run_id,
+                after_seq=after_seq,
+                limit=limit,
+                stride=stride,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=ErrorDetail(
+                    code="INVALID_RUN_ID",
+                    message=str(exc),
+                    hint="Use a run_id matching ^[A-Za-z0-9_-]{1,64}$.",
+                ).model_dump(),
+            ) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=ErrorDetail(
+                    code="RUN_NOT_FOUND",
+                    message=str(exc),
+                    hint="List available runs via GET /api/runs.",
+                ).model_dump(),
+            ) from exc
+
+    @app.websocket("/ws/events")
+    async def ws_events(websocket: WebSocket) -> None:
+        client = await active_broker.ws_manager.connect(websocket)
+        try:
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await active_broker.ws_manager.disconnect(client)
+
+    return app
+
+
+def main() -> None:
+    file_values = parse_env_file(REPO_ROOT / ".env")
+    raw_port = os.environ.get("BRIDGE_PORT") or file_values.get("BRIDGE_PORT") or "8000"
+    port = int(raw_port)
+    uvicorn.run(create_app(), host="127.0.0.1", port=port)
+
+
+if __name__ == "__main__":
+    main()
