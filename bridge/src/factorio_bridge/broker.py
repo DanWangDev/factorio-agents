@@ -25,6 +25,7 @@ from factorio_bridge.actions import (
     validate_action_params,
 )
 from factorio_bridge.alerts import AlertCoalescer
+from factorio_bridge.dag import DagSnapshot
 from factorio_bridge.event_store import EventSink
 from factorio_bridge.models import (
     AgentSummary,
@@ -585,6 +586,7 @@ class FactorioBroker:
         self._last_poll_mono: float | None = None
         self._last_ups: float = 60.0
         self._last_telemetry: TelemetrySnapshot | None = None
+        self._dag_snapshot: dict[str, Any] | None = None
         self._last_world_event_id: int = 0
         self._missed_polls: int = 0
         self._active_mods: dict[str, str] = {}
@@ -1041,6 +1043,33 @@ class FactorioBroker:
             sent_after_id=after_id,
         )
         return snap
+
+    def get_dag_snapshot(self) -> dict[str, Any] | None:
+        """Return the latest published Milestone DAG snapshot, if any."""
+        return self._dag_snapshot
+
+    async def publish_dag_snapshot(self, snapshot: dict[str, Any] | DagSnapshot) -> dict[str, Any]:
+        """Validate, store, and emit a Milestone DAG snapshot as a `dag_update` event."""
+        try:
+            validated = (
+                snapshot
+                if isinstance(snapshot, DagSnapshot)
+                else DagSnapshot.model_validate(snapshot)
+            )
+        except ValidationError as exc:
+            err = ErrorDetail(
+                code="INVALID_PARAMS",
+                message=f"Invalid DagSnapshot payload: {exc}",
+                details={"errors": exc.errors()},
+                hint="Provide a valid DagSnapshot object matching bridge/src/factorio_bridge/dag.py.",
+            )
+            raise BrokerError(422, err) from exc
+
+        payload = validated.model_dump()
+        self._dag_snapshot = payload
+        tick = validated.tick if validated.tick > 0 else self._last_tick
+        await self._emit("dag_update", payload, tick=tick)
+        return payload
 
     async def spawn_agent(
         self,
@@ -1738,6 +1767,7 @@ class FactorioBroker:
         self.alert_coalescer.clear()
         self._last_world_event_id = 0
         self._last_telemetry = None
+        self._dag_snapshot = None
         self._last_poll_tick = None
         self._last_poll_mono = None
         self._missed_polls = 0
