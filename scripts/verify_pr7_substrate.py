@@ -254,12 +254,18 @@ async def _verify_live(env_path: pathlib.Path, *, skip_reset: bool) -> dict[str,
                     assert repaired["repaired"] is True
                     assert repaired["health_before"] < repaired["max_health"]
                     assert repaired["health_after"] == repaired["max_health"]
+                    e1_after_repair = await e1.get_state()
+                    remaining_packs = int(e1_after_repair.get("inventory", {}).get("repair-pack", 0))
+                    assert remaining_packs == 1, (
+                        f"Expected 1 repair-pack remaining after partial (<300 HP) repair, got {remaining_packs}"
+                    )
                     report["checks"]["repair_entity"] = {
                         "ok": True,
                         "unit_number": furnace_unit,
                         "health_before": repaired["health_before"],
                         "health_after": repaired["health_after"],
                         "max_health": repaired["max_health"],
+                        "remaining_repair_packs": remaining_packs,
                     }
 
                     # 6. Destroy the furnace -> verify entity_died world_event + ENTITY_LOST alert + SQLite WAL persistence

@@ -153,9 +153,6 @@ def _create_full_mod_lupa_harness() -> Any:
             for _, s in ipairs(slots) do
               if s.valid_for_read and s.name == name then
                 s.count = s.count + count
-                if name == "repair-pack" then
-                  s._durability_total = (s._durability_total or 0) + (count * 300)
-                end
                 return count
               end
             end
@@ -163,21 +160,29 @@ def _create_full_mod_lupa_harness() -> Any:
               valid_for_read = true,
               name = name,
               count = count,
-              _durability_total = (name == "repair-pack") and (count * 300) or nil,
+              durability = (name == "repair-pack") and 300 or nil,
+              prototype = (name == "repair-pack") and {{
+                get_durability = function(_quality) return 300 end,
+              }} or {{}},
             }}
             if name == "repair-pack" then
+              -- Matches real Factorio 2.0/2.1 LuaItemStack::drain_durability: mutates in-place and returns nil.
               function slot.drain_durability(amount)
-                if not slot.valid_for_read or (slot._durability_total or 0) <= 0 then
-                  return 0
+                if not slot.valid_for_read or (slot.count or 0) <= 0 then
+                  return
                 end
-                local drained = math.min(amount, slot._durability_total)
-                slot._durability_total = slot._durability_total - drained
-                slot.count = math.ceil(slot._durability_total / 300)
-                if slot._durability_total <= 0 then
+                local total = ((slot.count - 1) * 300) + (slot.durability or 300)
+                local drained = math.min(amount, total)
+                local rem = total - drained
+                if rem <= 0 then
                   slot.valid_for_read = false
                   slot.count = 0
+                  slot.durability = 0
+                else
+                  slot.count = math.ceil(rem / 300)
+                  local top = rem % 300
+                  slot.durability = (top == 0) and 300 or top
                 end
-                return drained
               end
             end
             slots[#slots + 1] = slot
@@ -192,11 +197,11 @@ def _create_full_mod_lupa_harness() -> Any:
                 local take = math.min(s.count, want - removed)
                 s.count = s.count - take
                 removed = removed + take
-                if s._durability_total then
-                  s._durability_total = math.max(0, s._durability_total - (take * 300))
-                end
                 if s.count <= 0 then
                   s.valid_for_read = false
+                  if s.durability ~= nil then
+                    s.durability = 0
+                  end
                 end
               end
             end
@@ -286,6 +291,9 @@ def _create_full_mod_lupa_harness() -> Any:
               prototype = {{
                 collision_box = {{ left_top = {{ x = -0.2, y = -0.2 }}, right_bottom = {{ x = 0.2, y = 0.2 }} }},
                 collision_mask = {{ layers = {{ player = true }} }},
+                has_flag = function(flag)
+                  return spec.flags ~= nil and spec.flags[flag] == true
+                end,
               }},
               crafting_queue = {{}},
               _main_inv = inv,
@@ -483,7 +491,7 @@ def test_lua_world_events_ring_buffer_throttle_and_entity_died() -> None:
     assert died_events[0]["owner_agent_id"] == "eng-1"
     assert died_events[0]["is_agent"] is False
 
-    # Ring buffer cap at 200 entries
+    # Ring buffer cap at 200 entries + collect_after does not clamp up to cursor after fresh save reset
     lua.execute(
         """
         local we = require("world_events")
@@ -492,8 +500,35 @@ def test_lua_world_events_ring_buffer_throttle_and_entity_died() -> None:
         end
         assert(#storage.world_events == 200, "ring buffer must be capped at 200")
         assert(storage.world_events[1].idx == 51, "oldest entries must be evicted FIFO")
+
+        -- Simulate fresh save reset where next_world_event_id restarts at 1
+        storage.world_events = {}
+        storage.next_world_event_id = 1
+        local after_reset = we.collect_after(50)
+        assert(after_reset.last_world_event_id == 0, "collect_after must report 0 on fresh save, not clamp to cursor 50")
+        we.push("task_failed", { agent_id = "eng-1", code = "PATH_BLOCKED" })
+        local after_one = we.collect_after(50)
+        assert(after_one.last_world_event_id == 1, "collect_after must report highest_issued=1, not cursor 50")
         """
     )
+
+
+@pytest.mark.unit
+def test_lua_spawn_agent_validates_reflex_before_create_entity() -> None:
+    lua, call_rpc = _create_full_mod_lupa_harness()
+    before_count = int(lua.eval("#_G._entities"))
+    bad = call_rpc(
+        {
+            "req_id": "s-bad",
+            "agent_id": "eng-bad",
+            "action": "spawn_agent",
+            "params": {"reflex_retreat_on_damage": "yes"},
+        }
+    )
+    assert bad["ok"] is False
+    assert bad["error"]["code"] == "INVALID_PARAMS"
+    assert int(lua.eval("#_G._entities")) == before_count
+    assert lua.eval('storage.agents["eng-bad"]') is None
 
 
 @pytest.mark.unit
@@ -569,6 +604,54 @@ def test_lua_60hz_reflex_retreat_on_damage_and_toggle() -> None:
     subtypes2 = [ev["subtype"] for ev in polled2["data"]["world_events"]]
     assert "reflex_retreat" not in subtypes2
 
+    # Re-enable reflex; verify boxed-in agent keeps active task AND lethal hit does NOT fire reflex_retreat
+    call_rpc(
+        {
+            "req_id": "r2",
+            "agent_id": "eng-1",
+            "action": "set_agent_reflex",
+            "params": {"reflex_retreat_on_damage": True},
+        }
+    )
+    call_rpc({"req_id": "w3", "agent_id": "eng-1", "action": "wait_ticks", "params": {"ticks": 300}})
+    lua.execute(
+        """
+        local agent = storage.agents["eng-1"]
+        agent.entity.position = { x = 0, y = 0 }
+        -- Block all candidate retreat positions (-6, 0), (-3, 0), (-1.5, 0)
+        _G._blocked_tiles["-6:0"] = true
+        _G._blocked_tiles["-3:0"] = true
+        _G._blocked_tiles["-2:0"] = true
+        local biter = { valid = true, name = "small-biter", force = game.forces["enemy"], position = { x = 3, y = 0 } }
+        game.tick = 500
+        agent.entity.health = 180
+        _G._registered_events[defines.events.on_entity_damaged]({
+          entity = agent.entity,
+          cause = biter,
+          force = game.forces["enemy"],
+          final_damage_amount = 20,
+          final_health = 180,
+        })
+        assert(agent.active_task.kind == "waiting", "boxed-in agent with no retreat target must not lose its active task")
+        _G._blocked_tiles = {}
+
+        -- Lethal hit (health == 0) must not trigger reflex_retreat
+        game.tick = 600
+        agent.entity.health = 0
+        _G._registered_events[defines.events.on_entity_damaged]({
+          entity = agent.entity,
+          cause = biter,
+          force = game.forces["enemy"],
+          final_damage_amount = 180,
+          final_health = 0,
+        })
+        assert(agent.active_task.kind == "waiting", "lethal hit must not start reflex retreat")
+        """
+    )
+    polled3 = call_rpc({"req_id": "pw3", "action": "poll_world_events", "params": {"after_world_event_id": polled2["data"]["last_world_event_id"]}})
+    subtypes3 = [ev["subtype"] for ev in polled3["data"]["world_events"]]
+    assert "reflex_retreat" not in subtypes3
+
 
 @pytest.mark.unit
 def test_lua_repair_entity_scan_hostiles_inspect_electric_and_batch() -> None:
@@ -636,14 +719,96 @@ def test_lua_repair_entity_scan_hostiles_inspect_electric_and_batch() -> None:
     no_pack = call_rpc({"req_id": "rp2", "agent_id": "eng-1", "action": "repair_entity", "params": {"unit_number": furnace_unit}})
     assert no_pack["ok"] is False and no_pack["error"]["code"] == "INSUFFICIENT_ITEMS"
 
-    # Give repair-pack and repair to full health
-    lua.execute('storage.agents["eng-1"].entity.insert({ name = "repair-pack", count = 1 })')
+    # Give 1 repair-pack and test BOTH:
+    # (a) partial repair (60 HP) preserves pack count=1 & remaining durability=240 (drain_durability returns nil!)
+    lua.execute(
+        f"""
+        for _, e in ipairs(_G._entities) do
+          if e.unit_number == {furnace_unit} then e.health = 140 end
+        end
+        storage.agents["eng-1"].entity.insert({{ name = "repair-pack", count = 1 }})
+        """
+    )
     repaired = call_rpc({"req_id": "rp3", "agent_id": "eng-1", "action": "repair_entity", "params": {"unit_number": furnace_unit}})
     assert repaired["ok"] is True
     assert repaired["data"]["repaired"] is True
-    assert repaired["data"]["health_before"] == 120
+    assert repaired["data"]["health_before"] == 140
     assert repaired["data"]["health_after"] == 200
     assert repaired["data"]["max_health"] == 200
+    lua.execute(
+        """
+        local inv = storage.agents["eng-1"].entity.get_main_inventory()
+        assert(inv.get_item_count("repair-pack") == 1, "partial repair (60 HP) must preserve pack count=1")
+        local found_dur = nil
+        for i = 1, #inv do
+          if inv[i].valid_for_read and inv[i].name == "repair-pack" then
+            found_dur = inv[i].durability
+          end
+        end
+        assert(found_dur == 240, "expected remaining durability 240, got " .. tostring(found_dur))
+        """
+    )
+
+    # (b) >= 300 HP repair exhausting the last fresh pack succeeds cleanly (healed == 300) instead of INSUFFICIENT_ITEMS
+    big_unit = int(
+        lua.eval(
+            """
+            (function()
+              local inv = storage.agents["eng-1"].entity.get_main_inventory()
+              inv.remove({ name = "repair-pack", count = 10 })
+              inv.insert({ name = "repair-pack", count = 1 })
+              local e = game.surfaces["nauvis"].create_entity({
+                name = "stone-wall",
+                type = "wall",
+                position = { x = 3, y = 1 },
+                force = game.forces["player"],
+                health = 100,
+                max_health = 500,
+              })
+              return e.unit_number
+            end)()
+            """
+        )
+    )
+    repaired_exhaust = call_rpc({"req_id": "rp4", "agent_id": "eng-1", "action": "repair_entity", "params": {"unit_number": big_unit}})
+    assert repaired_exhaust["ok"] is True
+    assert repaired_exhaust["data"]["repaired"] is True
+    assert repaired_exhaust["data"]["health_before"] == 100
+    assert repaired_exhaust["data"]["health_after"] == 400
+    assert repaired_exhaust["data"]["max_health"] == 500
+    assert int(lua.eval('storage.agents["eng-1"].entity.get_main_inventory().get_item_count("repair-pack")')) == 0
+
+    # (c) Reject non-repairable entities: character and prototype flag 'not-repairable'
+    eng2_unit = int(lua.eval('storage.agents["eng-2"].entity.unit_number'))
+    lua.execute(
+        """
+        storage.agents["eng-1"].entity.insert({ name = "repair-pack", count = 1 })
+        storage.agents["eng-2"].entity.health = 150
+        """
+    )
+    rep_char = call_rpc({"req_id": "rp5", "agent_id": "eng-1", "action": "repair_entity", "params": {"unit_number": eng2_unit}})
+    assert rep_char["ok"] is False and rep_char["error"]["code"] == "NOT_REPAIRABLE"
+
+    nr_unit = int(
+        lua.eval(
+            """
+            (function()
+              local e = game.surfaces["nauvis"].create_entity({
+                name = "land-mine",
+                type = "land-mine",
+                position = { x = 3, y = -1 },
+                force = game.forces["player"],
+                health = 5,
+                max_health = 15,
+                flags = { ["not-repairable"] = true },
+              })
+              return e.unit_number
+            end)()
+            """
+        )
+    )
+    rep_flag = call_rpc({"req_id": "rp6", "agent_id": "eng-1", "action": "repair_entity", "params": {"unit_number": nr_unit}})
+    assert rep_flag["ok"] is False and rep_flag["error"]["code"] == "NOT_REPAIRABLE"
 
     # Spawn enemy hostiles at varying distances and test scan_hostiles sorting + limit cap
     lua.execute(
@@ -896,7 +1061,7 @@ class _FakeBatchRconClient:
             after_id = int(params.get("after_world_event_id") or 0)
             self.telemetry_after_ids.append(after_id)
             new_events = [ev for ev in self.world_events if ev["id"] > after_id]
-            last_id = max([after_id, *(ev["id"] for ev in self.world_events)])
+            last_id = max((ev["id"] for ev in self.world_events), default=0)
             return RpcResponse(
                 tick=self.tick,
                 ok=True,
@@ -1143,6 +1308,20 @@ def test_batch_endpoint_sdk_validation_and_paused_agent_handling(tmp_path: pathl
             assert unk_exc.value.status_code == 400
             assert unk_exc.value.code == "UNKNOWN_ACTION"
 
+            # Admin / internal RPCs rejected cleanly with 400 UNKNOWN_ACTION
+            for forbidden_rpc in (
+                "spawn_agent",
+                "set_agent_paused",
+                "set_overlay_enabled",
+                "set_agent_reflex",
+            ):
+                with pytest.raises(FactorioApiError) as admin_exc:
+                    client.execute_batch(
+                        [{"agent_id": "eng-1", "action": forbidden_rpc, "params": {}}]
+                    )
+                assert admin_exc.value.status_code == 400
+                assert admin_exc.value.code == "UNKNOWN_ACTION"
+
     # Async SDK execute_batch + MCP auto-registration check
     async def _run_async() -> None:
         transport = httpx.ASGITransport(app=app)
@@ -1164,6 +1343,139 @@ def test_batch_endpoint_sdk_validation_and_paused_agent_handling(tmp_path: pathl
             await srv._factorio_close()  # type: ignore[attr-defined]
 
     asyncio.run(_run_async())
+
+
+@pytest.mark.unit
+def test_broker_concurrent_world_events_no_duplicates_and_server_reset_recovery(
+    tmp_path: pathlib.Path,
+) -> None:
+    async def _run() -> None:
+        class _SlowTelemetryRcon(_FakeBatchRconClient):
+            async def send_rpc(
+                self,
+                action: str,
+                *,
+                agent_id: str | None = None,
+                params: dict[str, Any] | None = None,
+                priority: int = 1,
+            ) -> RpcResponse:
+                resp = await super().send_rpc(
+                    action,
+                    agent_id=agent_id,
+                    params=params,
+                    priority=priority,
+                )
+                if action == "get_telemetry":
+                    await asyncio.sleep(0.01)
+                return resp
+
+        rcon = _SlowTelemetryRcon()
+        run_logger = RunLogger(tmp_path / "runs", run_id="concurrency-reset-run")
+        store = SqliteEventStore(
+            tmp_path / "concurrency.sqlite3",
+            run_id_provider=lambda: run_logger.run_id,
+        )
+        broker = FactorioBroker(
+            rcon,  # type: ignore[arg-type]
+            run_logger,
+            poll_interval_s=10.0,
+        )
+        broker.add_event_sink(store)
+
+        await broker.start(start_poller=False)
+        try:
+            await broker.spawn_agent("eng-1")
+            rcon.world_events.extend(
+                [
+                    {
+                        "id": 1,
+                        "tick": 120,
+                        "subtype": "task_failed",
+                        "agent_id": "eng-1",
+                        "task_id": "eng-1-t1",
+                        "kind": "walking",
+                        "code": "PATH_BLOCKED",
+                        "message": "Blocked 1",
+                    },
+                    {
+                        "id": 2,
+                        "tick": 125,
+                        "subtype": "task_failed",
+                        "agent_id": "eng-1",
+                        "task_id": "eng-1-t2",
+                        "kind": "walking",
+                        "code": "PATH_BLOCKED",
+                        "message": "Blocked 2",
+                    },
+                ]
+            )
+
+            # Overlap poll_telemetry_once and get_telemetry(fresh=True) -> zero duplicate world_event emissions
+            await asyncio.gather(
+                broker.poll_telemetry_once(),
+                broker.get_telemetry(fresh=True),
+            )
+            we_rows = store.query_events("concurrency-reset-run", kind="world_event")
+            assert [r["payload"]["id"] for r in we_rows] == [1, 2]
+
+            # Advance cursor to 5, then simulate out-of-band Factorio restart on fresh save with new events 1..2
+            rcon.world_events.append(
+                {
+                    "id": 5,
+                    "tick": 140,
+                    "subtype": "task_failed",
+                    "agent_id": "eng-1",
+                    "task_id": "eng-1-t5",
+                    "kind": "walking",
+                    "code": "PATH_BLOCKED",
+                    "message": "Before restart",
+                }
+            )
+            await broker.poll_telemetry_once()
+            assert broker._last_world_event_id == 5
+
+            # Factorio restarts out-of-band: world_events reset to IDs 1 and 2
+            rcon.world_events = [
+                {
+                    "id": 1,
+                    "tick": 30,
+                    "subtype": "task_failed",
+                    "agent_id": "eng-1",
+                    "task_id": "eng-1-fresh-1",
+                    "kind": "walking",
+                    "code": "PATH_BLOCKED",
+                    "message": "After restart 1",
+                },
+                {
+                    "id": 2,
+                    "tick": 40,
+                    "subtype": "task_failed",
+                    "agent_id": "eng-1",
+                    "task_id": "eng-1-fresh-2",
+                    "kind": "walking",
+                    "code": "PATH_BLOCKED",
+                    "message": "After restart 2",
+                },
+            ]
+            # First poll detects regression (last_world_event_id=2 < cursor=5) and resets cursor to 0
+            await broker.poll_telemetry_once()
+            assert broker._last_world_event_id == 0
+
+            # Next poll queries after_world_event_id=0 and receives fresh events 1 and 2
+            await broker.poll_telemetry_once()
+            assert broker._last_world_event_id == 2
+            all_we = store.query_events("concurrency-reset-run", kind="world_event")
+            fresh_ids = [
+                r["payload"]["task_id"]
+                for r in all_we
+                if str(r["payload"].get("task_id", "")).startswith("eng-1-fresh-")
+            ]
+            assert fresh_ids == ["eng-1-fresh-1", "eng-1-fresh-2"]
+        finally:
+            await broker.stop()
+            store.close()
+
+    asyncio.run(_run())
 
 
 # ---------------------------------------------------------------------------

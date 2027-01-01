@@ -596,6 +596,7 @@ class FactorioBroker:
         self._poller_task: asyncio.Task[None] | None = None
         self._stopping = False
         self._connect_lock = asyncio.Lock()
+        self._world_event_lock = asyncio.Lock()
 
     def add_event_sink(self, sink: EventSink) -> None:
         """Register an async EventSink notified on every emitted EventEnvelope."""
@@ -852,41 +853,59 @@ class FactorioBroker:
         world_events: list[WorldEventRecord],
         last_world_event_id: int,
         fallback_tick: int,
+        *,
+        sent_after_id: int | None = None,
     ) -> None:
-        prev_id = self._last_world_event_id
-        max_id = max(prev_id, int(last_world_event_id or 0))
-        for we in world_events:
-            if we.id <= prev_id:
-                continue
-            if we.id > max_id:
-                max_id = we.id
-            payload = we.model_dump(by_alias=True, exclude_none=True)
-            we_agent = we.agent_id or we.owner_agent_id
-            we_tick = we.tick or fallback_tick
-            await self._emit(
-                "world_event",
-                payload,
-                tick=we_tick,
-                agent_id=we_agent,
+        async with self._world_event_lock:
+            server_last_id = int(last_world_event_id or 0)
+            effective_sent = (
+                self._last_world_event_id
+                if sent_after_id is None
+                else int(sent_after_id)
             )
-            alert = self.alert_coalescer.ingest(we)
-            if alert is not None:
-                alert_agent = alert.get("agent_id") or alert.get("owner_agent_id") or we_agent
+            if server_last_id < effective_sent:
+                # Out-of-band Factorio server restart on a fresh save: reset cursor so 1..N are fetched next poll.
+                if self._last_world_event_id >= effective_sent:
+                    self._last_world_event_id = 0
+                return
+
+            prev_id = self._last_world_event_id
+            to_emit = [we for we in world_events if we.id > prev_id]
+            max_id = max(prev_id, server_last_id)
+            for we in to_emit:
+                if we.id > max_id:
+                    max_id = we.id
+            # Advance cursor synchronously before yielding on _emit so overlapping callers never duplicate events.
+            self._last_world_event_id = max_id
+
+            for we in to_emit:
+                payload = we.model_dump(by_alias=True, exclude_none=True)
+                we_agent = we.agent_id or we.owner_agent_id
+                we_tick = we.tick or fallback_tick
                 await self._emit(
-                    "alert",
-                    alert,
+                    "world_event",
+                    payload,
                     tick=we_tick,
-                    agent_id=str(alert_agent) if alert_agent else None,
+                    agent_id=we_agent,
                 )
-        self._last_world_event_id = max_id
+                alert = self.alert_coalescer.ingest(we)
+                if alert is not None:
+                    alert_agent = alert.get("agent_id") or alert.get("owner_agent_id") or we_agent
+                    await self._emit(
+                        "alert",
+                        alert,
+                        tick=we_tick,
+                        agent_id=str(alert_agent) if alert_agent else None,
+                    )
 
     async def poll_telemetry_once(self) -> TelemetrySnapshot | None:
         try:
             if not self.rcon.is_connected or not self._rcon_ok:
                 await self.ensure_connected()
+            after_id = self._last_world_event_id
             resp = await self.rcon.send_rpc(
                 "get_telemetry",
-                params={"after_world_event_id": self._last_world_event_id},
+                params={"after_world_event_id": after_id},
                 priority=PRIORITY_TELEMETRY,
             )
             if not resp.ok or not isinstance(resp.data, dict):
@@ -932,12 +951,12 @@ class FactorioBroker:
                         agent_id=landmark.agent_id,
                     )
 
-            if snap.world_events or snap.last_world_event_id > self._last_world_event_id:
-                await self._process_world_events(
-                    snap.world_events,
-                    snap.last_world_event_id,
-                    snap.tick,
-                )
+            await self._process_world_events(
+                snap.world_events,
+                snap.last_world_event_id,
+                snap.tick,
+                sent_after_id=after_id,
+            )
 
             await self._emit("telemetry", snap.model_dump(), tick=snap.tick)
             return snap
@@ -1001,9 +1020,10 @@ class FactorioBroker:
                 self._annotate_agent(agent)
             self._last_telemetry.reservations = self.reservations.list_reservations()
             return self._last_telemetry
+        after_id = self._last_world_event_id
         resp = await self._rpc_or_raise(
             "get_telemetry",
-            params={"after_world_event_id": self._last_world_event_id},
+            params={"after_world_event_id": after_id},
             priority=PRIORITY_TELEMETRY,
         )
         snap = TelemetrySnapshot.model_validate(resp.data if isinstance(resp.data, dict) else {})
@@ -1014,12 +1034,12 @@ class FactorioBroker:
         self._last_telemetry = snap
         self._last_tick = max(self._last_tick, snap.tick)
         self._overlay_enabled = snap.overlay_enabled
-        if snap.world_events or snap.last_world_event_id > self._last_world_event_id:
-            await self._process_world_events(
-                snap.world_events,
-                snap.last_world_event_id,
-                snap.tick,
-            )
+        await self._process_world_events(
+            snap.world_events,
+            snap.last_world_event_id,
+            snap.tick,
+            sent_after_id=after_id,
+        )
         return snap
 
     async def spawn_agent(

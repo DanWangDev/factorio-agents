@@ -12,10 +12,11 @@ Base URL default: `http://127.0.0.1:8000`.
 | `GET` | `/api/telemetry?fresh=false` | Returns the latest `TelemetrySnapshot` (cached from the 2 Hz poller or polled live when `fresh=true`). |
 | `POST` | `/api/reset` | Clears in-memory directives/pause state, rotates `RunLogger` atomically to a fresh `runs/<run_id>.jsonl`, and reconciles Lua state. |
 | `GET` | `/api/agents` | Lists all active agents reconciled from authoritative Lua `storage.agents`. |
-| `POST` | `/api/agents` | Spawns an agent (`agent_id`, optional `parent_agent_id`, `role`, `color`, `starter_kit`: `"freeplay" \| "empty"`, `position`, `force`). Returns `201`. |
+| `POST` | `/api/agents` | Spawns an agent (`agent_id`, optional `parent_agent_id`, `role`, `color`, `starter_kit`: `"freeplay" \| "empty"`, `position`, `force`, `reflex_retreat_on_damage`: `true \| false`). Returns `201`. |
 | `DELETE` | `/api/agents/{agent_id}` | Despawns an agent character, destroys its `LuaRenderObject`s, and clears pending directives. |
 | `GET` | `/api/agents/{agent_id}/state` | Returns live character position, health, pause status, active task, inventory, crafting queue, stats, and `pending_directives`. |
 | `POST` | `/api/agents/{agent_id}/actions/{action}` | Validates parameters against `ACTION_REGISTRY`, mirrors optional `thought` (`<= 48` chars), dispatches via RCON, and optionally polls multi-tick tasks (`await_completion`). |
+| `POST` | `/api/batch` | Validates 1–16 gameplay ops (`{"ops": [{"agent_id", "action", "params"}, ...]}`) against `ACTION_REGISTRY` (rejecting admin/internal RPCs and nested `batch`), skips paused agents per-op, and executes all remaining ops in a single Lua tick (1 RCON RTT). |
 | `POST` | `/api/agents/{agent_id}/pause` | Lua-first pause (`set_agent_paused(true)` then commits broker pause state and interrupts active `await_completion` waiters). |
 | `POST` | `/api/agents/{agent_id}/resume` | Lua-first resume (`set_agent_paused(false)` then clears broker pause state). |
 | `POST` | `/api/agents/{agent_id}/directive` | Appends an operator directive (`text`, optional `pause: true` for atomic Send & Pause) in `"queued"` state. |
@@ -45,7 +46,7 @@ Every JSONL line in `runs/<run_id>.jsonl` and every WebSocket text frame shares 
 }
 ```
 
-- **Current `kind` values:** `"telemetry"`, `"agent_action"`, `"agent_thought"`, `"control"`, `"error"`, `"map_landmark"`, `"reservation"`. Future Phase 2 releases may add additive kinds (such as `"world_event"` per [ADR 0006](adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md)); consumers should ignore or render unknown kinds gracefully.
+- **Current `kind` values:** `"telemetry"`, `"agent_action"`, `"agent_thought"`, `"control"`, `"error"`, `"map_landmark"`, `"reservation"`, `"world_event"` (bounded Factorio ring-buffer events: `entity_damaged`, `entity_died`, `reflex_retreat`, `task_failed`), `"alert"` (chunk-coalesced incidents from `AlertCoalescer`: `SECTOR_ATTACKED`, `ENTITY_LOST`, `REFLEX_RETREAT`, `TASK_FAILED`), and `"dag_update"` (reserved for Phase 2 planning/DAG updates per [ADR 0006](adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md)); consumers should ignore or render unknown kinds gracefully.
 - **Backpressure:** Each WebSocket client has a bounded 64-frame queue and 5 s send timeout. Oldest `telemetry` frames are dropped first; slow consumers blocking discrete events are closed with code `1008`.
 - **SDK streaming:** `FactorioAgentClient.stream_events(after_seq=...)` replays missed events via `/api/runs/{run_id}/events` and seamlessly continues over `WS /ws/events` without duplicating `seq` numbers.
 
@@ -77,6 +78,7 @@ All MCP tools return compact JSON (`< 2 KB` typical) and default `agent_id` to t
 | `place_entity` | building | No | `name`, `x`, `y`, `direction="north"` (`north\|east\|south\|west`) |
 | `rotate_entity` | building | No | `unit_number` or `(x, y)`, `direction` or `reverse=false` |
 | `pick_up_entity` | building | No | `unit_number` or `(x, y)` (for placed buildings) |
+| `repair_entity` | building | No | `unit_number` or `(x, y)`, optional `amount` (drains real `repair-pack` durability within reach; rejects non-repairable entities/characters) |
 | `insert_items` | inventory | No | `item`, `count=1`, `unit_number` or `(x, y)`, `inventory="auto\|fuel\|input\|chest\|ammo"` |
 | `take_items` | inventory | No | `item`, `count=50`, `unit_number` or `(x, y)`, `inventory="auto\|output\|fuel\|input\|chest\|ammo"` |
 | `set_recipe` | factory | No | `recipe` (or `null` to clear), `unit_number` or `(x, y)` |
@@ -86,7 +88,8 @@ All MCP tools return compact JSON (`< 2 KB` typical) and default `agent_id` to t
 | `wait_ticks` | task | Yes | `ticks=60`, `await_completion=true` |
 | `scan_resources` | inspection | No | `radius=48`, `resource=null`, `limit=10`, optional `(x, y)` |
 | `scan_entities` | inspection | No | `radius=32`, `name`, `type`, `force`, `limit=25`, `offset=0`, optional `(x, y)` |
-| `inspect_entity` | inspection | No | `unit_number` or `(x, y)` |
+| `scan_hostiles` | inspection | No | `radius=48` (max `64`), `limit=20` (max `50`), optional `(x, y)` — distance-sorted enemy units, spawners, and worms |
+| `inspect_entity` | inspection | No | `unit_number` or `(x, y)` — returns health, status, inventories, recipe, owner, and `electric_network_id` (when connected to an electric network) |
 | `check_placement` | inspection | No | `name`, `x`, `y`, `direction="north"` |
 | `get_recipes` | inspection | No | `category`, `craftable_only=false`, `search`, `limit=20`, `offset=0` |
 | `get_technologies` | inspection | No | `researchable_only=true`, `search`, `limit=20`, `offset=0` |
@@ -118,8 +121,8 @@ All REST, SDK (`FactorioApiError`), and MCP errors follow `{ "ok": false, "error
 | `INVALID_PARAMS` / `UNKNOWN_ACTION` | `422` / `400` | Invalid parameter types, numeric direction, or unknown action name. Follow `error.hint`. |
 | `OUT_OF_REACH` | `400` | Target exceeds reach distance (~2.7 tiles resource, ~10 tiles build/interact). Call `move_to` closer. |
 | `COLLISION` | `400` | Build tile blocked. Retry at `details.nearest_valid_position` or call `check_placement`. |
-| `MISSING_ITEM` / `INVENTORY_FULL` | `400` | Missing crafting/building items (`details.missing`) or full character inventory. |
-| `INVALID_TARGET` | `400` | Wrong entity category (e.g. `mine_nearest` on a placed building instead of `pick_up_entity`, or vice versa). |
+| `MISSING_ITEM` / `INSUFFICIENT_ITEMS` / `INVENTORY_FULL` | `400` | Missing crafting/building items (`details.missing`), missing `repair-pack`, or full character inventory. |
+| `INVALID_TARGET` / `NOT_REPAIRABLE` / `NOT_DAMAGED` | `400` | Wrong entity category, non-repairable entity/character, or target already at full health. |
 | `RESOURCE_NOT_FOUND` / `ENTITY_NOT_FOUND` | `400` | No matching resource or entity in range. Call `scan_resources` or `scan_entities`. |
 | `REQUIRES_FLUID` / `CANNOT_HAND_CRAFT` / `RECIPE_LOCKED` | `400` | Resource needs mining fluid or recipe cannot be hand-crafted / is locked. |
 | `PATH_BLOCKED` | `400` | `request_path` could not reach destination; pick an unobstructed waypoint. |

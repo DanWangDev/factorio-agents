@@ -310,6 +310,20 @@ local function handle_spawn_agent(req)
   end
   local role = sanitize_role(params.role)
 
+  local reflex_retreat_on_damage = true
+  if params.reflex_retreat_on_damage ~= nil then
+    if type(params.reflex_retreat_on_damage) ~= "boolean" then
+      return make_err(
+        req.req_id,
+        "INVALID_PARAMS",
+        "reflex_retreat_on_damage must be a boolean",
+        {},
+        "Pass reflex_retreat_on_damage as true or false."
+      )
+    end
+    reflex_retreat_on_damage = params.reflex_retreat_on_damage
+  end
+
   local surface = game.surfaces["nauvis"] or game.surfaces[1]
   local force_name = params.force or "player"
   local force = game.forces[force_name] or game.forces["player"]
@@ -343,20 +357,6 @@ local function handle_spawn_agent(req)
     for _, item in ipairs(FREEPLAY_KIT) do
       entity.insert(item)
     end
-  end
-
-  local reflex_retreat_on_damage = true
-  if params.reflex_retreat_on_damage ~= nil then
-    if type(params.reflex_retreat_on_damage) ~= "boolean" then
-      return make_err(
-        req.req_id,
-        "INVALID_PARAMS",
-        "reflex_retreat_on_damage must be a boolean",
-        {},
-        "Pass reflex_retreat_on_damage as true or false."
-      )
-    end
-    reflex_retreat_on_damage = params.reflex_retreat_on_damage
   end
 
   local agent = {
@@ -1102,11 +1102,13 @@ local function handle_entity_damaged(event)
     and damaged_agent.reflex_retreat_on_damage ~= false
     and not damaged_agent.paused
     and is_hostile
+    and (entity.health or 0) > 0
+    and (event.final_health == nil or event.final_health > 0)
     and (game.tick - (damaged_agent.last_reflex_tick or -REFLEX_COOLDOWN_TICKS)) >= REFLEX_COOLDOWN_TICKS
   then
-    actions.cancel_active_task(damaged_agent, true)
     local retreat_target = compute_safe_retreat_target(entity, cause)
     if retreat_target then
+      actions.cancel_active_task(damaged_agent, true)
       damaged_agent.last_reflex_tick = game.tick
       pathing.start_move_to(damaged_agent, retreat_target, 1.0)
       if damaged_agent.active_task then

@@ -960,6 +960,28 @@ end
 
 local REPAIR_PACK_HP_PER_PACK = 300.0
 
+local function get_stack_max_durability(stack)
+  local ok_q, dur_q = pcall(function()
+    if stack.prototype and stack.prototype.get_durability then
+      return stack.prototype.get_durability(stack.quality)
+    end
+    return nil
+  end)
+  if ok_q and type(dur_q) == "number" and dur_q > 0 then
+    return dur_q
+  end
+  local ok, dur = pcall(function()
+    if stack.prototype and stack.prototype.get_durability then
+      return stack.prototype.get_durability()
+    end
+    return nil
+  end)
+  if ok and type(dur) == "number" and dur > 0 then
+    return dur
+  end
+  return REPAIR_PACK_HP_PER_PACK
+end
+
 local function consume_repair_pack_durability(inv, needed_hp)
   local healed = 0.0
   local remaining = needed_hp
@@ -976,15 +998,29 @@ local function consume_repair_pack_durability(inv, needed_hp)
           break
         end
         local ok_s, stack = pcall(function() return inv[i] end)
-        if ok_s and stack and stack.valid_for_read and stack.name == "repair-pack" then
-          local ok_d, drained = pcall(function()
-            return stack.drain_durability(remaining)
+        if ok_s and stack and stack.valid_for_read and stack.name == "repair-pack" and (stack.count or 0) > 0 then
+          local max_dur = get_stack_max_durability(stack)
+          local ok_bd, raw_bd = pcall(function() return stack.durability end)
+          local before_dur = (ok_bd and type(raw_bd) == "number") and raw_bd or max_dur
+          local before_total = ((stack.count - 1) * max_dur) + before_dur
+          local to_drain = math.min(remaining, before_total)
+          local ok_d = pcall(function()
+            stack.drain_durability(to_drain)
           end)
-          if ok_d and type(drained) == "number" and drained > 0 then
+          if ok_d then
             used_drain_api = true
-            healed = healed + drained
-            remaining = remaining - drained
-            drained_this_pass = drained_this_pass + drained
+            local after_total = 0.0
+            if stack.valid_for_read and (stack.count or 0) > 0 then
+              local ok_ad, raw_ad = pcall(function() return stack.durability end)
+              local after_dur = (ok_ad and type(raw_ad) == "number") and raw_ad or 0.0
+              after_total = ((stack.count - 1) * max_dur) + after_dur
+            end
+            local actual_drained = math.max(0.0, before_total - after_total)
+            if actual_drained > 0 then
+              healed = healed + actual_drained
+              remaining = remaining - actual_drained
+              drained_this_pass = drained_this_pass + actual_drained
+            end
           end
         end
       end
@@ -1028,6 +1064,27 @@ function M.repair_entity(agent, params)
       message = "Cannot repair entity '" .. target.name .. "' belonging to force '" .. tostring(target.force.name) .. "'",
       details = { unit_number = target.unit_number, name = target.name, force = target.force.name },
       hint = "Only friendly-force entities can be repaired.",
+    }
+  end
+
+  if target.type == "character" then
+    return nil, {
+      code = "NOT_REPAIRABLE",
+      message = "Entity '" .. target.name .. "' (type 'character') cannot be repaired with a repair-pack",
+      details = { unit_number = target.unit_number, name = target.name, type = target.type },
+      hint = "Target a repairable friendly building or vehicle.",
+    }
+  end
+
+  local ok_flag, not_repairable = pcall(function()
+    return target.prototype and target.prototype.has_flag and target.prototype.has_flag("not-repairable")
+  end)
+  if ok_flag and not_repairable == true then
+    return nil, {
+      code = "NOT_REPAIRABLE",
+      message = "Entity '" .. target.name .. "' has prototype flag 'not-repairable'",
+      details = { unit_number = target.unit_number, name = target.name, type = target.type },
+      hint = "Target a repairable friendly building or entity.",
     }
   end
 

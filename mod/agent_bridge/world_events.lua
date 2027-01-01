@@ -66,25 +66,21 @@ end
 function M.collect_after(after_id)
   M.ensure_storage()
   local cursor = tonumber(after_id) or 0
-  local out = {}
-  local last_id = cursor
   local highest_issued = (storage.next_world_event_id or 1) - 1
-  if highest_issued > last_id then
-    last_id = highest_issued
-  end
+  local out = {}
 
   for _, ev in ipairs(storage.world_events) do
     if ev and ev.id and ev.id > cursor then
       out[#out + 1] = ev
-      if ev.id > last_id then
-        last_id = ev.id
+      if ev.id > highest_issued then
+        highest_issued = ev.id
       end
     end
   end
 
   return {
     world_events = out,
-    last_world_event_id = last_id,
+    last_world_event_id = highest_issued,
   }
 end
 

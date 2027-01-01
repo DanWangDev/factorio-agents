@@ -1023,7 +1023,7 @@ class FactorioAgentClient:
         except (OSError, WebSocketException) as exc:
             raise _broker_unreachable_error(ws_url, exc) from exc
 
-    # --- Typed wrappers for all 19 ACTION_REGISTRY actions ---
+    # --- Typed wrappers for all 23 ACTION_REGISTRY actions ---
 
     async def move_to(
         self,
@@ -2202,7 +2202,7 @@ class SyncFactorioAgentClient:
             timeout_s=override_timeout,
         )
 
-    # --- Typed wrappers for all 19 ACTION_REGISTRY actions ---
+    # --- Typed wrappers for all 23 ACTION_REGISTRY actions ---
 
     def move_to(
         self,
