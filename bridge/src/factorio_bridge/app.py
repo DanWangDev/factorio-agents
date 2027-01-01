@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from factorio_bridge.broker import BrokerError, FactorioBroker, RunLogger
+from factorio_bridge.dag import DagSnapshot
 from factorio_bridge.event_store import SqliteEventStore
 from factorio_bridge.models import (
     AgentSummary,
@@ -113,6 +114,14 @@ def create_app(
     @app.get("/api/telemetry", response_model=TelemetrySnapshot)
     async def get_telemetry(fresh: bool = Query(default=False)) -> TelemetrySnapshot:
         return await active_broker.get_telemetry(fresh=fresh)
+
+    @app.get("/api/dag", response_model=DagSnapshot | None)
+    async def get_dag() -> dict[str, Any] | None:
+        return active_broker.get_dag_snapshot()
+
+    @app.post("/api/dag", response_model=DagSnapshot)
+    async def post_dag(req: DagSnapshot) -> dict[str, Any]:
+        return await active_broker.publish_dag_snapshot(req)
 
     @app.post("/api/reset")
     async def post_reset() -> dict[str, Any]:

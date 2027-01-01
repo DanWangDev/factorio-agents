@@ -18,6 +18,7 @@ import websockets
 from websockets.exceptions import WebSocketException
 
 from factorio_bridge.actions import Direction
+from factorio_bridge.dag import DagSnapshot
 from factorio_bridge.models import Position, ReservationArea
 
 DEFAULT_BROKER_URL = "http://127.0.0.1:8000"
@@ -791,6 +792,16 @@ class FactorioAgentClient:
 
     async def get_telemetry(self, *, fresh: bool = False) -> dict[str, Any]:
         return await self._request("GET", "/api/telemetry", params={"fresh": str(fresh).lower()})
+
+    async def get_dag_snapshot(self) -> dict[str, Any] | None:
+        return await self._request("GET", "/api/dag")
+
+    async def publish_dag_snapshot(
+        self,
+        snapshot: dict[str, Any] | DagSnapshot,
+    ) -> dict[str, Any]:
+        body = snapshot.model_dump() if isinstance(snapshot, DagSnapshot) else dict(snapshot)
+        return await self._request("POST", "/api/dag", json_body=body)
 
     async def reset_world(self) -> dict[str, Any]:
         return await self._request("POST", "/api/reset")
@@ -2028,6 +2039,16 @@ class SyncFactorioAgentClient:
 
     def get_telemetry(self, *, fresh: bool = False) -> dict[str, Any]:
         return self._request("GET", "/api/telemetry", params={"fresh": str(fresh).lower()})
+
+    def get_dag_snapshot(self) -> dict[str, Any] | None:
+        return self._request("GET", "/api/dag")
+
+    def publish_dag_snapshot(
+        self,
+        snapshot: dict[str, Any] | DagSnapshot,
+    ) -> dict[str, Any]:
+        body = snapshot.model_dump() if isinstance(snapshot, DagSnapshot) else dict(snapshot)
+        return self._request("POST", "/api/dag", json_body=body)
 
     def reset_world(self) -> dict[str, Any]:
         return self._request("POST", "/api/reset")

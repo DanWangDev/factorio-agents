@@ -59,7 +59,7 @@ Open [http://127.0.0.1:5173](http://127.0.0.1:5173) in your browser:
 
 - **Top Command Bar:** `LIVE` / `REPLAY` mode switcher, 4-state connection badge, live Tick / UPS / Research readout, `Pause All`, and the world-space `Overlay` toggle.
 - **2D Factory Map:** Y-down chunk grid (`32x32`), wheel-zoom-to-cursor, drag-pan, 60-step agent trails, parent-to-subagent delegation lines, landmarks, and colored **zone reservation rectangles**.
-- **Analytics Dock:** Switch between **Telemetry** (Top-5 items/min production/consumption + electric grid load) and **Agent Comparison** (per-agent `mined`, `crafted`, `placed`, server-attributed `owned_entities`, error rate, active zones, and Coordinator → Sub-Agent team rollups).
+- **Analytics Dock:** Switch between **Telemetry** (Top-5 items/min production/consumption + electric grid load), **Agent Comparison** (per-agent `mined`, `crafted`, `placed`, server-attributed `owned_entities`, error rate, active zones, and Coordinator → Sub-Agent team rollups), and **Milestone DAG** (live and replayable DAG version, Coordinator LLM call count, milestone status pills, clickable agent assignments, invariant readouts, and recent patch history).
 - **Agent Roster:** Expandable Agent → Sub-Agent cards with per-agent `Pause` / `Resume`, inventory, recent events, and operator directives (`Send` or `Send & Pause`).
 
 ### Desktop Factorio 2.1.28 LAN Spectator (Optional)
@@ -137,7 +137,33 @@ python scripts/verify_pr6_multiagent.py --perf-seconds 30
 
 ---
 
-## Step 7: Replay recorded runs offline
+## Step 7: Run the Milestone DAG + Gemini Swarm (`examples/gemini_swarm.py`)
+
+`examples/gemini_swarm.py` runs a concurrent multi-bot swarm (`coord-1` coordinator + `iron-1`, `copper-1`, and `scout-1` mounted under `parent_agent_id="coord-1"`) coordinated by `MilestoneDagReconciler` (`POST /api/dag` → `dag_update` events streamed live to the Dashboard **Milestone DAG** tab and recorded in `runs/<run_id>.jsonl`).
+
+### Zero-API-key heuristic mode (with optional live fault injection)
+
+Run immediately without any external LLM key, and pass `--inject-fault` to watch live `DONE -> DEGRADED -> Coordinator Patch -> Rebuild -> DONE` recovery in both Factorio and the Dashboard **Milestone DAG** tab:
+
+```sh
+python examples/gemini_swarm.py --mode heuristic --inject-fault
+```
+
+### Real Gemini Swarm mode (`GEMINI_API_KEY`)
+
+Install the optional LLM extra (`google-genai`), set `GEMINI_API_KEY`, and launch the event-driven patch-only Coordinator + concurrent short-context Gemini worker loops:
+
+```sh
+python -m pip install -e "./bridge[llm]"
+export GEMINI_API_KEY="your-api-key"
+python examples/gemini_swarm.py --mode gemini --model gemini-2.5-flash --coordinator-model gemini-2.5-flash
+```
+
+> With `--mode auto` (default), the runner automatically selects `gemini` when `GEMINI_API_KEY` and `google-genai` are available and falls back to `heuristic` otherwise. Pass `--duration 0` to keep the swarm running until `Ctrl+C`, or run `python scripts/verify_pr8_swarm.py --json` for the end-to-end fault-recovery verifier.
+
+---
+
+## Step 8: Replay recorded runs offline
 
 Every broker session writes an atomic JSONL event log to `runs/<run_id>.jsonl` containing telemetry snapshots, actions, thoughts, control events, errors, landmarks, and zone reservation transitions.
 

@@ -12,7 +12,18 @@ export type KnownEventKind =
   | "control"
   | "error"
   | "map_landmark"
-  | "reservation";
+  | "reservation"
+  | "world_event"
+  | "alert"
+  | "dag_update";
+
+export type MilestoneStatus =
+  | "PENDING"
+  | "READY"
+  | "RUNNING"
+  | "DONE"
+  | "DEGRADED"
+  | "BLOCKED";
 
 export type EventKind = KnownEventKind | (string & {});
 
@@ -270,6 +281,67 @@ export interface ProductionSample {
   productionWatts: number;
   consumptionWatts: number;
   networkCount: number;
+}
+
+export interface DoneRuleSummary {
+  kind: string;
+  item?: string | null;
+  min_value?: number;
+  technology?: string | null;
+  agent_id?: string | null;
+  zone?: string | null;
+  description?: string;
+}
+
+export interface InvariantRuleSummary {
+  kind: string;
+  item?: string | null;
+  min_value?: number;
+  agent_id?: string | null;
+  zone?: string | null;
+  degrade_after_s?: number;
+  description?: string;
+}
+
+export interface MilestoneNode {
+  id: string;
+  title: string;
+  role: string;
+  zone: string;
+  zone_center?: Position | null;
+  priority: number;
+  depends_on: string[];
+  status: MilestoneStatus;
+  assigned_agent_id: string | null;
+  done_rule?: DoneRuleSummary | null;
+  invariant_rule?: InvariantRuleSummary | null;
+  degraded_reason: string | null;
+  blocked_by: string[];
+  invariant_summary: string;
+}
+
+export interface DagPatchRecord {
+  dag_version: number;
+  base_dag_version: number;
+  scope: string;
+  reason: string;
+  author: string;
+  critical_override: boolean;
+  op_count: number;
+  summary: string;
+  applied_ts_ms: number;
+}
+
+export interface DagSnapshot {
+  dag_version: number;
+  goal: string;
+  coordinator_llm_calls: number;
+  tick: number;
+  updated_ts_ms: number;
+  status_counts: Record<string, number>;
+  nodes: MilestoneNode[];
+  assignments: Record<string, string>;
+  patch_history: DagPatchRecord[];
 }
 
 export interface ConnectionHealthInfo {
