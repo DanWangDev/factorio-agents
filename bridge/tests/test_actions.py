@@ -39,7 +39,7 @@ from factorio_bridge.rcon_client import (
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 MOD_DIR = REPO_ROOT / "mod" / "agent_bridge"
 
-EXPECTED_25_ACTIONS = {
+EXPECTED_26_ACTIONS = {
     "move_to",
     "mine_nearest",
     "craft_item",
@@ -58,6 +58,7 @@ EXPECTED_25_ACTIONS = {
     "scan_entities",
     "scan_hostiles",
     "scan_water_edges",
+    "scan_buildable_area",
     "inspect_entity",
     "check_placement",
     "get_recipes",
@@ -397,11 +398,11 @@ class _FakeActionLuaBackend:
 
 
 @pytest.mark.unit
-def test_action_registry_covers_all_25_actions_and_bounds() -> None:
-    assert set(ACTION_REGISTRY.keys()) == EXPECTED_25_ACTIONS
-    assert len(ACTION_REGISTRY) == 25
+def test_action_registry_covers_all_26_actions_and_bounds() -> None:
+    assert set(ACTION_REGISTRY.keys()) == EXPECTED_26_ACTIONS
+    assert len(ACTION_REGISTRY) == 26
 
-    # Valid minimal payloads for all 25 actions
+    # Valid minimal payloads for all 26 actions
     valid_samples: dict[str, dict[str, Any]] = {
         "move_to": {"x": 10.5, "y": -4.0},
         "mine_nearest": {"resource": "iron-ore", "count": 5},
@@ -421,6 +422,7 @@ def test_action_registry_covers_all_25_actions_and_bounds() -> None:
         "scan_entities": {},
         "scan_hostiles": {"radius": 48.0, "limit": 20},
         "scan_water_edges": {"radius": 48.0, "limit": 8},
+        "scan_buildable_area": {"radius": 32.0, "width": 8, "height": 8, "max_results": 4},
         "inspect_entity": {"unit_number": 42},
         "check_placement": {"name": "burner-mining-drill", "x": 1.0, "y": 2.0, "direction": "west"},
         "get_recipes": {},

@@ -560,6 +560,72 @@ local function deduct_one_unit_ingredients(char, recipe_proto)
   return deducted, nil
 end
 
+local function advance_script_craft_triggers(char, produced)
+  if not char or not char.valid or not char.force or not char.force.technologies then
+    return
+  end
+  if type(produced) ~= "table" or next(produced) == nil then
+    return
+  end
+
+  storage.script_craft_triggers = storage.script_craft_triggers or {}
+  local force_name = char.force.name or "player"
+  local force_progress = storage.script_craft_triggers[force_name]
+  if not force_progress then
+    force_progress = {}
+    storage.script_craft_triggers[force_name] = force_progress
+  end
+
+  local tech_names = {}
+  pcall(function()
+    for tname, _ in pairs(char.force.technologies) do
+      tech_names[#tech_names + 1] = tname
+    end
+  end)
+  table.sort(tech_names)
+
+  for _, tname in ipairs(tech_names) do
+    local tech = char.force.technologies[tname]
+    if tech and tech.enabled and not tech.researched then
+      local ok_trig, trigger = pcall(function()
+        return tech.prototype and tech.prototype.research_trigger
+      end)
+      if ok_trig and type(trigger) == "table" and trigger.type == "craft-item" then
+        local trigger_item = nil
+        if type(trigger.item) == "string" then
+          trigger_item = trigger.item
+        elseif type(trigger.item) == "table" and type(trigger.item.name) == "string" then
+          trigger_item = trigger.item.name
+        end
+
+        local crafted_qty = trigger_item and produced[trigger_item] or 0
+        if crafted_qty and crafted_qty > 0 then
+          local prereqs_met = true
+          pcall(function()
+            for _, ptech in pairs(tech.prerequisites or {}) do
+              if not ptech.researched then
+                prereqs_met = false
+                break
+              end
+            end
+          end)
+
+          if prereqs_met then
+            local next_count = (force_progress[tname] or 0) + crafted_qty
+            force_progress[tname] = next_count
+            local required = tonumber(trigger.count) or 1
+            if next_count >= required then
+              pcall(function()
+                tech.researched = true
+              end)
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
 local function complete_one_script_craft(agent, task)
   local char = agent.entity
   local inv = get_char_inv(char)
@@ -614,6 +680,9 @@ local function complete_one_script_craft(agent, task)
       end)
     end
   end
+
+  -- Advance Factorio 2.1 craft-item research_trigger technologies (e.g. lab -> automation-science-pack).
+  advance_script_craft_triggers(char, produced)
 
   task.deducted_ingredients = nil
   task.crafted_count = (task.crafted_count or 0) + 1
@@ -1906,7 +1975,21 @@ local function step_crafting_task(agent, task, tick)
     local qsize = char.crafting_queue_size or 0
     local qprog = char.crafting_queue_progress or 0
     if qsize == 0 then
-      agent.stats.crafted = (agent.stats.crafted or 0) + (task.requested_count or 1)
+      local crafted_qty = task.requested_count or 1
+      local recipe_proto = prototypes.recipe[task.recipe]
+      if recipe_proto then
+        local native_produced = {}
+        for _, prod in ipairs(recipe_proto.products or {}) do
+          if prod.type ~= "fluid" then
+            local qty = (prod.amount or prod.amount_min or 1) * crafted_qty
+            if qty > 0 then
+              native_produced[prod.name] = (native_produced[prod.name] or 0) + qty
+            end
+          end
+        end
+        advance_script_craft_triggers(char, native_produced)
+      end
+      agent.stats.crafted = (agent.stats.crafted or 0) + crafted_qty
       finish_task(agent, "completed", {
         recipe = task.recipe,
         crafted = task.requested_count,

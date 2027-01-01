@@ -31,11 +31,13 @@ from factorio_bridge.models import (
     HealthStatus,
     LlmCallRecord,
     LlmSummary,
+    MacroStatus,
     OverlayRequest,
     ReservationRecord,
     ReservationRenewRequest,
     ReservationRequest,
     ReservationResponse,
+    ResetAndRunMacroRequest,
     RunEventsPage,
     RunIndex,
     RunMetadataRecord,
@@ -47,7 +49,12 @@ from factorio_bridge.models import (
     SwarmCommandRequest,
     SwarmControlState,
     SwarmControlUpdateRequest,
+    SwarmLaunchRequest,
+    SwarmRunnerStatus,
+    SwarmStopRequest,
     TelemetrySnapshot,
+    WorldResetRequest,
+    WorldResetResponse,
 )
 from factorio_bridge.rcon_client import PriorityRconClient, load_rcon_config, parse_env_file
 
@@ -190,6 +197,36 @@ def create_app(
     @app.post("/api/reset")
     async def post_reset() -> dict[str, Any]:
         return await active_broker.reset()
+
+    @app.post("/api/world/reset", response_model=WorldResetResponse)
+    async def post_world_reset(req: WorldResetRequest | None = None) -> WorldResetResponse:
+        body = req if req is not None else WorldResetRequest()
+        return await active_broker.reset_factorio_world(body)
+
+    @app.post("/api/swarm/launch", response_model=SwarmRunnerStatus)
+    async def post_swarm_launch(req: SwarmLaunchRequest | None = None) -> SwarmRunnerStatus:
+        body = req if req is not None else SwarmLaunchRequest()
+        return await active_broker.launch_swarm(body)
+
+    @app.post("/api/swarm/stop", response_model=SwarmRunnerStatus)
+    async def post_swarm_stop(req: SwarmStopRequest | None = None) -> SwarmRunnerStatus:
+        body = req if req is not None else SwarmStopRequest()
+        return await active_broker.stop_swarm(body)
+
+    @app.get("/api/swarm/runner", response_model=SwarmRunnerStatus)
+    async def get_swarm_runner() -> SwarmRunnerStatus:
+        return active_broker.get_swarm_runner()
+
+    @app.post("/api/macros/reset-and-run", response_model=MacroStatus, status_code=202)
+    async def post_macro_reset_and_run(
+        req: ResetAndRunMacroRequest | None = None,
+    ) -> MacroStatus:
+        body = req if req is not None else ResetAndRunMacroRequest()
+        return await active_broker.start_reset_and_run_macro(body)
+
+    @app.get("/api/macros/{macro_id}", response_model=MacroStatus)
+    async def get_macro_status(macro_id: str) -> MacroStatus:
+        return active_broker.get_macro_status(macro_id)
 
     @app.get("/api/agents", response_model=list[AgentSummary])
     async def get_agents() -> list[AgentSummary]:

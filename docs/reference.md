@@ -8,21 +8,27 @@ Base URL default: `http://127.0.0.1:8000`.
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Reports `bridge_ok`, `rcon_ok`, `rcon_error`, `factorio_version`, `active_mods`, `run_id`, `tick`, `missed_polls`, and `overlay_enabled`. |
-| `GET` | `/api/telemetry?fresh=false` | Returns the latest `TelemetrySnapshot` (cached from the 2 Hz poller or polled live when `fresh=true`). |
-| `GET` | `/api/dag` | Returns the latest published `DagSnapshot` (or `null` when no Milestone DAG is active). |
-| `POST` | `/api/dag` | Validates and publishes a `DagSnapshot`, emitting `EventEnvelope(kind="dag_update")` onto `WS /ws/events`, `RunLogger`, and `EventSink`s. |
-| `POST` | `/api/dag/goal` | Updates the active swarm goal (`goal`, optional `preset`, `strategy`: `"append" \| "replan_tail"`), increments `goal_version`, and emits a `control` event (`action="goal_updated"`). |
-| `GET` | `/api/swarm/control` | Returns the live `SwarmControlState` (`goal`, `goal_version`, `preset`, `policy_mode`, `llm_frozen`, `auto_expand_phases`, `budget_cap_usd`, `max_rpm`). |
-| `POST` | `/api/swarm/control` | Partially updates `SwarmControlState` (e.g., freezing LLM calls or switching policy mode to `"heuristic"`). |
+| `GET` | `/api/health` | Reports `bridge_ok`, `rcon_ok`, `rcon_error`, `factorio_version`, `active_mods`, `run_id`, `tick`, `missed_polls`, `overlay_enabled`, and `map_seed`. |
+| `GET` | `/api/telemetry?fresh=false` | Returns the latest `TelemetrySnapshot` (cached from the 2 Hz poller or polled live when `fresh=true`, including `map_seed`). |
+| `GET` | `/api/dag` | Returns the latest published `DagSnapshot` (including `preset`, `mode`, `map_seed`, `runner_state`, and optional per-node `blocker`, or `null` when inactive). |
+| `POST` | `/api/dag` | Validates and publishes a `DagSnapshot`, emitting `EventEnvelope(kind="dag_update")` onto `WS /ws/events`, `RunLogger`, and `EventSink`s, and syncing the in-game `sync_mission_overlay` HUD. |
+| `POST` | `/api/dag/goal` | Updates the active swarm goal (`goal`, optional `preset`, `strategy`: `"append" \| "replan_tail"`), increments `goal_version`, syncs the in-game mission HUD, and emits a `control` event (`action="goal_updated"`). |
+| `GET` | `/api/swarm/control` | Returns the live `SwarmControlState` (`goal`, `goal_version`, `preset`, `mode`, `policy_mode`, `effective_policy_mode`, `runner_state`, `llm_frozen`, `auto_expand_phases`, `budget_cap_usd`, `max_rpm`). |
+| `POST` | `/api/swarm/control` | Partially updates `SwarmControlState` (e.g., freezing LLM calls or switching policy mode to `"heuristic"`) and syncs the in-game mission HUD. |
 | `GET` | `/api/swarm/commands?status=pending` | Lists queued or acknowledged `SwarmCommandRecord` operator commands. |
-| `POST` | `/api/swarm/commands` | Enqueues a swarm command (`reset_bot`, `retry_node`, `force_replan`, `inject_fault`, `save_checkpoint`). Returns `201`. |
+| `POST` | `/api/swarm/commands` | Enqueues a swarm command (`reset_bot`, `retry_node`, `force_replan`, `inject_fault`, `save_checkpoint`, `stop_swarm`). Returns `201`. |
 | `POST` | `/api/swarm/commands/{command_id}/ack` | Marks a queued swarm command `"acknowledged"` or `"failed"` with an optional `note`. |
 | `POST` | `/api/telemetry/llm` | Records an `LlmCallRecord` (tokens, latency, estimated USD cost, status, rationale) and emits `EventEnvelope(kind="llm_call")`. Returns `201`. |
 | `GET` | `/api/telemetry/llm/summary` | Returns rolling `LlmSummary` (totals, error/rate-limit counts, RPM, per-agent/model breakdown, recent calls). |
 | `POST` | `/api/checkpoints` | Triggers a Factorio `game.server_save(name)` checkpoint (`^[A-Za-z0-9_-]{1,48}$`) and records it in run metadata. |
 | `POST` | `/api/drills/{kind}` | Admin-only sandboxed crisis drill (`furnace_loss`, `power_outage`, `defense_drill`); never touches human-owned structures and is excluded from default MCP tools. |
-| `POST` | `/api/reset` | Clears in-memory directives/pause state, rotates `RunLogger` atomically to a fresh `runs/<run_id>.jsonl`, and reconciles Lua state. |
+| `POST` | `/api/reset` | Clears in-memory directives/pause state, rotates `RunLogger` atomically to a fresh `runs/<run_id>.jsonl`, clears the in-game mission HUD, and reconciles Lua state. |
+| `POST` | `/api/world/reset` | Operator-only world reset: stops optional managed swarm, enters single-writer RCON maintenance mode, wipes `/factorio/saves/*.zip` with optional `seed` / `peaceful_mode` override, reconnects RCON, and rotates `RunLogger`. Excluded from default MCP tools. |
+| `POST` | `/api/swarm/launch` | Operator-only managed launch of `examples/gemini_swarm.py` (`mode`, `preset`, `goal`, `model`, `coordinator_model`, `duration_s`, `inject_fault`, `budget_cap_usd`, `max_rpm`) with secret-redacted log capture. Excluded from default MCP tools. |
+| `POST` | `/api/swarm/stop` | Operator-only graceful stop (`stop_swarm` command + process-group signal + fallback tree kill) with optional agent/reservation cleanup. Excluded from default MCP tools. |
+| `GET` | `/api/swarm/runner` | Reports managed swarm runner `state`, `pid`, timestamps, `exit_code`, sanitized `config`, `gemini_key_available`, `active_macro`, and redacted `recent_logs`. |
+| `POST` | `/api/macros/reset-and-run` | Operator-only 5-step background macro (`stop_swarm` -> `world_reset` -> `broker_reset` -> `apply_goal_and_control` -> `launch_swarm`), returning `202 Accepted` and streaming `control` (`action="macro_progress"`) WS events. Excluded from default MCP tools. |
+| `GET` | `/api/macros/{macro_id}` | Returns live `MacroStatus` step breakdown, result, or error for a launched macro. |
 | `GET` | `/api/agents` | Lists all active agents reconciled from authoritative Lua `storage.agents`. |
 | `POST` | `/api/agents` | Spawns an agent (`agent_id`, optional `parent_agent_id`, `role`, `color`, `starter_kit`: `"freeplay" \| "empty"`, `position`, `force`, `reflex_retreat_on_damage`: `true \| false`). Returns `201`. |
 | `DELETE` | `/api/agents/{agent_id}` | Despawns an agent character, destroys its `LuaRenderObject`s, and clears pending directives. |
@@ -101,10 +107,11 @@ All MCP tools return compact JSON (`< 2 KB` typical) and default `agent_id` to t
 | `cancel_task` | task | No | *(none; allowed while paused)* |
 | `get_task_status` | task | No | `task_id=null` *(allowed while paused)* |
 | `wait_ticks` | task | Yes | `ticks=60`, `await_completion=true` |
-| `scan_resources` | inspection | No | `radius=48`, `resource=null`, `limit=10`, optional `(x, y)` |
+| `scan_resources` | inspection | No | `radius=48`, `resource=null`, `limit=10`, optional `(x, y)` — returns patch `bounds`, `center`, `nearest_tile`, and off-ore `perimeter_clear_tiles` |
 | `scan_entities` | inspection | No | `radius=32`, `name`, `type`, `force`, `limit=25`, `offset=0`, optional `(x, y)` |
 | `scan_hostiles` | inspection | No | `radius=48` (max `64`), `limit=20` (max `30`), optional `(x, y)` — distance-sorted enemy units, spawners, and worms |
-| `scan_water_edges` | inspection | No | `radius=48` (max `64`), `limit=8` (max `20`), optional `(x, y)` — distance-sorted valid `offshore-pump` shoreline placements with `output_position` |
+| `scan_water_edges` | inspection | No | `radius=48` (max `64`), `limit=8` (max `20`), optional `(x, y)` — distance-sorted valid `offshore-pump` shoreline placements with `output_position`, `inland_dir`, and `inland_clear_depth` |
+| `scan_buildable_area` | inspection | No | `radius=32` (max `48`), `width`/`height` (`1..16`), `avoid_resources=true`, `max_results=6` (max `12`), optional `origin`/`(x, y)` — returns clear buildable rectangles with `center`, `area`, `distance`, and `tree_count` |
 | `inspect_entity` | inspection | No | `unit_number` or `(x, y)` — returns health, status, inventories, recipe, owner, and `electric_network_id` (when connected to an electric network) |
 | `check_placement` | inspection | No | `name`, `x`, `y`, `direction="north"` |
 | `get_recipes` | inspection | No | `category`, `craftable_only=false`, `search`, `limit=20`, `offset=0` |
@@ -130,6 +137,10 @@ All REST, SDK (`FactorioApiError`), and MCP errors follow `{ "ok": false, "error
 | `BROKER_UNREACHABLE` | `503` | SDK/MCP cannot connect to the FastAPI broker. Start the stack (`python scripts/dev.py up` + `factorio-bridge`). |
 | `BROKER_TIMEOUT` | `504` | HTTP request to the broker timed out. Increase `timeout_s` or poll `get_task_status`. |
 | `RCON_UNREACHABLE` / `RCON_AUTH_FAILED` / `RCON_TIMEOUT` | `503` | Broker cannot reach or authenticate to Factorio RCON. Run `python scripts/dev.py doctor`. |
+| `WORLD_RESET_IN_PROGRESS` | `503` | Broker is in single-writer RCON maintenance mode during a Factorio world reset; retry once `world_reset_complete` fires. |
+| `OPERATION_IN_PROGRESS` / `SWARM_ALREADY_RUNNING` | `409` | Another lifecycle operation, macro, or managed swarm runner is already active. Wait or call `POST /api/swarm/stop`. |
+| `MACRO_NOT_FOUND` | `404` | Macro ID unknown or evicted. Check `GET /api/swarm/runner` for `active_macro`. |
+| `WORLD_RESET_FAILED` / `SWARM_LAUNCH_FAILED` | `500` | Docker compose reset or managed swarm subprocess spawn failed (`details` sanitized). |
 | `MOD_NOT_LOADED` / `DLC_ACTIVE` | `503` | `agent_bridge` mod missing or Space Age DLC enabled. Run `python scripts/dev.py reload-mod`. |
 | `NO_AGENT_BOUND` | `400` | MCP tool omitted `agent_id` before any agent was spawned/bound. Call `spawn_agent` first. |
 | `AGENT_NOT_FOUND` / `AGENT_ALREADY_EXISTS` | `404` / `409` | Target `agent_id` missing or duplicate. Inspect `/api/agents` or pick a new ID. |

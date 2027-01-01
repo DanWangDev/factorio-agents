@@ -367,8 +367,19 @@ function M.collect(params)
   local after_id = type(params) == "table" and params.after_world_event_id or 0
   local drained = world_events.collect_after(after_id)
 
+  local map_seed = nil
+  if surface then
+    local ok_seed, seed_val = pcall(function()
+      return surface.map_gen_settings and surface.map_gen_settings.seed
+    end)
+    if ok_seed and type(seed_val) == "number" then
+      map_seed = math.floor(seed_val)
+    end
+  end
+
   return {
     tick = game.tick,
+    map_seed = map_seed,
     overlay_enabled = storage.overlay_enabled == true,
     agents = agents,
     landmarks = storage.landmarks or {},

@@ -14,6 +14,7 @@ This directory records the locked architectural decisions for the Factorio multi
 | [0006](0006-tiered-control-frequency-and-policy-agnostic-broker.md) | Tiered control frequency and policy-agnostic broker | Accepted | 2026-12-29 | Partition control across 60 Hz in-Lua actuation, 2–15 Hz HTTP/WS fast loops, and 0.05–0.5 Hz strategic coordinators/evaluators over one policy-agnostic broker. |
 | [0007](0007-long-horizon-control-plane-and-live-intervention.md) | Long-horizon control plane, live intervention, and co-op safety primitives | Accepted | 2027-01-01 | Add broker-owned swarm control, commands, LLM telemetry, checkpoints, sandboxed drills, human-entity protection, and Factorio 2.1 shoreline/tree/delta-DAG primitives. |
 | [0008](0008-inter-agent-comms-overlay-and-console-control.md) | Inter-agent comms overlay, batch allowlist, and browser ops console | Accepted | 2027-01-01 | Add `message_agent` with `storage`-backed speech bubbles & 3s comm lines, `comms` events, Lua `handle_batch` gameplay allowlist, and Dashboard Mission/Logs/Roster/Tile console controls. |
+| [0009](0009-operator-lifecycle-macros-and-terrain-planner.md) | Operator lifecycle macros, in-game mission HUD, and upfront terrain planner | Accepted | 2027-01-01 | Add single-writer RCON maintenance mode, world reset/swarm runner/macro APIs, in-game `sync_mission_overlay`, script-craft trigger-tech unlock, `scan_buildable_area`, and 5-district `BaseLayoutPlanner`. |
 
 ## Authoring rules
 

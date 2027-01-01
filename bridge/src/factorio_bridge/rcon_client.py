@@ -229,6 +229,7 @@ class PriorityRconClient:
         self._writer: asyncio.StreamWriter | None = None
         self._req_id = 0
         self._gate = _PriorityGate()
+        self.last_map_seed: int | None = None
 
     @property
     def config(self) -> RconConfig:
@@ -416,6 +417,8 @@ class PriorityRconClient:
             raw_mods = ping.data.get("active_mods", {})
             active_mods = {str(k): str(v) for k, v in raw_mods.items()} if isinstance(raw_mods, dict) else {}
             tick = int(ping.tick)
+            raw_seed = ping.data.get("map_seed")
+            self.last_map_seed = int(raw_seed) if isinstance(raw_seed, (int, float)) and not isinstance(raw_seed, bool) else None
         except ModNotLoadedError:
             raw = await self.execute_sc(ACTIVE_MODS_LUA, priority=PRIORITY_CONTROL)
             try:

@@ -140,6 +140,10 @@ def generate_default_thought(action: str, params: dict[str, Any]) -> str:
         return _clip_thought(f"Scanning hostiles (r={_fmt_coord(params.get('radius', 48))})")
     if action == "scan_water_edges":
         return _clip_thought(f"Scanning water edges (r={_fmt_coord(params.get('radius', 48))})")
+    if action == "scan_buildable_area":
+        w = params.get("width", 8)
+        h = params.get("height", 8)
+        return _clip_thought(f"Scanning {w}x{h} buildable parcels")
     if action == "inspect_entity":
         unit = params.get("unit_number")
         return _clip_thought(f"Inspecting entity #{unit}" if unit is not None else "Inspecting entity")

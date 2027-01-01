@@ -1,0 +1,481 @@
+"""PR-11 unit tests: operator lifecycle macros, RCON maintenance mode, swarm runner, and secret redaction."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import pathlib
+from typing import Any
+from unittest.mock import patch
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from factorio_bridge.app import create_app
+from factorio_bridge.broker import (
+    BrokerError,
+    FactorioBroker,
+    RunLogger,
+    build_world_wipe_compose_args,
+    redact_secrets,
+    resolve_gemini_api_key,
+)
+from factorio_bridge.mcp_server import create_mcp_server
+from factorio_bridge.models import (
+    ResetAndRunMacroRequest,
+    RpcResponse,
+    SwarmLaunchRequest,
+    SwarmStopRequest,
+    WorldResetRequest,
+)
+from factorio_bridge.rcon_client import RconError
+
+
+class _FakeMaintenanceRcon:
+    """Fake PriorityRconClient tracking connect/close calls and recording RPC traffic."""
+
+    def __init__(self, *, map_seed: int = 424242) -> None:
+        self.is_connected = True
+        self.last_map_seed = map_seed
+        self.connect_calls = 0
+        self.close_calls = 0
+        self.rpcs: list[tuple[str, dict[str, Any]]] = []
+        self.agents: dict[str, dict[str, Any]] = {}
+        self.fail_connect_attempts = 0
+        self.tick = 120
+
+    async def connect(self) -> None:
+        self.connect_calls += 1
+        if self.fail_connect_attempts > 0:
+            self.fail_connect_attempts -= 1
+            raise RconError("Factorio still booting")
+        self.is_connected = True
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        self.is_connected = False
+
+    async def verify_mod_and_dlc(self) -> tuple[dict[str, str], str, int]:
+        return ({"base": "2.1.28", "agent_bridge": "0.1.0"}, "2.1.28", self.tick)
+
+    async def send_rpc(
+        self,
+        action: str,
+        *,
+        agent_id: str | None = None,
+        params: dict[str, Any] | None = None,
+        priority: int = 1,
+    ) -> RpcResponse:
+        del priority
+        payload = dict(params or {})
+        self.rpcs.append((action, payload))
+        if action == "get_telemetry":
+            return RpcResponse(
+                ok=True,
+                request_id="req-tel",
+                tick=self.tick,
+                data={
+                    "tick": self.tick,
+                    "ups": 60.0,
+                    "map_seed": self.last_map_seed,
+                    "agents": list(self.agents.values()),
+                    "items_produced_total": {},
+                    "items_produced_per_min": {},
+                    "power": {"network_count": 0, "production_watts": 0.0, "consumption_watts": 0.0},
+                    "research": {"current_research": None, "research_progress": 0.0, "completed_technologies": []},
+                    "world_events": [],
+                },
+            )
+        if action == "list_agents":
+            return RpcResponse(
+                ok=True,
+                request_id="req-list",
+                tick=self.tick,
+                data={"agents": list(self.agents.values())},
+            )
+        if action == "despawn_agent":
+            if agent_id:
+                self.agents.pop(agent_id, None)
+            return RpcResponse(
+                ok=True,
+                request_id="req-despawn",
+                tick=self.tick,
+                data={"despawned": True, "agent_id": agent_id},
+            )
+        if action == "sync_mission_overlay":
+            return RpcResponse(
+                ok=True,
+                request_id="req-mission",
+                tick=self.tick,
+                data={"synced": True},
+            )
+        if action == "sync_zone_overlays":
+            return RpcResponse(ok=True, request_id="req-zones", tick=self.tick, data={"synced": True})
+        return RpcResponse(ok=True, request_id="req-ok", tick=self.tick, data={"ok": True})
+
+
+class _FakeStdout:
+    def __init__(self, lines: list[bytes]) -> None:
+        self._queue: asyncio.Queue[bytes] = asyncio.Queue()
+        for line in lines:
+            self._queue.put_nowait(line)
+        self._queue.put_nowait(b"")
+
+    async def readline(self) -> bytes:
+        return await self._queue.get()
+
+
+class _FakeProcess:
+    """Fake asyncio.subprocess.Process supporting graceful signal or timeout-to-kill tests."""
+
+    def __init__(
+        self,
+        *,
+        pid: int = 42424,
+        stdout_lines: list[bytes] | None = None,
+        exit_on_signal: bool = True,
+        exit_code: int = 0,
+    ) -> None:
+        self.pid = pid
+        self.returncode: int | None = None
+        self.stdout = _FakeStdout(stdout_lines or [])
+        self._exit_on_signal = exit_on_signal
+        self._exit_code = exit_code
+        self._done = asyncio.Event()
+        self.signals_received: list[int] = []
+        self.terminated = False
+        self.killed = False
+
+    def finish(self, code: int = 0) -> None:
+        self.returncode = code
+        self._done.set()
+
+    def send_signal(self, sig: int) -> None:
+        self.signals_received.append(sig)
+        if self._exit_on_signal:
+            self.finish(self._exit_code)
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if self._exit_on_signal:
+            self.finish(self._exit_code)
+
+    def kill(self) -> None:
+        self.killed = True
+        self.finish(1)
+
+    async def wait(self) -> int:
+        await self._done.wait()
+        assert self.returncode is not None
+        return self.returncode
+
+
+@pytest.mark.unit
+def test_lifecycle_request_validation_and_mcp_exclusion() -> None:
+    # Seed bounds (uint32 only) and NaN/Inf rejection
+    with pytest.raises(ValidationError):
+        WorldResetRequest(seed=-1)
+    with pytest.raises(ValidationError):
+        WorldResetRequest(seed=2**32)
+    with pytest.raises(ValidationError):
+        WorldResetRequest(seed="42; rm -rf /")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        WorldResetRequest(timeout_s=math.nan)
+
+    with pytest.raises(ValidationError):
+        SwarmLaunchRequest(preset="invalid_preset")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        SwarmLaunchRequest(mode="turbo")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        SwarmLaunchRequest(model="gemini; rm -rf /")
+    with pytest.raises(ValidationError):
+        SwarmLaunchRequest(duration_s=math.inf)
+    with pytest.raises(ValidationError):
+        SwarmLaunchRequest(budget_cap_usd=math.nan)
+
+    req_ok = ResetAndRunMacroRequest(seed=1337, preset="green_science", mode="gemini", duration_s=540.0)
+    assert req_ok.seed == 1337
+    assert req_ok.preset == "green_science"
+
+    # Wipe compose argv passes override via -e env var and constant sh -c string (zero shell interpolation)
+    wipe_args = build_world_wipe_compose_args(seed=998877, peaceful_mode=True)
+    assert wipe_args[:2] == ["run", "--rm"]
+    assert "-e" in wipe_args
+    assert 'MAP_GEN_OVERRIDE_JSON={"seed":998877,"peaceful_mode":true}' in wipe_args
+    assert "--entrypoint" in wipe_args
+    assert "map-gen-override.json" in wipe_args[-1]
+
+    # Default MCP server must NEVER expose Docker/subprocess host lifecycle tools
+    mcp = create_mcp_server(expose_admin_tools=False)
+    tool_names = set(mcp._tool_manager._tools.keys())  # type: ignore[attr-defined]
+    for forbidden in (
+        "world_reset",
+        "reset_factorio_world",
+        "swarm_launch",
+        "launch_swarm",
+        "swarm_stop",
+        "stop_swarm",
+        "reset_and_run",
+        "run_reset_and_start_macro",
+    ):
+        assert forbidden not in tool_names
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_rcon_maintenance_mode_pauses_poller_and_recovers_on_docker_failure(tmp_path: pathlib.Path) -> None:
+    rcon = _FakeMaintenanceRcon(map_seed=424242)
+    run_logger = RunLogger(tmp_path / "runs")
+    compose_calls: list[list[str]] = []
+
+    async def failing_compose(args: list[str], cwd: pathlib.Path) -> tuple[int, str, str]:
+        del cwd
+        compose_calls.append(list(args))
+        if args[0] == "up":
+            return (1, "", "docker daemon unreachable")
+        return (0, "ok", "")
+
+    broker = FactorioBroker(
+        rcon,  # type: ignore[arg-type]
+        run_logger,
+        compose_runner=failing_compose,
+        reconnect_retry_interval_s=0.01,
+    )
+    await broker.start(start_poller=False)
+
+    # Enter maintenance: RCON closes, missed_polls stays 0, health/actions report WORLD_RESET_IN_PROGRESS
+    await broker.enter_maintenance("test_reset")
+    assert rcon.close_calls == 1
+    assert broker._maintenance_mode is True
+    health = broker.get_health()
+    assert health.rcon_ok is False
+    assert health.rcon_error is not None
+    assert health.rcon_error.code == "WORLD_RESET_IN_PROGRESS"
+
+    with pytest.raises(BrokerError) as exc_info:
+        await broker.dispatch_action("bot-1", "scan_resources", {})
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.error.code == "WORLD_RESET_IN_PROGRESS"
+
+    # Reconnect clears maintenance cleanly
+    rcon.fail_connect_attempts = 1
+    rec = await broker.exit_maintenance_and_reconnect(timeout_s=2.0)
+    assert rec["connected"] is True
+    assert broker._maintenance_mode is False
+    assert broker._missed_polls == 0
+    assert broker.get_health().map_seed == 424242
+
+    # Failing compose during reset_factorio_world must ALWAYS release _maintenance_mode & _lifecycle_busy
+    with pytest.raises(BrokerError) as fail_exc:
+        await broker.reset_factorio_world(WorldResetRequest(seed=777, timeout_s=15.0))
+    assert fail_exc.value.error.code == "WORLD_RESET_FAILED"
+    assert broker._maintenance_mode is False
+    assert broker._lifecycle_busy is False
+    assert [c[0] for c in compose_calls] == ["stop", "run", "up"]
+
+    await broker.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_swarm_launch_stop_conflict_and_windows_gemini_key_redaction(tmp_path: pathlib.Path) -> None:
+    secret_key = "AIza-TEST-SUPER-SECRET-KEY-987654"
+    rcon = _FakeMaintenanceRcon(map_seed=424242)
+    rcon.agents = {
+        "coord-1": {"id": "coord-1", "position": {"x": 0.0, "y": 0.0}, "role": "coordinator"},
+        "iron-1": {
+            "id": "iron-1",
+            "parent_agent_id": "coord-1",
+            "position": {"x": 2.0, "y": 0.0},
+            "role": "smelter",
+        },
+    }
+    run_logger = RunLogger(tmp_path / "runs")
+    spawned_calls: list[tuple[list[str], dict[str, str], pathlib.Path]] = []
+    fake_proc = _FakeProcess(
+        pid=5150,
+        stdout_lines=[
+            b"Swarm started with key AIza-TEST-SUPER-SECRET-KEY-987654\n",
+            b"M0_recon running\n",
+        ],
+        exit_on_signal=True,
+    )
+
+    async def fake_spawner(argv: list[str], env: dict[str, str], cwd: pathlib.Path) -> Any:
+        spawned_calls.append((list(argv), dict(env), cwd))
+        return fake_proc
+
+    broker = FactorioBroker(
+        rcon,  # type: ignore[arg-type]
+        run_logger,
+        swarm_spawner=fake_spawner,
+        gemini_key_resolver=lambda: secret_key,
+    )
+    await broker.start(start_poller=False)
+
+    # Launch swarm
+    status = await broker.launch_swarm(
+        SwarmLaunchRequest(
+            mode="gemini",
+            preset="green_science",
+            goal="Automate Red and Green Science",
+            duration_s=540.0,
+            budget_cap_usd=3.5,
+            max_rpm=20,
+        )
+    )
+    await asyncio.sleep(0.05)
+
+    assert status.state == "running"
+    assert status.pid == 5150
+    assert status.gemini_key_available is True
+    assert len(spawned_calls) == 1
+    argv, child_env, _ = spawned_calls[0]
+    assert "--preset" in argv and "green_science" in argv
+    assert "--duration" in argv and "540.0" in argv
+    assert child_env["GEMINI_API_KEY"] == secret_key
+
+    # Concurrent launch must return 409 SWARM_ALREADY_RUNNING
+    with pytest.raises(BrokerError) as conflict:
+        await broker.launch_swarm(SwarmLaunchRequest(preset="smelting"))
+    assert conflict.value.status_code == 409
+    assert conflict.value.error.code == "SWARM_ALREADY_RUNNING"
+
+    # Secret must NEVER leak in runner status, logs, or JSONL
+    runner_dump = json.dumps(broker.get_swarm_runner().model_dump())
+    assert secret_key not in runner_dump
+    assert "[REDACTED]" in runner_dump
+
+    # Stop swarm: enqueues stop_swarm command, signals gracefully, and cleans up swarm agents
+    stopped = await broker.stop_swarm(SwarmStopRequest(timeout_s=2.0, cleanup_agents=True))
+    assert stopped.state == "completed"
+    assert rcon.agents == {}
+    assert any(cmd.command == "stop_swarm" for cmd in broker.list_swarm_commands())
+
+    jsonl_text = run_logger.active_path.read_text(encoding="utf-8")
+    assert secret_key not in jsonl_text
+
+    await broker.stop()
+
+
+@pytest.mark.unit
+def test_resolve_gemini_api_key_windows_registry_fallback_and_redact(tmp_path: pathlib.Path) -> None:
+    assert redact_secrets("err key=ABC123456 end", ["ABC123456"]) == "err key=[REDACTED] end"
+
+    fake_env_file = tmp_path / ".env"
+    fake_env_file.write_text("FACTORIO_RCON_PORT=27025\n", encoding="utf-8")
+
+    with (
+        patch.dict("os.environ", {"GEMINI_API_KEY": ""}, clear=False),
+        patch("factorio_bridge.broker._read_windows_registry_env", return_value="AIza-FROM-HKCU-REG"),
+    ):
+        assert resolve_gemini_api_key(fake_env_file) == "AIza-FROM-HKCU-REG"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_reset_and_run_macro_streams_ordered_5_steps_and_handles_failure(tmp_path: pathlib.Path) -> None:
+    rcon = _FakeMaintenanceRcon(map_seed=1337)
+    run_logger = RunLogger(tmp_path / "runs")
+    compose_log: list[list[str]] = []
+
+    async def ok_compose(args: list[str], cwd: pathlib.Path) -> tuple[int, str, str]:
+        del cwd
+        compose_log.append(list(args))
+        return (0, "ok", "")
+
+    proc_holder: list[_FakeProcess] = []
+
+    async def ok_spawner(argv: list[str], env: dict[str, str], cwd: pathlib.Path) -> Any:
+        del argv, env, cwd
+        proc = _FakeProcess(pid=8888, stdout_lines=[b"Swarm macro launch ok\n"])
+        proc_holder.append(proc)
+        return proc
+
+    broker = FactorioBroker(
+        rcon,  # type: ignore[arg-type]
+        run_logger,
+        compose_runner=ok_compose,
+        swarm_spawner=ok_spawner,
+        gemini_key_resolver=lambda: None,
+        reconnect_retry_interval_s=0.01,
+    )
+    app = create_app(broker, start_poller=False)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        await broker.start(start_poller=False)
+        initial_run_id = run_logger.run_id
+
+        resp = await client.post(
+            "/api/macros/reset-and-run",
+            json={
+                "seed": 1337,
+                "peaceful_mode": True,
+                "preset": "red_science",
+                "mode": "heuristic",
+                "goal": "Reset and build Red Science",
+                "duration_s": 240.0,
+            },
+        )
+        assert resp.status_code == 202
+        macro_id = resp.json()["macro_id"]
+
+        # Wait for background macro completion
+        final_macro: dict[str, Any] = {}
+        for _ in range(100):
+            r = await client.get(f"/api/macros/{macro_id}")
+            assert r.status_code == 200
+            final_macro = r.json()
+            if final_macro["status"] in ("completed", "failed"):
+                break
+            await asyncio.sleep(0.02)
+
+        assert final_macro["status"] == "completed"
+        assert [s["step"] for s in final_macro["steps"]] == [
+            "stop_swarm",
+            "world_reset",
+            "broker_reset",
+            "apply_goal_and_control",
+            "launch_swarm",
+        ]
+        assert all(s["status"] == "completed" for s in final_macro["steps"])
+        assert final_macro["result"]["run_id"] != initial_run_id
+        assert final_macro["result"]["pid"] == 8888
+
+        # Runner status reflects completed macro and running swarm
+        runner = (await client.get("/api/swarm/runner")).json()
+        assert runner["state"] == "running"
+        assert runner["active_macro"]["macro_id"] == macro_id
+
+        # Check ordered macro_progress control events in JSONL
+        lines = [json.loads(ln) for ln in run_logger.active_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        macro_events = [
+            ev["payload"]
+            for ev in lines
+            if ev["kind"] == "control" and ev["payload"].get("action") == "macro_progress"
+        ]
+        completed_steps = [e["step"] for e in macro_events if e.get("step_status") == "completed" and e.get("step")]
+        assert "broker_reset" in completed_steps
+        assert "apply_goal_and_control" in completed_steps
+        assert "launch_swarm" in completed_steps
+
+        # Cleanly stop the fake swarm
+        await client.post("/api/swarm/stop", json={"timeout_s": 1.0, "cleanup_agents": False})
+        await broker.stop()
+
+
+@pytest.mark.unit
+def test_http_unknown_macro_returns_404(tmp_path: pathlib.Path) -> None:
+    rcon = _FakeMaintenanceRcon()
+    broker = FactorioBroker(rcon, RunLogger(tmp_path / "runs"))  # type: ignore[arg-type]
+    app = create_app(broker, start_poller=False)
+    with TestClient(app) as client:
+        resp = client.get("/api/macros/macro-does-not-exist")
+        assert resp.status_code == 404
+        assert resp.json()["error"]["code"] == "MACRO_NOT_FOUND"

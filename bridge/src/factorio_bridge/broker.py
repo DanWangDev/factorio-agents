@@ -7,11 +7,15 @@ import collections
 import contextlib
 import json
 import logging
+import os
 import pathlib
 import re
+import signal
+import subprocess
+import sys
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
 from pydantic import ValidationError
@@ -44,10 +48,13 @@ from factorio_bridge.models import (
     HealthStatus,
     LlmCallRecord,
     LlmSummary,
+    MacroStatus,
+    MacroStepStatus,
     Position,
     ReservationRecord,
     ReservationRequest,
     ReservationResponse,
+    ResetAndRunMacroRequest,
     RpcResponse,
     RunEventsPage,
     RunIndex,
@@ -58,8 +65,14 @@ from factorio_bridge.models import (
     SwarmCommandRequest,
     SwarmControlState,
     SwarmControlUpdateRequest,
+    SwarmLaunchRequest,
+    SwarmRunnerStateKind,
+    SwarmRunnerStatus,
+    SwarmStopRequest,
     TelemetrySnapshot,
     WorldEventRecord,
+    WorldResetRequest,
+    WorldResetResponse,
 )
 from factorio_bridge.rcon_client import (
     PRIORITY_ACTION,
@@ -67,6 +80,7 @@ from factorio_bridge.rcon_client import (
     PRIORITY_TELEMETRY,
     PriorityRconClient,
     RconError,
+    parse_env_file,
 )
 from factorio_bridge.reservations import (
     ReservationConflictError,
@@ -79,8 +93,141 @@ WS_QUEUE_MAXSIZE = 64
 WS_SEND_TIMEOUT_S = 5.0
 WS_CLOSE_POLICY_VIOLATION = 1008
 SPARSE_INDEX_INTERVAL = 250
+SWARM_DEFAULT_AGENT_IDS = frozenset(
+    {"coord-1", "iron-1", "copper-1", "scout-1", "power-1", "science-1"}
+)
+
+_GOOGLE_KEY_RE = re.compile(r"AIza[0-9A-Za-z_-]{20,}")
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(GEMINI_API_KEY|RCON_PASSWORD|API_KEY)\s*([:=])\s*['\"]?[^\s'\",;]+['\"]?"
+)
+_BEARER_SECRET_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._-]{8,}")
 
 logger = logging.getLogger(__name__)
+
+
+def _read_windows_registry_env(var_name: str) -> str | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    locations = (
+        (winreg.HKEY_CURRENT_USER, r"Environment"),
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+    )
+    for root, subkey in locations:
+        try:
+            with winreg.OpenKey(root, subkey) as key:
+                val, _ = winreg.QueryValueEx(key, var_name)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        except OSError:
+            continue
+    return None
+
+
+def resolve_gemini_api_key(env_path: pathlib.Path | None = None) -> str | None:
+    """Resolve GEMINI_API_KEY from os.environ -> .env -> Windows HKCU/HKLM registry."""
+    from_env = os.environ.get("GEMINI_API_KEY", "").strip()
+    if from_env:
+        return from_env
+    if env_path is not None:
+        from_file = parse_env_file(env_path).get("GEMINI_API_KEY", "").strip()
+        if from_file:
+            return from_file
+    return _read_windows_registry_env("GEMINI_API_KEY")
+
+
+def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
+    """Redact API keys, passwords, and bearer tokens before logging or returning to callers."""
+    out = str(text)
+    for secret in extra_secrets:
+        if secret and len(secret) >= 4:
+            out = out.replace(secret, "[REDACTED]")
+    out = _GOOGLE_KEY_RE.sub("[REDACTED]", out)
+    out = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", out)
+    out = _BEARER_SECRET_RE.sub(r"\1[REDACTED]", out)
+    return out
+
+
+def build_world_wipe_compose_args(
+    *,
+    seed: int | None = None,
+    peaceful_mode: bool | None = None,
+) -> list[str]:
+    """Build fixed-argv docker compose args to wipe saves and set optional runtime map-gen overrides."""
+    override: dict[str, Any] = {}
+    if seed is not None:
+        override["seed"] = int(seed)
+    if peaceful_mode is not None:
+        override["peaceful_mode"] = bool(peaceful_mode)
+    if override:
+        encoded = json.dumps(override, separators=(",", ":"))
+        return [
+            "run",
+            "--rm",
+            "-e",
+            f"MAP_GEN_OVERRIDE_JSON={encoded}",
+            "--entrypoint",
+            "sh",
+            "factorio",
+            "-c",
+            "rm -f /factorio/saves/*.zip && mkdir -p /factorio/config && printf '%s\\n' \"$MAP_GEN_OVERRIDE_JSON\" > /factorio/config/map-gen-override.json",
+        ]
+    return [
+        "run",
+        "--rm",
+        "--entrypoint",
+        "sh",
+        "factorio",
+        "-c",
+        "rm -f /factorio/saves/*.zip && rm -f /factorio/config/map-gen-override.json",
+    ]
+
+
+ComposeRunnerFn = Callable[[Sequence[str], pathlib.Path], Awaitable[tuple[int, str, str]]]
+SwarmSpawnerFn = Callable[[Sequence[str], dict[str, str], pathlib.Path], Awaitable[Any]]
+
+
+async def _default_compose_runner(
+    args: Sequence[str],
+    cwd: pathlib.Path,
+) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(
+        "docker",
+        "compose",
+        *args,
+        cwd=str(cwd),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out_b, err_b = await proc.communicate()
+    return (
+        int(proc.returncode or 0),
+        out_b.decode("utf-8", errors="replace"),
+        err_b.decode("utf-8", errors="replace"),
+    )
+
+
+async def _default_swarm_spawner(
+    argv: Sequence[str],
+    env: dict[str, str],
+    cwd: pathlib.Path,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "env": env,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.STDOUT,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    return await asyncio.create_subprocess_exec(*argv, **kwargs)
 
 
 def now_ms() -> int:
@@ -588,6 +735,13 @@ class FactorioBroker:
         event_sinks: Sequence[EventSink] | None = None,
         poll_interval_s: float = 0.5,
         task_poll_interval_s: float = 0.15,
+        repo_root: pathlib.Path | None = None,
+        env_path: pathlib.Path | None = None,
+        broker_url: str | None = None,
+        compose_runner: ComposeRunnerFn | None = None,
+        swarm_spawner: SwarmSpawnerFn | None = None,
+        gemini_key_resolver: Callable[[], str | None] | None = None,
+        reconnect_retry_interval_s: float = 0.5,
     ) -> None:
         self.rcon = rcon
         self.run_logger = run_logger
@@ -598,18 +752,33 @@ class FactorioBroker:
         self._owned_closers: list[Any] = []
         self._poll_interval_s = poll_interval_s
         self._task_poll_interval_s = task_poll_interval_s
+        self._repo_root = (
+            repo_root if repo_root is not None else pathlib.Path(__file__).resolve().parents[3]
+        )
+        self._env_path = env_path if env_path is not None else (self._repo_root / ".env")
+        env_values = parse_env_file(self._env_path)
+        default_port = os.environ.get("BRIDGE_PORT") or env_values.get("BRIDGE_PORT") or "8000"
+        self._broker_url = (broker_url or f"http://127.0.0.1:{default_port}").rstrip("/")
+        self._compose_runner: ComposeRunnerFn = compose_runner or _default_compose_runner
+        self._swarm_spawner: SwarmSpawnerFn = swarm_spawner or _default_swarm_spawner
+        self._gemini_key_resolver = gemini_key_resolver
+        self._reconnect_retry_interval_s = max(0.01, float(reconnect_retry_interval_s))
 
         self._agents: dict[str, AgentSummary] = {}
         self._directives: dict[str, list[DirectiveRecord]] = {}
         self._pause_events: dict[str, asyncio.Event] = {}
         self._overlay_enabled: bool = True
         self._last_tick: int = 0
+        self._map_seed: int | None = None
         self._last_poll_tick: int | None = None
         self._last_poll_mono: float | None = None
         self._last_ups: float = 60.0
         self._last_telemetry: TelemetrySnapshot | None = None
         self._dag_snapshot: dict[str, Any] | None = None
-        self._swarm_control: SwarmControlState = SwarmControlState(updated_ts_ms=now_ms())
+        self._swarm_control: SwarmControlState = SwarmControlState(
+            runner_state="idle",
+            updated_ts_ms=now_ms(),
+        )
         self._swarm_commands: collections.deque[SwarmCommandRecord] = collections.deque(maxlen=200)
         self._llm_calls: collections.deque[LlmCallRecord] = collections.deque(maxlen=500)
         self._llm_total_calls: int = 0
@@ -630,6 +799,30 @@ class FactorioBroker:
         self._rcon_ok: bool = False
         self._rcon_error: ErrorDetail | None = None
         self._seen_landmarks: set[tuple[str, str, float, float, int]] = set()
+
+        self._maintenance_mode: bool = False
+        self._maintenance_reason: str = ""
+        self._lifecycle_lock = asyncio.Lock()
+        self._lifecycle_busy: bool = False
+        self._lifecycle_operation: str = ""
+
+        self._swarm_state: SwarmRunnerStateKind = "idle"
+        self._swarm_proc: Any = None
+        self._swarm_pid: int | None = None
+        self._swarm_started_ts_ms: int | None = None
+        self._swarm_ended_ts_ms: int | None = None
+        self._swarm_exit_code: int | None = None
+        self._swarm_config: dict[str, Any] | None = None
+        self._swarm_logs: collections.deque[str] = collections.deque(maxlen=300)
+        self._swarm_log_task: asyncio.Task[None] | None = None
+        self._swarm_watch_task: asyncio.Task[None] | None = None
+        self._active_secrets: list[str] = []
+
+        self._macros: dict[str, MacroStatus] = {}
+        self._macro_order: collections.deque[str] = collections.deque(maxlen=50)
+        self._active_macro_id: str | None = None
+        self._macro_task: asyncio.Task[None] | None = None
+        self._last_mission_overlay_digest: str | None = None
 
         self._poller_task: asyncio.Task[None] | None = None
         self._stopping = False
@@ -692,9 +885,29 @@ class FactorioBroker:
         return envelope
 
     async def ensure_connected(self) -> None:
+        if self._maintenance_mode:
+            raise BrokerError(
+                503,
+                ErrorDetail(
+                    code="WORLD_RESET_IN_PROGRESS",
+                    message=f"Factorio server is in maintenance mode ({self._maintenance_reason or 'world_reset'})",
+                    details={"reason": self._maintenance_reason or "world_reset"},
+                    hint="Wait for the active world reset to finish and retry.",
+                ),
+            )
         if self.rcon.is_connected and self._rcon_ok:
             return
         async with self._connect_lock:
+            if self._maintenance_mode:
+                raise BrokerError(
+                    503,
+                    ErrorDetail(
+                        code="WORLD_RESET_IN_PROGRESS",
+                        message=f"Factorio server is in maintenance mode ({self._maintenance_reason or 'world_reset'})",
+                        details={"reason": self._maintenance_reason or "world_reset"},
+                        hint="Wait for the active world reset to finish and retry.",
+                    ),
+                )
             if self.rcon.is_connected and self._rcon_ok:
                 return
             try:
@@ -703,6 +916,9 @@ class FactorioBroker:
                 self._active_mods = mods
                 self._factorio_version = version
                 self._last_tick = tick
+                seed_from_ping = getattr(self.rcon, "last_map_seed", None)
+                if isinstance(seed_from_ping, int):
+                    self._map_seed = seed_from_ping
                 self._rcon_ok = True
                 self._rcon_error = None
                 await self.reconcile_from_lua()
@@ -720,6 +936,21 @@ class FactorioBroker:
 
     async def stop(self) -> None:
         self._stopping = True
+        if self._macro_task is not None and not self._macro_task.done():
+            self._macro_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._macro_task
+            self._macro_task = None
+        if self._is_swarm_running():
+            with contextlib.suppress(Exception):
+                await self._terminate_swarm_process(timeout_s=3.0)
+        for task_attr in ("_swarm_log_task", "_swarm_watch_task"):
+            task = getattr(self, task_attr, None)
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            setattr(self, task_attr, None)
         if self._poller_task is not None:
             self._poller_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -938,6 +1169,8 @@ class FactorioBroker:
                     )
 
     async def poll_telemetry_once(self) -> TelemetrySnapshot | None:
+        if self._maintenance_mode:
+            return None
         try:
             if not self.rcon.is_connected or not self._rcon_ok:
                 await self.ensure_connected()
@@ -952,6 +1185,10 @@ class FactorioBroker:
                 return None
 
             snap = TelemetrySnapshot.model_validate(resp.data)
+            if snap.map_seed is not None:
+                self._map_seed = snap.map_seed
+            elif self._map_seed is not None:
+                snap.map_seed = self._map_seed
             now_mono = time.monotonic()
             if self._last_poll_tick is not None and self._last_poll_mono is not None:
                 dt = now_mono - self._last_poll_mono
@@ -1028,14 +1265,16 @@ class FactorioBroker:
     def get_health(self) -> HealthStatus:
         return HealthStatus(
             bridge_ok=True,
-            rcon_ok=self._rcon_ok and self.rcon.is_connected,
+            rcon_ok=(not self._maintenance_mode) and self._rcon_ok and self.rcon.is_connected,
             rcon_error=self._rcon_error,
             factorio_version=self._factorio_version,
             active_mods=dict(self._active_mods),
             run_id=self.run_logger.run_id,
             tick=self._last_tick,
+            map_seed=self._map_seed,
             missed_polls=self._missed_polls,
             overlay_enabled=self._overlay_enabled,
+            maintenance_mode=self._maintenance_mode,
         )
 
     async def list_agents(self) -> list[AgentSummary]:
@@ -1066,6 +1305,10 @@ class FactorioBroker:
             priority=PRIORITY_TELEMETRY,
         )
         snap = TelemetrySnapshot.model_validate(resp.data if isinstance(resp.data, dict) else {})
+        if snap.map_seed is not None:
+            self._map_seed = snap.map_seed
+        elif self._map_seed is not None:
+            snap.map_seed = self._map_seed
         snap.ups = self._last_ups
         for agent in snap.agents:
             self._annotate_agent(agent)
@@ -1103,13 +1346,27 @@ class FactorioBroker:
             raise BrokerError(422, err) from exc
 
         payload = validated.model_dump()
+        if payload.get("map_seed") is None and self._map_seed is not None:
+            payload["map_seed"] = self._map_seed
+        if payload.get("preset") is None and self._swarm_control.preset:
+            payload["preset"] = self._swarm_control.preset
+        if payload.get("mode") is None and (
+            self._swarm_control.effective_policy_mode or self._swarm_control.mode
+        ):
+            payload["mode"] = self._swarm_control.effective_policy_mode or self._swarm_control.mode
+        if payload.get("runner_state") is None:
+            payload["runner_state"] = self._swarm_state
         self._dag_snapshot = payload
         tick = validated.tick if validated.tick > 0 else self._last_tick
         await self._emit("dag_update", payload, tick=tick)
+        await self._sync_mission_overlay_best_effort()
         return payload
 
     def get_swarm_control(self) -> SwarmControlState:
-        return self._swarm_control.model_copy(deep=True)
+        return self._swarm_control.model_copy(
+            deep=True,
+            update={"runner_state": self._swarm_state},
+        )
 
     async def update_swarm_control(
         self,
@@ -1118,6 +1375,7 @@ class FactorioBroker:
         updates = req.model_dump(exclude_none=True)
         if "goal" in updates and updates["goal"] != self._swarm_control.goal:
             updates["goal_version"] = self._swarm_control.goal_version + 1
+        updates["runner_state"] = self._swarm_state
         updates["updated_ts_ms"] = now_ms()
         self._swarm_control = self._swarm_control.model_copy(update=updates)
         await self._emit(
@@ -1127,12 +1385,14 @@ class FactorioBroker:
                 "control": self._swarm_control.model_dump(),
             },
         )
+        await self._sync_mission_overlay_best_effort()
         return self.get_swarm_control()
 
     async def update_goal(self, req: GoalUpdateRequest) -> dict[str, Any]:
         updates: dict[str, Any] = {
             "goal": req.goal,
             "goal_version": self._swarm_control.goal_version + 1,
+            "runner_state": self._swarm_state,
             "updated_ts_ms": now_ms(),
         }
         if req.preset is not None:
@@ -1149,6 +1409,7 @@ class FactorioBroker:
                 "control": self._swarm_control.model_dump(),
             },
         )
+        await self._sync_mission_overlay_best_effort()
         return {
             "ok": True,
             "goal": self._swarm_control.goal,
@@ -2187,6 +2448,7 @@ class FactorioBroker:
         self._last_poll_tick = None
         self._last_poll_mono = None
         self._missed_polls = 0
+        self._last_mission_overlay_digest = None
 
         new_run_id = await self.run_logger.rotate()
 
@@ -2197,6 +2459,7 @@ class FactorioBroker:
             else:
                 await self.reconcile_from_lua()
             reconciled = True
+            await self._sync_mission_overlay_best_effort(force_clear=True)
         except (BrokerError, RconError):
             self._agents.clear()
 
@@ -2210,3 +2473,826 @@ class FactorioBroker:
             "reconciled": reconciled,
             "agents": sorted(self._agents.keys()),
         }
+
+    # --- PR-11: Mission HUD sync, RCON maintenance mode, world reset, swarm runner & macros ---
+
+    def _resolve_gemini_key(self) -> str | None:
+        if self._gemini_key_resolver is not None:
+            key = self._gemini_key_resolver()
+            return key.strip() if isinstance(key, str) and key.strip() else None
+        return resolve_gemini_api_key(self._env_path)
+
+    def _all_secrets_for_redaction(self) -> list[str]:
+        secrets = list(self._active_secrets)
+        rcon_cfg = getattr(self.rcon, "config", None)
+        if rcon_cfg is not None and getattr(rcon_cfg, "password", ""):
+            secrets.append(str(rcon_cfg.password))
+        return secrets
+
+    def _redact(self, text: str) -> str:
+        return redact_secrets(text, self._all_secrets_for_redaction())
+
+    def _build_mission_overlay_payload(self, *, force_clear: bool = False) -> dict[str, Any]:
+        if force_clear:
+            return {"clear": True}
+        dag = self._dag_snapshot
+        ctrl = self._swarm_control
+        if dag is None and not ctrl.goal and self._swarm_state == "idle":
+            return {"clear": True}
+
+        nodes_out: list[dict[str, Any]] = []
+        done_count = 0
+        total_count = 0
+        degraded_count = 0
+        blocked_count = 0
+        active_blocker = ""
+
+        if isinstance(dag, dict):
+            raw_nodes = dag.get("nodes") or []
+            if isinstance(raw_nodes, list):
+                total_count = len(raw_nodes)
+                for n in raw_nodes:
+                    if not isinstance(n, dict):
+                        continue
+                    status = str(n.get("status") or "PENDING").upper()
+                    if status == "DONE":
+                        done_count += 1
+                    elif status == "DEGRADED":
+                        degraded_count += 1
+                    elif status == "BLOCKED":
+                        blocked_count += 1
+
+                    blocker = n.get("blocker") if isinstance(n.get("blocker"), dict) else None
+                    reason = ""
+                    if blocker and blocker.get("message"):
+                        reason = str(blocker.get("message"))
+                    elif n.get("degraded_reason"):
+                        reason = str(n.get("degraded_reason"))
+                    elif status == "BLOCKED" and n.get("blocked_by"):
+                        reason = "Blocked by " + ", ".join(str(x) for x in n.get("blocked_by", []))
+
+                    if not active_blocker and status in ("BLOCKED", "DEGRADED"):
+                        nid = str(n.get("id") or "")
+                        active_blocker = f"{nid}: {reason}" if reason else f"{nid} {status}"
+
+                    nodes_out.append(
+                        {
+                            "id": str(n.get("id") or "")[:32],
+                            "title": str(n.get("title") or n.get("id") or "")[:48],
+                            "status": status[:16],
+                            "agent_id": n.get("assigned_agent_id"),
+                            "reason": reason[:96] if reason else None,
+                        }
+                    )
+
+        goal = (
+            str(dag.get("goal") or "") if isinstance(dag, dict) and dag.get("goal") else ctrl.goal
+        )
+        preset = (
+            str(dag.get("preset") or "")
+            if isinstance(dag, dict) and dag.get("preset")
+            else ctrl.preset
+        )
+        mode = (
+            str(dag.get("mode") or "")
+            if isinstance(dag, dict) and dag.get("mode")
+            else (ctrl.effective_policy_mode or ctrl.mode or ctrl.policy_mode)
+        )
+        dag_version = int(dag.get("dag_version", 0)) if isinstance(dag, dict) else 0
+
+        return {
+            "goal": goal[:160],
+            "preset": preset[:32],
+            "mode": mode[:24],
+            "llm_frozen": bool(ctrl.llm_frozen),
+            "runner_state": self._swarm_state,
+            "dag_version": dag_version,
+            "done_count": done_count,
+            "total_count": total_count,
+            "degraded_count": degraded_count,
+            "blocked_count": blocked_count,
+            "active_blocker": self._redact(active_blocker)[:160],
+            "nodes": nodes_out[:12],
+        }
+
+    async def _sync_mission_overlay_best_effort(self, *, force_clear: bool = False) -> None:
+        if self._maintenance_mode or not (self.rcon.is_connected and self._rcon_ok):
+            return
+        payload = self._build_mission_overlay_payload(force_clear=force_clear)
+        digest = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        if not force_clear and digest == self._last_mission_overlay_digest:
+            return
+        with contextlib.suppress(RconError, TimeoutError, BrokerError):
+            await self.rcon.send_rpc(
+                "sync_mission_overlay",
+                params=payload,
+                priority=PRIORITY_CONTROL,
+            )
+            self._last_mission_overlay_digest = digest
+
+    async def enter_maintenance(self, reason: str = "world_reset") -> None:
+        """Close RCON and pause telemetry polling without incrementing missed_polls."""
+        self._maintenance_mode = True
+        self._maintenance_reason = reason
+        self._rcon_ok = False
+        self._rcon_error = ErrorDetail(
+            code="WORLD_RESET_IN_PROGRESS",
+            message=f"Factorio world reset / maintenance in progress ({reason})",
+            details={"reason": reason},
+            hint="Wait for the maintenance operation to finish and reconnect automatically.",
+        )
+        await self.rcon.close()
+        await self._emit(
+            "control",
+            {"action": "maintenance_entered", "reason": reason},
+        )
+
+    async def exit_maintenance_and_reconnect(self, timeout_s: float = 90.0) -> dict[str, Any]:
+        """Reconnect through the single PriorityRconClient and always clear maintenance mode."""
+        deadline = time.monotonic() + float(timeout_s)
+        last_exc: Exception | None = None
+        try:
+            while True:
+                try:
+                    await self.rcon.connect()
+                    mods, version, tick = await self.rcon.verify_mod_and_dlc()
+                    self._active_mods = mods
+                    self._factorio_version = version
+                    self._last_tick = tick
+                    seed_from_ping = getattr(self.rcon, "last_map_seed", None)
+                    if isinstance(seed_from_ping, int):
+                        self._map_seed = seed_from_ping
+                    self._rcon_ok = True
+                    self._rcon_error = None
+                    await self.reconcile_from_lua()
+                    return {
+                        "connected": True,
+                        "tick": tick,
+                        "factorio_version": version,
+                        "active_mods": dict(mods),
+                        "map_seed": self._map_seed,
+                    }
+                except (RconError, TimeoutError, OSError) as exc:
+                    last_exc = exc
+                    with contextlib.suppress(Exception):
+                        await self.rcon.close()
+                    if time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(self._reconnect_retry_interval_s)
+
+            err = (
+                _rcon_error_detail(last_exc)
+                if isinstance(last_exc, (RconError, TimeoutError))
+                else ErrorDetail(
+                    code="RCON_UNREACHABLE",
+                    message=f"Timed out waiting {timeout_s:.1f}s for Factorio RCON after reset: {last_exc}",
+                    hint="Inspect `docker compose logs factorio` for startup errors.",
+                )
+            )
+            self._rcon_ok = False
+            self._rcon_error = err
+            raise BrokerError(503, err)
+        finally:
+            self._maintenance_mode = False
+            self._maintenance_reason = ""
+
+    @contextlib.asynccontextmanager
+    async def _acquire_lifecycle(self, operation: str) -> Any:
+        if self._lifecycle_busy or self._lifecycle_lock.locked():
+            raise BrokerError(
+                409,
+                ErrorDetail(
+                    code="OPERATION_IN_PROGRESS",
+                    message=f"Lifecycle operation {self._lifecycle_operation or 'busy'!r} is already in progress",
+                    details={"active_operation": self._lifecycle_operation or "busy"},
+                    hint="Wait for the current lifecycle operation or macro to finish before retrying.",
+                ),
+            )
+        self._lifecycle_busy = True
+        self._lifecycle_operation = operation
+        try:
+            async with self._lifecycle_lock:
+                yield
+        finally:
+            self._lifecycle_busy = False
+            self._lifecycle_operation = ""
+
+    async def _run_compose_checked(self, args: Sequence[str]) -> str:
+        rc, out, err = await self._compose_runner(list(args), self._repo_root)
+        if rc != 0:
+            msg = self._redact((err or out or f"exit code {rc}").strip())[:400]
+            raise BrokerError(
+                500,
+                ErrorDetail(
+                    code="WORLD_RESET_FAILED",
+                    message=f"docker compose {' '.join(args[:2])} failed (rc={rc}): {msg}",
+                    details={"returncode": rc, "args": list(args[:3])},
+                    hint="Verify Docker Desktop is running and `docker compose ps` succeeds.",
+                ),
+            )
+        return out
+
+    async def _world_reset_container_unlocked(
+        self,
+        *,
+        seed: int | None,
+        peaceful_mode: bool | None,
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        await self.enter_maintenance("world_reset")
+        try:
+            await self._run_compose_checked(["stop", "factorio"])
+            wipe_args = build_world_wipe_compose_args(seed=seed, peaceful_mode=peaceful_mode)
+            await self._run_compose_checked(wipe_args)
+            await self._run_compose_checked(["up", "-d", "factorio"])
+        except BaseException:
+            self._maintenance_mode = False
+            self._maintenance_reason = ""
+            raise
+        reconnect = await self.exit_maintenance_and_reconnect(timeout_s=timeout_s)
+        if self._map_seed is None and seed is not None:
+            self._map_seed = seed
+        reconnect["map_seed"] = self._map_seed
+        return reconnect
+
+    async def reset_factorio_world(self, req: WorldResetRequest) -> WorldResetResponse:
+        """Stop optional swarm, wipe saves with optional seed/peaceful override, reconnect, and reset broker."""
+        async with self._acquire_lifecycle("world_reset"):
+            swarm_stopped = False
+            if req.stop_swarm and self._is_swarm_running():
+                await self._stop_swarm_unlocked(SwarmStopRequest(timeout_s=10.0, cleanup_agents=False))
+                swarm_stopped = True
+            reconnect = await self._world_reset_container_unlocked(
+                seed=req.seed,
+                peaceful_mode=req.peaceful_mode,
+                timeout_s=req.timeout_s,
+            )
+            reset_info = await self.reset()
+            if self._map_seed is None and req.seed is not None:
+                self._map_seed = req.seed
+            await self._emit(
+                "control",
+                {
+                    "action": "world_reset_complete",
+                    "run_id": reset_info["run_id"],
+                    "tick": self._last_tick,
+                    "map_seed": self._map_seed,
+                    "peaceful_mode": req.peaceful_mode,
+                    "swarm_stopped": swarm_stopped,
+                },
+                tick=self._last_tick,
+            )
+            return WorldResetResponse(
+                ok=True,
+                run_id=str(reset_info["run_id"]),
+                tick=self._last_tick,
+                map_seed=self._map_seed,
+                peaceful_mode=req.peaceful_mode,
+                active_mods=dict(reconnect.get("active_mods") or self._active_mods),
+                swarm_stopped=swarm_stopped,
+            )
+
+    def _is_swarm_running(self) -> bool:
+        proc = self._swarm_proc
+        return (
+            proc is not None
+            and getattr(proc, "returncode", None) is None
+            and self._swarm_state in ("starting", "running", "stopping")
+        )
+
+    def _append_swarm_log(self, line: str) -> None:
+        cleaned = self._redact(line.rstrip("\r\n"))
+        if cleaned:
+            self._swarm_logs.append(cleaned[:500])
+
+    async def _drain_swarm_logs(self, proc: Any) -> None:
+        stream = getattr(proc, "stdout", None)
+        if stream is None:
+            return
+        try:
+            while True:
+                raw = await stream.readline()
+                if not raw:
+                    break
+                text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                self._append_swarm_log(text)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    async def _watch_swarm_process(self, proc: Any) -> None:
+        try:
+            rc = await proc.wait()
+            if self._swarm_log_task is not None and not self._swarm_log_task.done():
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await asyncio.wait_for(self._swarm_log_task, timeout=2.0)
+            if self._swarm_proc is proc:
+                self._swarm_exit_code = int(rc)
+                self._swarm_ended_ts_ms = now_ms()
+                was_stopping = self._swarm_state == "stopping"
+                self._swarm_state = "completed" if (rc == 0 or was_stopping) else "failed"
+                self._swarm_control = self._swarm_control.model_copy(
+                    update={"runner_state": self._swarm_state, "updated_ts_ms": now_ms()}
+                )
+                await self._emit(
+                    "control",
+                    {
+                        "action": "swarm_exited",
+                        "pid": self._swarm_pid,
+                        "exit_code": self._swarm_exit_code,
+                        "state": self._swarm_state,
+                    },
+                )
+                await self._sync_mission_overlay_best_effort()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error watching swarm runner process")
+
+    async def _launch_swarm_unlocked(self, req: SwarmLaunchRequest) -> SwarmRunnerStatus:
+        if self._is_swarm_running():
+            raise BrokerError(
+                409,
+                ErrorDetail(
+                    code="SWARM_ALREADY_RUNNING",
+                    message=f"Swarm runner is already active (pid={self._swarm_pid}, state={self._swarm_state})",
+                    details={"pid": self._swarm_pid, "state": self._swarm_state},
+                    hint="Stop the active swarm via POST /api/swarm/stop before launching a new one.",
+                ),
+            )
+
+        gemini_key = self._resolve_gemini_key()
+        if gemini_key and gemini_key not in self._active_secrets:
+            self._active_secrets.append(gemini_key)
+
+        effective_mode = (
+            "heuristic"
+            if req.mode == "heuristic"
+            else ("gemini" if (req.mode == "gemini" or gemini_key) else "heuristic")
+        )
+        policy_mode: Any = "gemini" if effective_mode == "gemini" else "heuristic"
+
+        ctrl_updates: dict[str, Any] = {
+            "preset": req.preset,
+            "mode": req.mode,
+            "policy_mode": policy_mode,
+            "effective_policy_mode": effective_mode,
+            "runner_state": "starting",
+            "updated_ts_ms": now_ms(),
+        }
+        if req.goal is not None:
+            if req.goal != self._swarm_control.goal:
+                ctrl_updates["goal_version"] = self._swarm_control.goal_version + 1
+            ctrl_updates["goal"] = req.goal
+        if req.budget_cap_usd is not None:
+            ctrl_updates["budget_cap_usd"] = req.budget_cap_usd
+        if req.max_rpm is not None:
+            ctrl_updates["max_rpm"] = req.max_rpm
+        self._swarm_control = self._swarm_control.model_copy(update=ctrl_updates)
+
+        target_broker_url = (req.broker_url or self._broker_url).rstrip("/")
+        script_path = self._repo_root / "examples" / "gemini_swarm.py"
+        argv: list[str] = [
+            sys.executable,
+            str(script_path),
+            "--broker-url",
+            target_broker_url,
+            "--mode",
+            req.mode,
+            "--preset",
+            req.preset,
+            "--model",
+            req.model,
+            "--coordinator-model",
+            req.coordinator_model,
+            "--duration",
+            str(req.duration_s),
+        ]
+        if req.goal:
+            argv.extend(["--goal", req.goal])
+        if req.inject_fault:
+            argv.append("--inject-fault")
+        if req.skip_cleanup:
+            argv.append("--skip-cleanup")
+
+        child_env = dict(os.environ)
+        child_env["PYTHONUNBUFFERED"] = "1"
+        if gemini_key:
+            child_env["GEMINI_API_KEY"] = gemini_key
+
+        safe_config = {
+            "mode": req.mode,
+            "effective_mode": effective_mode,
+            "preset": req.preset,
+            "goal": req.goal,
+            "model": req.model,
+            "coordinator_model": req.coordinator_model,
+            "duration_s": req.duration_s,
+            "inject_fault": req.inject_fault,
+            "skip_cleanup": req.skip_cleanup,
+            "budget_cap_usd": req.budget_cap_usd,
+            "max_rpm": req.max_rpm,
+            "broker_url": target_broker_url,
+        }
+
+        self._swarm_logs.clear()
+        self._swarm_state = "starting"
+        self._swarm_config = safe_config
+        self._swarm_started_ts_ms = now_ms()
+        self._swarm_ended_ts_ms = None
+        self._swarm_exit_code = None
+
+        try:
+            proc = await self._swarm_spawner(argv, child_env, self._repo_root)
+        except Exception as exc:
+            self._swarm_state = "failed"
+            self._swarm_ended_ts_ms = now_ms()
+            self._swarm_control = self._swarm_control.model_copy(
+                update={"runner_state": "failed", "updated_ts_ms": now_ms()}
+            )
+            raise BrokerError(
+                500,
+                ErrorDetail(
+                    code="SWARM_LAUNCH_FAILED",
+                    message=self._redact(f"Failed to launch swarm runner: {exc}"),
+                    hint="Verify Python environment and examples/gemini_swarm.py.",
+                ),
+            ) from exc
+
+        self._swarm_proc = proc
+        self._swarm_pid = int(getattr(proc, "pid", 0) or 0) or None
+        self._swarm_state = "running"
+        self._swarm_control = self._swarm_control.model_copy(
+            update={"runner_state": "running", "updated_ts_ms": now_ms()}
+        )
+        self._swarm_log_task = asyncio.create_task(self._drain_swarm_logs(proc))
+        self._swarm_watch_task = asyncio.create_task(self._watch_swarm_process(proc))
+
+        await self._emit(
+            "control",
+            {
+                "action": "swarm_launched",
+                "pid": self._swarm_pid,
+                "config": safe_config,
+                "gemini_key_available": bool(gemini_key),
+            },
+        )
+        await self._sync_mission_overlay_best_effort()
+        return self.get_swarm_runner()
+
+    async def launch_swarm(self, req: SwarmLaunchRequest) -> SwarmRunnerStatus:
+        if self._is_swarm_running():
+            raise BrokerError(
+                409,
+                ErrorDetail(
+                    code="SWARM_ALREADY_RUNNING",
+                    message=f"Swarm runner is already active (pid={self._swarm_pid}, state={self._swarm_state})",
+                    details={"pid": self._swarm_pid, "state": self._swarm_state},
+                    hint="Stop the active swarm via POST /api/swarm/stop before launching a new one.",
+                ),
+            )
+        async with self._acquire_lifecycle("swarm_launch"):
+            return await self._launch_swarm_unlocked(req)
+
+    async def _terminate_swarm_process(self, *, timeout_s: float) -> None:
+        proc = self._swarm_proc
+        if proc is None or getattr(proc, "returncode", None) is not None:
+            return
+        self._swarm_state = "stopping"
+        self._swarm_control = self._swarm_control.model_copy(
+            update={"runner_state": "stopping", "updated_ts_ms": now_ms()}
+        )
+
+        # Graceful signal first
+        if sys.platform == "win32" and hasattr(signal, "CTRL_BREAK_EVENT"):
+            try:
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    proc.terminate()
+        else:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout_s)
+        except TimeoutError:
+            pid = getattr(proc, "pid", None)
+            if sys.platform == "win32" and pid:
+                try:
+                    killer = await asyncio.create_subprocess_exec(
+                        "taskkill",
+                        "/T",
+                        "/F",
+                        "/PID",
+                        str(int(pid)),
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await asyncio.wait_for(killer.wait(), timeout=5.0)
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        proc.kill()
+            else:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+            with contextlib.suppress(TimeoutError, Exception):
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+
+        if self._swarm_watch_task is not None and not self._swarm_watch_task.done():
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                await asyncio.wait_for(self._swarm_watch_task, timeout=2.0)
+
+    async def _cleanup_swarm_agents_best_effort(self) -> list[str]:
+        if self._maintenance_mode or not (self.rcon.is_connected and self._rcon_ok):
+            return []
+        cleaned: list[str] = []
+        with contextlib.suppress(Exception):
+            agents = await self.reconcile_from_lua()
+            targets = [
+                a.id
+                for a in agents
+                if a.id in SWARM_DEFAULT_AGENT_IDS or a.parent_agent_id == "coord-1"
+            ]
+            for aid in targets:
+                with contextlib.suppress(BrokerError, RconError, TimeoutError):
+                    await self.despawn_agent(aid)
+                    cleaned.append(aid)
+            for res in list(self.reservations.list_reservations()):
+                if res.agent_id in SWARM_DEFAULT_AGENT_IDS or res.agent_id in cleaned:
+                    with contextlib.suppress(BrokerError):
+                        await self.release_reservation(res.reservation_id)
+        return cleaned
+
+    async def _stop_swarm_unlocked(self, req: SwarmStopRequest) -> SwarmRunnerStatus:
+        was_running = self._is_swarm_running()
+        if was_running:
+            await self.enqueue_swarm_command(
+                SwarmCommandRequest(command="stop_swarm", note="Operator requested swarm stop")
+            )
+            await self._terminate_swarm_process(timeout_s=req.timeout_s)
+            if self._swarm_proc is not None:
+                rc = getattr(self._swarm_proc, "returncode", None)
+                if rc is not None:
+                    self._swarm_exit_code = int(rc)
+            self._swarm_ended_ts_ms = self._swarm_ended_ts_ms or now_ms()
+            self._swarm_state = "completed"
+            self._swarm_control = self._swarm_control.model_copy(
+                update={"runner_state": self._swarm_state, "updated_ts_ms": now_ms()}
+            )
+
+        cleaned_agents: list[str] = []
+        if req.cleanup_agents:
+            cleaned_agents = await self._cleanup_swarm_agents_best_effort()
+
+        await self._emit(
+            "control",
+            {
+                "action": "swarm_stopped",
+                "was_running": was_running,
+                "exit_code": self._swarm_exit_code,
+                "cleaned_agents": cleaned_agents,
+            },
+        )
+        await self._sync_mission_overlay_best_effort()
+        return self.get_swarm_runner()
+
+    async def stop_swarm(self, req: SwarmStopRequest) -> SwarmRunnerStatus:
+        async with self._acquire_lifecycle("swarm_stop"):
+            return await self._stop_swarm_unlocked(req)
+
+    def get_macro_status(self, macro_id: str) -> MacroStatus:
+        macro = self._macros.get(macro_id)
+        if macro is None:
+            raise BrokerError(
+                404,
+                ErrorDetail(
+                    code="MACRO_NOT_FOUND",
+                    message=f"Macro {macro_id!r} not found",
+                    details={"macro_id": macro_id},
+                    hint="Inspect GET /api/swarm/runner for the active_macro id.",
+                ),
+            )
+        return macro.model_copy(deep=True)
+
+    def get_swarm_runner(self) -> SwarmRunnerStatus:
+        active_macro = (
+            self._macros[self._active_macro_id].model_copy(deep=True)
+            if self._active_macro_id and self._active_macro_id in self._macros
+            else None
+        )
+        return SwarmRunnerStatus(
+            state=self._swarm_state,
+            pid=self._swarm_pid,
+            started_ts_ms=self._swarm_started_ts_ms,
+            ended_ts_ms=self._swarm_ended_ts_ms,
+            exit_code=self._swarm_exit_code,
+            config=dict(self._swarm_config) if self._swarm_config is not None else None,
+            gemini_key_available=bool(self._resolve_gemini_key()),
+            active_macro=active_macro,
+            recent_logs=list(self._swarm_logs),
+        )
+
+    async def _emit_macro_progress(
+        self,
+        macro: MacroStatus,
+        *,
+        step: str | None = None,
+        step_status: str | None = None,
+    ) -> None:
+        await self._emit(
+            "control",
+            {
+                "action": "macro_progress",
+                "macro_id": macro.macro_id,
+                "status": macro.status,
+                "step": step,
+                "step_status": step_status,
+                "current_step": macro.current_step,
+                "macro": macro.model_dump(),
+            },
+        )
+
+    async def _execute_reset_and_run_macro(
+        self,
+        macro_id: str,
+        req: ResetAndRunMacroRequest,
+    ) -> None:
+        macro = self._macros[macro_id]
+        step_map = {s.step: s for s in macro.steps}
+
+        async def _run_step(step_name: str, coro_fn: Callable[[], Awaitable[str]]) -> str:
+            st = step_map[step_name]
+            st.status = "running"
+            st.started_ts_ms = now_ms()
+            macro.current_step = step_name
+            await self._emit_macro_progress(macro, step=step_name, step_status="running")
+            try:
+                detail = await coro_fn()
+                st.status = "completed"
+                st.ended_ts_ms = now_ms()
+                st.detail = self._redact(detail)
+                await self._emit_macro_progress(macro, step=step_name, step_status="completed")
+                return detail
+            except Exception as exc:
+                st.status = "failed"
+                st.ended_ts_ms = now_ms()
+                err_msg = self._redact(exc.error.message if isinstance(exc, BrokerError) else str(exc))
+                st.error = err_msg
+                macro.status = "failed"
+                macro.ended_ts_ms = now_ms()
+                macro.error = (
+                    exc.error.model_copy(update={"message": err_msg})
+                    if isinstance(exc, BrokerError)
+                    else ErrorDetail(code="MACRO_STEP_FAILED", message=err_msg, details={"step": step_name})
+                )
+                await self._emit_macro_progress(macro, step=step_name, step_status="failed")
+                raise
+
+        try:
+            async with self._lifecycle_lock:
+                try:
+                    await _run_step(
+                        "stop_swarm",
+                        lambda: self._macro_step_stop_swarm(),
+                    )
+                    reconnect_holder: dict[str, Any] = {}
+
+                    async def _do_world_reset() -> str:
+                        rec = await self._world_reset_container_unlocked(
+                            seed=req.seed,
+                            peaceful_mode=req.peaceful_mode,
+                            timeout_s=req.reset_timeout_s,
+                        )
+                        reconnect_holder.update(rec)
+                        return f"Factorio restarted (tick={rec.get('tick')}, seed={rec.get('map_seed')})"
+
+                    await _run_step("world_reset", _do_world_reset)
+
+                    reset_holder: dict[str, Any] = {}
+
+                    async def _do_broker_reset() -> str:
+                        info = await self.reset()
+                        reset_holder.update(info)
+                        if self._map_seed is None and req.seed is not None:
+                            self._map_seed = req.seed
+                        await self._emit(
+                            "control",
+                            {
+                                "action": "world_reset_complete",
+                                "run_id": info["run_id"],
+                                "tick": self._last_tick,
+                                "map_seed": self._map_seed,
+                                "peaceful_mode": req.peaceful_mode,
+                            },
+                            tick=self._last_tick,
+                        )
+                        return f"Run rotated to {info['run_id']}"
+
+                    await _run_step("broker_reset", _do_broker_reset)
+
+                    async def _do_apply_control() -> str:
+                        ctrl_req = SwarmControlUpdateRequest(
+                            preset=req.preset,
+                            mode=req.mode,
+                            llm_frozen=req.llm_frozen,
+                            auto_expand_phases=req.auto_expand_phases,
+                            budget_cap_usd=req.budget_cap_usd,
+                            max_rpm=req.max_rpm,
+                        )
+                        await self.update_swarm_control(ctrl_req)
+                        if req.goal:
+                            await self.update_goal(
+                                GoalUpdateRequest(goal=req.goal, preset=req.preset, strategy="replan_tail")
+                            )
+                        return f"Applied preset={req.preset}, mode={req.mode}"
+
+                    await _run_step("apply_goal_and_control", _do_apply_control)
+
+                    runner_holder: dict[str, Any] = {}
+
+                    async def _do_launch_swarm() -> str:
+                        status = await self._launch_swarm_unlocked(
+                            SwarmLaunchRequest(
+                                mode=req.mode,
+                                preset=req.preset,
+                                goal=req.goal,
+                                model=req.model,
+                                coordinator_model=req.coordinator_model,
+                                duration_s=req.duration_s,
+                                inject_fault=req.inject_fault,
+                                skip_cleanup=req.skip_cleanup,
+                                budget_cap_usd=req.budget_cap_usd,
+                                max_rpm=req.max_rpm,
+                                broker_url=req.broker_url,
+                            )
+                        )
+                        runner_holder.update(status.model_dump())
+                        return f"Swarm launched (pid={status.pid}, state={status.state})"
+
+                    await _run_step("launch_swarm", _do_launch_swarm)
+
+                    macro.status = "completed"
+                    macro.current_step = None
+                    macro.ended_ts_ms = now_ms()
+                    macro.result = {
+                        "run_id": reset_holder.get("run_id"),
+                        "map_seed": self._map_seed,
+                        "tick": self._last_tick,
+                        "pid": runner_holder.get("pid"),
+                        "runner_state": self._swarm_state,
+                    }
+                    await self._emit_macro_progress(macro, step=None, step_status="completed")
+                except Exception:
+                    # Failure state & macro_progress already emitted in _run_step
+                    pass
+        finally:
+            self._lifecycle_busy = False
+            self._lifecycle_operation = ""
+
+    async def _macro_step_stop_swarm(self) -> str:
+        if self._is_swarm_running():
+            await self._stop_swarm_unlocked(SwarmStopRequest(timeout_s=10.0, cleanup_agents=False))
+            return "Stopped active swarm runner"
+        return "No active swarm runner to stop"
+
+    async def start_reset_and_run_macro(self, req: ResetAndRunMacroRequest) -> MacroStatus:
+        """Start the 5-step background Reset & Start Swarm macro (HTTP 202)."""
+        if self._lifecycle_busy or self._lifecycle_lock.locked():
+            raise BrokerError(
+                409,
+                ErrorDetail(
+                    code="OPERATION_IN_PROGRESS",
+                    message=f"Lifecycle operation {self._lifecycle_operation or 'busy'!r} is already in progress",
+                    details={"active_operation": self._lifecycle_operation or "busy"},
+                    hint="Wait for the active reset or macro to finish before starting another.",
+                ),
+            )
+        self._lifecycle_busy = True
+        self._lifecycle_operation = "reset_and_run"
+
+        macro_id = f"macro-{uuid.uuid4().hex[:8]}"
+        macro = MacroStatus(
+            macro_id=macro_id,
+            kind="reset_and_run",
+            status="running",
+            current_step="stop_swarm",
+            started_ts_ms=now_ms(),
+            steps=[
+                MacroStepStatus(step="stop_swarm"),
+                MacroStepStatus(step="world_reset"),
+                MacroStepStatus(step="broker_reset"),
+                MacroStepStatus(step="apply_goal_and_control"),
+                MacroStepStatus(step="launch_swarm"),
+            ],
+        )
+        self._macros[macro_id] = macro
+        self._macro_order.append(macro_id)
+        while len(self._macros) > 50 and self._macro_order:
+            oldest = self._macro_order.popleft()
+            if oldest != self._active_macro_id:
+                self._macros.pop(oldest, None)
+        self._active_macro_id = macro_id
+        self._macro_task = asyncio.create_task(self._execute_reset_and_run_macro(macro_id, req))
+        return macro.model_copy(deep=True)

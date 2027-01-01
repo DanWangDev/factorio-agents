@@ -714,6 +714,108 @@ function M.sync_all_overlays()
   end
 end
 
+local MISSION_GOAL_MAX_CHARS = 160
+local MISSION_BLOCKER_MAX_CHARS = 160
+local MISSION_MAX_NODES = 12
+local MISSION_VISIBLE_NODES = 6
+
+local function sanitize_text_bounded(text, max_chars)
+  if text == nil then
+    return ""
+  end
+  local single = tostring(text):gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+  if #single > max_chars then
+    return single:sub(1, math.max(1, max_chars - 3)) .. "..."
+  end
+  return single
+end
+
+function M.sync_mission_overlay(params)
+  if type(params) ~= "table" or params.clear == true then
+    storage.mission_overlay = nil
+    M.refresh_all_guis()
+    return {
+      cleared = true,
+      has_mission_overlay = false,
+      mission_node_count = 0,
+    }
+  end
+
+  local goal = sanitize_text_bounded(params.goal or "", MISSION_GOAL_MAX_CHARS)
+  local preset = sanitize_text_bounded(params.preset or "", 32)
+  local mode = sanitize_text_bounded(params.mode or "", 24)
+  local runner_state = sanitize_text_bounded(params.runner_state or "", 24)
+  local active_blocker = sanitize_text_bounded(params.active_blocker or "", MISSION_BLOCKER_MAX_CHARS)
+  local dag_version = math.max(0, math.floor(tonumber(params.dag_version) or 0))
+  local done_count = math.max(0, math.floor(tonumber(params.done_count) or 0))
+  local total_count = math.max(0, math.floor(tonumber(params.total_count) or 0))
+  local degraded_count = math.max(0, math.floor(tonumber(params.degraded_count) or 0))
+  local blocked_count = math.max(0, math.floor(tonumber(params.blocked_count) or 0))
+
+  local stored_nodes = {}
+  if type(params.nodes) == "table" then
+    for _, raw in ipairs(params.nodes) do
+      if #stored_nodes >= MISSION_MAX_NODES then
+        break
+      end
+      if type(raw) == "table" then
+        local nid = sanitize_text_bounded(raw.id or "", 32)
+        if nid ~= "" then
+          local status_str = string.upper(sanitize_text_bounded(raw.status or "PENDING", 16))
+          local title_str = sanitize_text_bounded(raw.title or nid, 48)
+          local aid = raw.agent_id ~= nil and sanitize_text_bounded(raw.agent_id, 24) or nil
+          if aid == "" then
+            aid = nil
+          end
+          local reason = raw.reason ~= nil and sanitize_text_bounded(raw.reason, 96) or nil
+          if reason == "" then
+            reason = nil
+          end
+          stored_nodes[#stored_nodes + 1] = {
+            id = nid,
+            title = title_str,
+            status = status_str,
+            agent_id = aid,
+            reason = reason,
+          }
+        end
+      end
+    end
+  end
+
+  if goal == "" and #stored_nodes == 0 and dag_version == 0 and active_blocker == "" and runner_state == "" then
+    storage.mission_overlay = nil
+    M.refresh_all_guis()
+    return {
+      cleared = true,
+      has_mission_overlay = false,
+      mission_node_count = 0,
+    }
+  end
+
+  storage.mission_overlay = {
+    goal = goal,
+    preset = preset,
+    mode = mode,
+    llm_frozen = params.llm_frozen == true,
+    runner_state = runner_state,
+    dag_version = dag_version,
+    done_count = done_count,
+    total_count = total_count,
+    degraded_count = degraded_count,
+    blocked_count = blocked_count,
+    active_blocker = active_blocker,
+    nodes = stored_nodes,
+  }
+  M.refresh_all_guis()
+  return {
+    synced = true,
+    has_mission_overlay = true,
+    mission_node_count = #stored_nodes,
+    dag_version = dag_version,
+  }
+end
+
 function M.check_all_overlays()
   local report = {}
   local all_valid = true
@@ -752,6 +854,9 @@ function M.check_all_overlays()
       comm_line_count = comm_line_count + 1
     end
   end
+  local mission = storage.mission_overlay
+  local has_mission = type(mission) == "table"
+  local mission_nodes = has_mission and type(mission.nodes) == "table" and #mission.nodes or 0
   return {
     overlay_enabled = storage.overlay_enabled == true,
     all_valid = all_valid,
@@ -759,6 +864,8 @@ function M.check_all_overlays()
     zone_overlay_count = #(storage.zone_overlays or {}),
     active_speech_bubbles = bubble_count,
     active_comm_lines = comm_line_count,
+    has_mission_overlay = has_mission,
+    mission_node_count = mission_nodes,
     agents = report,
   }
 end
@@ -781,20 +888,167 @@ function M.ensure_spectator(player_index)
   return spec
 end
 
+local STATUS_COLORS = {
+  DONE = { r = 0.29, g = 0.87, b = 0.50, a = 1.0 },
+  RUNNING = { r = 0.22, g = 0.74, b = 0.97, a = 1.0 },
+  READY = { r = 0.94, g = 0.96, b = 0.98, a = 1.0 },
+  PENDING = { r = 0.65, g = 0.70, b = 0.78, a = 1.0 },
+  DEGRADED = { r = 0.98, g = 0.75, b = 0.14, a = 1.0 },
+  BLOCKED = { r = 0.97, g = 0.35, b = 0.35, a = 1.0 },
+}
+
+local STATUS_SORT_RANK = {
+  BLOCKED = 1,
+  DEGRADED = 2,
+  RUNNING = 3,
+  READY = 4,
+  PENDING = 5,
+  DONE = 6,
+}
+
 local function ensure_toggle_chip(player)
   local flow = mod_gui.get_button_flow(player)
   local caption = "Agents: " .. tostring(count_valid_agents())
+  local tooltip = "Toggle Agent Bridge spectator sidebar"
+  local mission = storage.mission_overlay
+  if type(mission) == "table" then
+    local blocked = tonumber(mission.blocked_count) or 0
+    local degraded = tonumber(mission.degraded_count) or 0
+    local done_c = tonumber(mission.done_count) or 0
+    local total_c = tonumber(mission.total_count) or 0
+    if blocked > 0 then
+      caption = caption .. " | ! " .. tostring(blocked) .. " BLOCKED"
+    elseif degraded > 0 then
+      caption = caption .. " | ! " .. tostring(degraded) .. " DEGRADED"
+    elseif total_c > 0 then
+      caption = caption .. " | " .. tostring(done_c) .. "/" .. tostring(total_c)
+    end
+
+    local parts = {}
+    if mission.goal and mission.goal ~= "" then
+      parts[#parts + 1] = "Goal: " .. mission.goal
+    end
+    if mission.active_blocker and mission.active_blocker ~= "" then
+      parts[#parts + 1] = "Blocker: " .. mission.active_blocker
+    end
+    if #parts > 0 then
+      tooltip = table.concat(parts, "\n")
+    end
+  end
+
   local btn = flow["agent_bridge_toggle_btn"]
   if btn and btn.valid then
     btn.caption = caption
+    btn.tooltip = tooltip
   else
     flow.add({
       type = "button",
       name = "agent_bridge_toggle_btn",
       caption = caption,
       style = mod_gui.button_style,
-      tooltip = "Toggle Agent Bridge spectator sidebar",
+      tooltip = tooltip,
     })
+  end
+end
+
+local function render_mission_card(frame)
+  local m = storage.mission_overlay
+  if type(m) ~= "table" then
+    return
+  end
+
+  local card = frame.add({
+    type = "frame",
+    name = "agent_bridge_mission_card",
+    direction = "vertical",
+  })
+  card.style.maximal_width = 304
+
+  local tag_parts = {}
+  if m.preset and m.preset ~= "" then
+    tag_parts[#tag_parts + 1] = string.upper(m.preset)
+  end
+  if m.mode and m.mode ~= "" then
+    tag_parts[#tag_parts + 1] = string.upper(m.mode)
+  end
+  local header = ""
+  if #tag_parts > 0 then
+    header = "[" .. table.concat(tag_parts, " · ") .. "] "
+  end
+  header = header .. "DAG v" .. tostring(m.dag_version or 0) .. " (" .. tostring(m.done_count or 0) .. "/" .. tostring(m.total_count or 0) .. ")"
+  if m.llm_frozen then
+    header = header .. " [FROZEN]"
+  end
+  if m.runner_state and m.runner_state ~= "" and m.runner_state ~= "idle" then
+    header = header .. " · " .. string.upper(m.runner_state)
+  end
+
+  local hdr_lbl = card.add({
+    type = "label",
+    name = "agent_bridge_mission_header",
+    caption = header,
+  })
+  hdr_lbl.style.font_color = { r = 0.22, g = 0.74, b = 0.97, a = 1.0 }
+
+  if m.goal and m.goal ~= "" then
+    local goal_lbl = card.add({
+      type = "label",
+      name = "agent_bridge_mission_goal",
+      caption = m.goal,
+    })
+    goal_lbl.style.single_line = false
+    goal_lbl.style.maximal_width = 288
+  end
+
+  local blocked = tonumber(m.blocked_count) or 0
+  local degraded = tonumber(m.degraded_count) or 0
+  local has_blocker = blocked > 0 or degraded > 0 or (m.active_blocker and m.active_blocker ~= "")
+  if has_blocker then
+    local b_prefix = blocked > 0 and "! BLOCKED: " or "! DEGRADED: "
+    local b_text = (m.active_blocker and m.active_blocker ~= "") and m.active_blocker or (
+      blocked > 0 and (tostring(blocked) .. " milestone(s) blocked") or (tostring(degraded) .. " milestone(s) degraded")
+    )
+    local b_lbl = card.add({
+      type = "label",
+      name = "agent_bridge_blocker_banner",
+      caption = b_prefix .. b_text,
+    })
+    b_lbl.style.single_line = false
+    b_lbl.style.maximal_width = 288
+    b_lbl.style.font_color = blocked > 0 and STATUS_COLORS.BLOCKED or STATUS_COLORS.DEGRADED
+  end
+
+  local nodes = m.nodes
+  if type(nodes) == "table" and #nodes > 0 then
+    local ranked = {}
+    for idx, node in ipairs(nodes) do
+      ranked[#ranked + 1] = { idx = idx, node = node, rank = STATUS_SORT_RANK[node.status] or 5 }
+    end
+    table.sort(ranked, function(a, b)
+      if a.rank ~= b.rank then
+        return a.rank < b.rank
+      end
+      return a.idx < b.idx
+    end)
+
+    local list_flow = card.add({
+      type = "flow",
+      name = "agent_bridge_mission_nodes",
+      direction = "vertical",
+    })
+    for i = 1, math.min(#ranked, MISSION_VISIBLE_NODES) do
+      local n = ranked[i].node
+      local line = "[" .. tostring(n.status) .. "] " .. tostring(n.title or n.id)
+      if n.agent_id and n.agent_id ~= "" then
+        line = line .. " (" .. tostring(n.agent_id) .. ")"
+      end
+      local n_lbl = list_flow.add({
+        type = "label",
+        name = "agent_bridge_mission_node_" .. tostring(i),
+        caption = line,
+      })
+      n_lbl.style.font_color = STATUS_COLORS[n.status] or MUTED_COLOR
+    end
   end
 end
 
@@ -823,7 +1077,7 @@ function M.render_player_gui(player)
     direction = "vertical",
     caption = "Agent Bridge",
   })
-  frame.style.maximal_width = 280
+  frame.style.maximal_width = 320
   frame.style.maximal_height = 680
 
   local top_row = frame.add({ type = "flow", direction = "horizontal" })
@@ -854,13 +1108,15 @@ function M.render_player_gui(player)
     })
   end
 
+  render_mission_card(frame)
+
   local scroll = frame.add({
     type = "scroll-pane",
     name = "agent_bridge_roster_scroll",
     direction = "vertical",
   })
-  scroll.style.maximal_height = 300
-  scroll.style.minimal_width = 256
+  scroll.style.maximal_height = (storage.mission_overlay ~= nil) and 210 or 300
+  scroll.style.minimal_width = 296
 
   local entries = ordered_roster_entries()
   if #entries == 0 then

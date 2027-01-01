@@ -278,6 +278,7 @@ class BatchResponse(BaseModel):
 class TelemetrySnapshot(BaseModel):
     tick: int = 0
     ups: float = 60.0
+    map_seed: int | None = None
     overlay_enabled: bool = True
     agents: EmptyDictAsList[AgentSummary] = Field(default_factory=list)
     landmarks: EmptyDictAsList[Landmark] = Field(default_factory=list)
@@ -370,8 +371,13 @@ class HealthStatus(BaseModel):
     active_mods: dict[str, str] = Field(default_factory=dict)
     run_id: str = ""
     tick: int = 0
+    map_seed: int | None = None
     missed_polls: int = 0
     overlay_enabled: bool = True
+    maintenance_mode: bool = False
+
+
+HealthResponse = HealthStatus
 
 
 class SpawnAgentRequest(BaseModel):
@@ -408,7 +414,10 @@ class SwarmControlState(BaseModel):
     goal: str = Field(default="", max_length=500)
     goal_version: int = Field(default=1, ge=1)
     preset: str = Field(default="smelting", max_length=64)
+    mode: str | None = Field(default=None, max_length=32)
     policy_mode: Literal["gemini", "heuristic"] = "heuristic"
+    effective_policy_mode: str | None = Field(default=None, max_length=32)
+    runner_state: str | None = Field(default=None, max_length=32)
     llm_frozen: bool = False
     auto_expand_phases: bool = True
     budget_cap_usd: float = Field(default=5.0, ge=0.0, allow_inf_nan=False)
@@ -425,7 +434,9 @@ class GoalUpdateRequest(BaseModel):
 class SwarmControlUpdateRequest(BaseModel):
     goal: str | None = Field(default=None, max_length=500)
     preset: str | None = Field(default=None, max_length=64)
+    mode: str | None = Field(default=None, max_length=32)
     policy_mode: Literal["gemini", "heuristic"] | None = None
+    effective_policy_mode: str | None = Field(default=None, max_length=32)
     llm_frozen: bool | None = None
     auto_expand_phases: bool | None = None
     budget_cap_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
@@ -438,6 +449,7 @@ SwarmCommandKind = Literal[
     "force_replan",
     "inject_fault",
     "save_checkpoint",
+    "stop_swarm",
 ]
 
 
@@ -548,3 +560,137 @@ class RunMetadataRecord(BaseModel):
     tags: list[str] = Field(default_factory=list)
     notes: str = ""
     updated_ts_ms: int = 0
+
+
+SwarmPreset = Literal[
+    "smelting",
+    "steam_power",
+    "red_science",
+    "automation",
+    "green_science",
+]
+SwarmMode = Literal["auto", "gemini", "heuristic"]
+SwarmRunnerStateKind = Literal[
+    "idle",
+    "starting",
+    "running",
+    "stopping",
+    "completed",
+    "failed",
+]
+
+
+class WorldResetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    seed: int | None = Field(default=None, ge=0, le=4_294_967_295)
+    peaceful_mode: bool | None = None
+    timeout_s: float = Field(default=90.0, ge=5.0, le=300.0, allow_inf_nan=False)
+    stop_swarm: bool = True
+
+
+class WorldResetResponse(BaseModel):
+    ok: bool = True
+    run_id: str
+    tick: int = 0
+    map_seed: int | None = None
+    peaceful_mode: bool | None = None
+    active_mods: dict[str, str] = Field(default_factory=dict)
+    swarm_stopped: bool = False
+
+
+class SwarmLaunchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: SwarmMode = "auto"
+    preset: SwarmPreset = "smelting"
+    goal: str | None = Field(default=None, max_length=500)
+    model: str = Field(
+        default="gemini-2.5-flash",
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9._:/-]{1,128}$",
+    )
+    coordinator_model: str = Field(
+        default="gemini-2.5-flash",
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9._:/-]{1,128}$",
+    )
+    duration_s: float = Field(default=180.0, ge=0.0, le=86400.0, allow_inf_nan=False)
+    inject_fault: bool = False
+    skip_cleanup: bool = False
+    budget_cap_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    max_rpm: int | None = Field(default=None, ge=1, le=1000)
+    broker_url: str | None = Field(default=None, max_length=256)
+
+
+class SwarmStopRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    timeout_s: float = Field(default=10.0, ge=0.5, le=120.0, allow_inf_nan=False)
+    cleanup_agents: bool = True
+
+
+class MacroStepStatus(BaseModel):
+    step: str
+    status: Literal["pending", "running", "completed", "failed", "skipped"] = "pending"
+    started_ts_ms: int | None = None
+    ended_ts_ms: int | None = None
+    detail: str = ""
+    error: str | None = None
+
+
+class MacroStatus(BaseModel):
+    macro_id: str
+    kind: str = "reset_and_run"
+    status: Literal["running", "completed", "failed"] = "running"
+    current_step: str | None = None
+    started_ts_ms: int = 0
+    ended_ts_ms: int | None = None
+    steps: list[MacroStepStatus] = Field(default_factory=list)
+    result: dict[str, Any] | None = None
+    error: ErrorDetail | None = None
+
+
+class SwarmRunnerStatus(BaseModel):
+    state: SwarmRunnerStateKind = "idle"
+    pid: int | None = None
+    started_ts_ms: int | None = None
+    ended_ts_ms: int | None = None
+    exit_code: int | None = None
+    config: dict[str, Any] | None = None
+    gemini_key_available: bool = False
+    active_macro: MacroStatus | None = None
+    recent_logs: list[str] = Field(default_factory=list)
+
+
+class ResetAndRunMacroRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    seed: int | None = Field(default=None, ge=0, le=4_294_967_295)
+    peaceful_mode: bool | None = None
+    reset_timeout_s: float = Field(default=90.0, ge=5.0, le=300.0, allow_inf_nan=False)
+    mode: SwarmMode = "auto"
+    preset: SwarmPreset = "smelting"
+    goal: str | None = Field(default=None, max_length=500)
+    model: str = Field(
+        default="gemini-2.5-flash",
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9._:/-]{1,128}$",
+    )
+    coordinator_model: str = Field(
+        default="gemini-2.5-flash",
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9._:/-]{1,128}$",
+    )
+    duration_s: float = Field(default=180.0, ge=0.0, le=86400.0, allow_inf_nan=False)
+    inject_fault: bool = False
+    skip_cleanup: bool = False
+    budget_cap_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    max_rpm: int | None = Field(default=None, ge=1, le=1000)
+    llm_frozen: bool = False
+    auto_expand_phases: bool = True
+    broker_url: str | None = Field(default=None, max_length=256)
