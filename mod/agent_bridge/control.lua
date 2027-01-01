@@ -7,6 +7,7 @@ local pathing = require("pathing")
 local actions = require("actions")
 local scan = require("scan")
 local coordination = require("coordination")
+local world_events = require("world_events")
 
 local PALETTE = {
   "#38BDF8",
@@ -28,7 +29,14 @@ local FREEPLAY_KIT = {
 
 local MAX_LANDMARKS = 500
 local ROLE_MAX_CHARS = 24
+local MAX_BATCH_OPS = 16
+local REFLEX_COOLDOWN_TICKS = 30
+local REFLEX_RETREAT_TILES = 6.0
 local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+local function round2(value)
+  return math.floor((value * 100) + 0.5) / 100
+end
 
 local function sanitize_role(raw_role)
   if raw_role == nil then
@@ -95,6 +103,7 @@ local function ensure_storage()
   storage.path_retries = storage.path_retries or {}
   storage.zone_overlays = storage.zone_overlays or {}
   storage.active_zones = storage.active_zones or {}
+  world_events.ensure_storage()
   if storage.next_task_seq == nil then
     storage.next_task_seq = 0
   end
@@ -114,6 +123,9 @@ local function ensure_storage()
     agent.completed_task_order = agent.completed_task_order or {}
     if agent.paused == nil then
       agent.paused = false
+    end
+    if agent.reflex_retreat_on_damage == nil then
+      agent.reflex_retreat_on_damage = true
     end
     if agent.thought_summary == nil then
       agent.thought_summary = ""
@@ -333,6 +345,20 @@ local function handle_spawn_agent(req)
     end
   end
 
+  local reflex_retreat_on_damage = true
+  if params.reflex_retreat_on_damage ~= nil then
+    if type(params.reflex_retreat_on_damage) ~= "boolean" then
+      return make_err(
+        req.req_id,
+        "INVALID_PARAMS",
+        "reflex_retreat_on_damage must be a boolean",
+        {},
+        "Pass reflex_retreat_on_damage as true or false."
+      )
+    end
+    reflex_retreat_on_damage = params.reflex_retreat_on_damage
+  end
+
   local agent = {
     agent_id = agent_id,
     parent_agent_id = parent_agent_id,
@@ -342,6 +368,8 @@ local function handle_spawn_agent(req)
     unit_number = entity.unit_number,
     force_name = force.name,
     paused = false,
+    reflex_retreat_on_damage = reflex_retreat_on_damage,
+    last_reflex_tick = -REFLEX_COOLDOWN_TICKS,
     active_task = {
       task_id = nil,
       kind = "idle",
@@ -460,7 +488,35 @@ local function handle_set_overlay_enabled(req)
 end
 
 local function handle_get_telemetry(req)
-  return make_ok(req.req_id, telemetry.collect())
+  return make_ok(req.req_id, telemetry.collect(req.params or {}))
+end
+
+local function handle_poll_world_events(req)
+  local params = req.params or {}
+  return make_ok(req.req_id, world_events.collect_after(params.after_world_event_id or 0))
+end
+
+local function handle_set_agent_reflex(req)
+  local params = req.params or {}
+  local agent_id = req.agent_id or params.agent_id
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  if type(params.reflex_retreat_on_damage) ~= "boolean" then
+    return make_err(
+      req.req_id,
+      "INVALID_PARAMS",
+      "reflex_retreat_on_damage must be a boolean",
+      {},
+      "Pass { reflex_retreat_on_damage: true | false }."
+    )
+  end
+  agent.reflex_retreat_on_damage = params.reflex_retreat_on_damage
+  return make_ok(req.req_id, {
+    agent_id = agent_id,
+    reflex_retreat_on_damage = agent.reflex_retreat_on_damage,
+  })
 end
 
 local function handle_check_overlays(req)
@@ -566,6 +622,15 @@ local function handle_pick_up_entity(req)
   return wrap_action_result(req.req_id, data, act_err)
 end
 
+local function handle_repair_entity(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = actions.repair_entity(agent, req.params or {})
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
 local function handle_insert_items(req)
   local agent, err = require_unpaused_agent(req)
   if err then
@@ -652,6 +717,15 @@ local function handle_scan_entities(req)
   return make_ok(req.req_id, scan.scan_entities(agent, req.params or {}))
 end
 
+local function handle_scan_hostiles(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  return make_ok(req.req_id, scan.scan_hostiles(agent, req.params or {}))
+end
+
 local function handle_inspect_entity(req)
   local agent_id = req.agent_id or (req.params and req.params.agent_id)
   local agent, err = require_agent(req.req_id, agent_id)
@@ -720,7 +794,101 @@ local function handle_sync_zone_overlays(req)
   return make_ok(req.req_id, overlay.sync_zone_overlays(zones))
 end
 
-local ACTION_HANDLERS = {
+local ACTION_HANDLERS
+
+local function handle_batch(req)
+  local params = req.params or {}
+  local ops = params.ops
+  if type(ops) ~= "table" or #ops < 1 or #ops > MAX_BATCH_OPS then
+    return make_err(
+      req.req_id,
+      "INVALID_PARAMS",
+      "batch requires an ops list of 1 to " .. tostring(MAX_BATCH_OPS) .. " entries",
+      { count = type(ops) == "table" and #ops or 0, max_ops = MAX_BATCH_OPS },
+      "Pass { ops: [{ agent_id, action, params }, ...] } with 1..16 operations."
+    )
+  end
+
+  for i = 1, #ops do
+    local op = ops[i]
+    if type(op) ~= "table" or type(op.action) ~= "string" or op.action == "" then
+      return make_err(
+        req.req_id,
+        "INVALID_PARAMS",
+        "Each batch op must be a table with a non-empty action string",
+        { index = i },
+        "Provide { agent_id, action, params } for every batch entry."
+      )
+    end
+    if op.action == "batch" then
+      return make_err(
+        req.req_id,
+        "INVALID_PARAMS",
+        "Recursive 'batch' inside 'batch' is not allowed",
+        { index = i },
+        "Flatten operations into a single batch request (max 16 ops)."
+      )
+    end
+  end
+
+  local results = {}
+  for i = 1, #ops do
+    local op = ops[i]
+    local handler = ACTION_HANDLERS[op.action]
+    if not handler then
+      results[#results + 1] = {
+        index = i,
+        agent_id = op.agent_id,
+        action = op.action,
+        ok = false,
+        error = {
+          code = "UNKNOWN_ACTION",
+          message = "Unknown RPC action: " .. tostring(op.action),
+          details = { action = op.action },
+          hint = "Check supported agent_bridge RPC actions.",
+        },
+      }
+    else
+      local sub_req = {
+        req_id = tostring(req.req_id or "") .. ":" .. tostring(i),
+        agent_id = op.agent_id,
+        action = op.action,
+        params = type(op.params) == "table" and op.params or {},
+      }
+      local ok_call, sub_resp = pcall(handler, sub_req)
+      if not ok_call then
+        results[#results + 1] = {
+          index = i,
+          agent_id = op.agent_id,
+          action = op.action,
+          ok = false,
+          error = {
+            code = "LUA_RUNTIME_ERROR",
+            message = tostring(sub_resp),
+            details = {},
+            hint = "Inspect Factorio server logs for stack details.",
+          },
+        }
+      else
+        results[#results + 1] = {
+          index = i,
+          agent_id = op.agent_id,
+          action = op.action,
+          ok = sub_resp.ok == true,
+          data = sub_resp.data,
+          error = sub_resp.error,
+        }
+      end
+    end
+  end
+
+  return make_ok(req.req_id, {
+    tick = game.tick,
+    results = results,
+  })
+end
+
+ACTION_HANDLERS = {
   ping = handle_ping,
   spawn_agent = handle_spawn_agent,
   despawn_agent = handle_despawn_agent,
@@ -728,8 +896,10 @@ local ACTION_HANDLERS = {
   get_state = handle_get_state,
   set_agent_thought = handle_set_agent_thought,
   set_agent_paused = handle_set_agent_paused,
+  set_agent_reflex = handle_set_agent_reflex,
   set_overlay_enabled = handle_set_overlay_enabled,
   get_telemetry = handle_get_telemetry,
+  poll_world_events = handle_poll_world_events,
   check_overlays = handle_check_overlays,
   -- PR-3 hybrid fair-play character actions & bounded inspection
   move_to = handle_move_to,
@@ -738,6 +908,7 @@ local ACTION_HANDLERS = {
   place_entity = handle_place_entity,
   rotate_entity = handle_rotate_entity,
   pick_up_entity = handle_pick_up_entity,
+  repair_entity = handle_repair_entity,
   insert_items = handle_insert_items,
   take_items = handle_take_items,
   set_recipe = handle_set_recipe,
@@ -747,6 +918,7 @@ local ACTION_HANDLERS = {
   wait_ticks = handle_wait_ticks,
   scan_resources = handle_scan_resources,
   scan_entities = handle_scan_entities,
+  scan_hostiles = handle_scan_hostiles,
   inspect_entity = handle_inspect_entity,
   check_placement = handle_check_placement,
   get_recipes = handle_get_recipes,
@@ -755,6 +927,8 @@ local ACTION_HANDLERS = {
   say = handle_say,
   add_chart_tag = handle_add_chart_tag,
   sync_zone_overlays = handle_sync_zone_overlays,
+  -- PR-7 single-tick batched RPC
+  batch = handle_batch,
 }
 
 local function dispatch_rpc(raw_param)
@@ -834,6 +1008,124 @@ local function handle_entity_built(event)
   record_landmark("entity_placed", entity.name, entity.position, owner)
 end
 
+local function find_agent_for_entity(entity, unit_num)
+  local ids = {}
+  for agent_id, _ in pairs(storage.agents or {}) do
+    ids[#ids + 1] = agent_id
+  end
+  table.sort(ids)
+  for _, agent_id in ipairs(ids) do
+    local agent = storage.agents[agent_id]
+    if agent and (agent.entity == entity or (unit_num ~= nil and agent.unit_number == unit_num)) then
+      return agent_id, agent
+    end
+  end
+  return nil, nil
+end
+
+local function compute_safe_retreat_target(char, cause)
+  local surface = char.surface
+  local pos = char.position
+  local ux, uy = 1.0, 0.0
+  if cause and cause.valid and cause.position then
+    local dx = pos.x - cause.position.x
+    local dy = pos.y - cause.position.y
+    local dist = math.sqrt(dx * dx + dy * dy)
+    if dist > 0.01 then
+      ux = dx / dist
+      uy = dy / dist
+    end
+  end
+
+  local distances = { REFLEX_RETREAT_TILES, 3.0, 1.5 }
+  for _, d in ipairs(distances) do
+    local candidate = { x = pos.x + ux * d, y = pos.y + uy * d }
+    local found = surface.find_non_colliding_position("character", candidate, 6, 0.5)
+    if found and not pathing.is_step_blocked(char, found) then
+      return { x = round2(found.x), y = round2(found.y) }
+    end
+  end
+  return nil
+end
+
+local function handle_entity_damaged(event)
+  ensure_storage()
+  local entity = event.entity
+  if not entity or not entity.valid then
+    return
+  end
+  if not entity.force or entity.force.name ~= "player" then
+    return
+  end
+
+  local unit_num = entity.unit_number
+  local owner_agent_id = unit_num and storage.entity_owners[unit_num] or nil
+  local damaged_agent_id, damaged_agent = find_agent_for_entity(entity, unit_num)
+
+  local cause = event.cause
+  local cause_name = (cause and cause.valid) and cause.name or nil
+  local cause_force = nil
+  if event.force and event.force.name then
+    cause_force = event.force.name
+  elseif cause and cause.valid and cause.force and cause.force.name then
+    cause_force = cause.force.name
+  end
+
+  local pos = { x = round2(entity.position.x), y = round2(entity.position.y) }
+  local health = round2(event.final_health or entity.health or 0)
+  local max_health = round2(entity.max_health or 0)
+  local damage_amount = round2(event.final_damage_amount or event.original_damage_amount or 0)
+
+  local throttle_key = unit_num and ("u:" .. tostring(unit_num))
+    or ("c:" .. tostring(math.floor(entity.position.x / 32)) .. ":" .. tostring(math.floor(entity.position.y / 32)))
+  if world_events.should_emit_damage(throttle_key, game.tick) then
+    world_events.push("entity_damaged", {
+      entity_name = entity.name,
+      entity_type = entity.type,
+      unit_number = unit_num,
+      owner_agent_id = owner_agent_id,
+      position = pos,
+      health = health,
+      max_health = max_health,
+      damage_amount = damage_amount,
+      cause_name = cause_name,
+      cause_force = cause_force,
+      agent_id = damaged_agent_id,
+    })
+  end
+
+  -- Lightweight 60 Hz Lua safety reflex: retreat immediately when a hostile hits an unpaused agent.
+  local is_hostile = (cause_force == "enemy")
+    or (cause_force ~= nil and cause_force ~= entity.force.name and cause_force ~= "neutral")
+  if
+    damaged_agent
+    and damaged_agent.reflex_retreat_on_damage ~= false
+    and not damaged_agent.paused
+    and is_hostile
+    and (game.tick - (damaged_agent.last_reflex_tick or -REFLEX_COOLDOWN_TICKS)) >= REFLEX_COOLDOWN_TICKS
+  then
+    actions.cancel_active_task(damaged_agent, true)
+    local retreat_target = compute_safe_retreat_target(entity, cause)
+    if retreat_target then
+      damaged_agent.last_reflex_tick = game.tick
+      pathing.start_move_to(damaged_agent, retreat_target, 1.0)
+      if damaged_agent.active_task then
+        damaged_agent.active_task.is_reflex_retreat = true
+      end
+      overlay.sync_all_overlays()
+      world_events.push("reflex_retreat", {
+        agent_id = damaged_agent.agent_id,
+        from = pos,
+        retreat_target = retreat_target,
+        cause_name = cause_name,
+        cause_force = cause_force,
+        health = health,
+        max_health = max_health,
+      })
+    end
+  end
+end
+
 local function handle_entity_removed(event, reason)
   ensure_storage()
   local entity = event.entity
@@ -841,10 +1133,7 @@ local function handle_entity_removed(event, reason)
     return
   end
   local unit_num = entity.valid and entity.unit_number or nil
-  if unit_num then
-    storage.entity_owners[unit_num] = nil
-    storage.tracked_poles[unit_num] = nil
-  end
+  local owner_agent_id = unit_num and storage.entity_owners[unit_num] or nil
 
   local dead_ids = {}
   for agent_id, agent in pairs(storage.agents) do
@@ -853,6 +1142,38 @@ local function handle_entity_removed(event, reason)
     end
   end
   table.sort(dead_ids)
+
+  if reason == "died" and entity.valid then
+    local is_friendly = entity.force and entity.force.name == "player"
+    local is_agent = #dead_ids > 0
+    if is_friendly or owner_agent_id ~= nil or is_agent then
+      local cause = event.cause
+      local cause_name = (cause and cause.valid) and cause.name or nil
+      local cause_force = nil
+      if event.force and event.force.name then
+        cause_force = event.force.name
+      elseif cause and cause.valid and cause.force and cause.force.name then
+        cause_force = cause.force.name
+      end
+      world_events.push("entity_died", {
+        entity_name = entity.name,
+        entity_type = entity.type,
+        unit_number = unit_num,
+        owner_agent_id = owner_agent_id,
+        position = { x = round2(entity.position.x), y = round2(entity.position.y) },
+        cause_name = cause_name,
+        cause_force = cause_force,
+        is_agent = is_agent,
+        agent_id = dead_ids[1],
+      })
+    end
+  end
+
+  if unit_num then
+    storage.entity_owners[unit_num] = nil
+    storage.tracked_poles[unit_num] = nil
+  end
+
   for _, agent_id in ipairs(dead_ids) do
     remove_agent_record(agent_id, reason, false)
   end
@@ -861,6 +1182,7 @@ end
 script.on_event(defines.events.on_built_entity, handle_entity_built)
 script.on_event(defines.events.on_robot_built_entity, handle_entity_built)
 script.on_event(defines.events.script_raised_built, handle_entity_built)
+script.on_event(defines.events.on_entity_damaged, handle_entity_damaged)
 
 script.on_event(defines.events.on_entity_died, function(event)
   handle_entity_removed(event, "died")
@@ -900,6 +1222,10 @@ script.on_event(defines.events.on_tick, function(event)
 
   if (tick % 6) == 0 then
     overlay.update_pip_cameras()
+  end
+
+  if (tick % 300) == 0 then
+    world_events.prune_throttle(tick)
   end
 
   if (tick % 10) == 0 then

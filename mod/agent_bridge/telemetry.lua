@@ -1,6 +1,8 @@
 -- Compact telemetry snapshot collector for Factorio 2.1 base game.
 -- All mutable state lives in `storage`; this module keeps zero mutable file-local caches.
 
+local world_events = require("world_events")
+
 local M = {}
 
 local THOUGHT_TTL_TICKS = 900
@@ -143,6 +145,7 @@ function M.serialize_agent(agent, include_details, owned_counts)
     health = health,
     max_health = max_health,
     paused = agent.paused == true,
+    reflex_retreat_on_damage = agent.reflex_retreat_on_damage ~= false,
     active_task = serialize_active_task(agent.active_task),
     path_waypoints = waypoints,
     thought_summary = active_thought_for(agent),
@@ -333,7 +336,7 @@ local function collect_research(force)
   }
 end
 
-function M.collect()
+function M.collect(params)
   local owned_counts = count_owned_entities_by_agent()
   local agents = {}
   for _, agent_id in ipairs(sorted_agent_ids()) do
@@ -345,6 +348,8 @@ function M.collect()
 
   local surface = game.surfaces["nauvis"] or game.surfaces[1]
   local force = game.forces["player"]
+  local after_id = type(params) == "table" and params.after_world_event_id or 0
+  local drained = world_events.collect_after(after_id)
 
   return {
     tick = game.tick,
@@ -354,6 +359,8 @@ function M.collect()
     production = collect_production(force, surface),
     power = collect_power(),
     research = collect_research(force),
+    world_events = drained.world_events,
+    last_world_event_id = drained.last_world_event_id,
   }
 end
 

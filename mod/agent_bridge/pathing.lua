@@ -2,6 +2,7 @@
 -- All mutable state lives in `storage`; zero mutable file-local caches.
 
 local overlay = require("overlay")
+local world_events = require("world_events")
 
 local M = {}
 
@@ -121,6 +122,18 @@ local function finish_walk_task(agent, status, result, err_obj)
     })
   end
 
+  if status == "failed" then
+    world_events.push("task_failed", {
+      agent_id = agent.agent_id,
+      task_id = tid,
+      kind = "walking",
+      code = (err_obj and err_obj.code) or "PATH_BLOCKED",
+      message = (err_obj and err_obj.message) or "Walking task failed",
+      position = pos,
+      details = (err_obj and err_obj.details) or {},
+    })
+  end
+
   agent.active_task = {
     task_id = nil,
     kind = "idle",
@@ -165,7 +178,7 @@ local function submit_path_request(agent, task_id, goal, radius, retries)
   return req_id
 end
 
-local function is_step_blocked(char, next_pos)
+function M.is_step_blocked(char, next_pos)
   local surface = char.surface
   local ok_tile, tile_blocked = pcall(function()
     local tile = surface.get_tile(math.floor(next_pos.x), math.floor(next_pos.y))
@@ -490,7 +503,7 @@ function M.on_tick(tick)
                 y = pos.y + (dy / seg_dist) * step,
               }
 
-              if is_step_blocked(char, next_pos) then
+              if M.is_step_blocked(char, next_pos) then
                 if (tick - (task.last_repath_tick or 0)) >= REPATH_COOLDOWN_TICKS then
                   if (task.repaths or 0) < MAX_STUCK_REPATHS then
                     task.repaths = (task.repaths or 0) + 1

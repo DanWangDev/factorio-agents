@@ -4,6 +4,7 @@
 local overlay = require("overlay")
 local pathing = require("pathing")
 local scan = require("scan")
+local world_events = require("world_events")
 
 local M = {}
 
@@ -259,6 +260,18 @@ local function finish_task(agent, status, result, err_obj)
       completed_tick = game.tick,
       result = result,
       error = err_obj,
+    })
+  end
+
+  if status == "failed" then
+    world_events.push("task_failed", {
+      agent_id = agent.agent_id,
+      task_id = tid,
+      kind = kind,
+      code = (err_obj and err_obj.code) or "TASK_FAILED",
+      message = (err_obj and err_obj.message) or "Task failed",
+      position = pos,
+      details = (err_obj and err_obj.details) or {},
     })
   end
 
@@ -942,6 +955,167 @@ function M.rotate_entity(agent, params)
     unit_number = target.unit_number,
     name = target.name,
     direction = scan.enum_to_dir(target.direction),
+  }, nil
+end
+
+local REPAIR_PACK_HP_PER_PACK = 300.0
+
+local function consume_repair_pack_durability(inv, needed_hp)
+  local healed = 0.0
+  local remaining = needed_hp
+  local used_drain_api = false
+
+  local ok_len, inv_len = pcall(function() return #inv end)
+  if ok_len and type(inv_len) == "number" and inv_len > 0 then
+    local guard = 0
+    while remaining > 0.001 and guard < 64 do
+      guard = guard + 1
+      local drained_this_pass = 0.0
+      for i = 1, inv_len do
+        if remaining <= 0.001 then
+          break
+        end
+        local ok_s, stack = pcall(function() return inv[i] end)
+        if ok_s and stack and stack.valid_for_read and stack.name == "repair-pack" then
+          local ok_d, drained = pcall(function()
+            return stack.drain_durability(remaining)
+          end)
+          if ok_d and type(drained) == "number" and drained > 0 then
+            used_drain_api = true
+            healed = healed + drained
+            remaining = remaining - drained
+            drained_this_pass = drained_this_pass + drained
+          end
+        end
+      end
+      if drained_this_pass <= 0 then
+        break
+      end
+    end
+  end
+
+  if not used_drain_api and remaining > 0.001 then
+    local avail_packs = inv.get_item_count("repair-pack")
+    if avail_packs > 0 then
+      local max_heal = avail_packs * REPAIR_PACK_HP_PER_PACK
+      local actual_heal = math.min(remaining, max_heal)
+      local packs_needed = math.min(avail_packs, math.max(1, math.ceil(actual_heal / REPAIR_PACK_HP_PER_PACK)))
+      local removed = inv.remove({ name = "repair-pack", count = packs_needed })
+      if removed > 0 then
+        healed = healed + math.min(remaining, removed * REPAIR_PACK_HP_PER_PACK)
+      end
+    end
+  end
+
+  return healed
+end
+
+function M.repair_entity(agent, params)
+  local char = agent.entity
+  local target, err_code, err_msg = scan.resolve_entity(char.surface, char, params)
+  if not target or not target.valid then
+    return nil, {
+      code = err_code or "ENTITY_NOT_FOUND",
+      message = err_msg or "Repair target not found",
+      details = params,
+      hint = "Call scan_entities to obtain a valid unit_number or position.",
+    }
+  end
+
+  if target.force and char.force and target.force.name ~= char.force.name then
+    return nil, {
+      code = "INVALID_TARGET",
+      message = "Cannot repair entity '" .. target.name .. "' belonging to force '" .. tostring(target.force.name) .. "'",
+      details = { unit_number = target.unit_number, name = target.name, force = target.force.name },
+      hint = "Only friendly-force entities can be repaired.",
+    }
+  end
+
+  local max_hp = target.max_health
+  local cur_hp = target.health
+  if type(max_hp) ~= "number" or max_hp <= 0 or type(cur_hp) ~= "number" then
+    return nil, {
+      code = "NOT_REPAIRABLE",
+      message = "Entity '" .. target.name .. "' does not have repairable health",
+      details = { unit_number = target.unit_number, name = target.name },
+      hint = "Target a damageable friendly building or entity.",
+    }
+  end
+
+  if cur_hp >= max_hp then
+    return nil, {
+      code = "NOT_DAMAGED",
+      message = "Entity '" .. target.name .. "' is already at full health (" .. tostring(round2(cur_hp)) .. "/" .. tostring(round2(max_hp)) .. ")",
+      details = { unit_number = target.unit_number, name = target.name, health = round2(cur_hp), max_health = round2(max_hp) },
+      hint = "No repair needed.",
+    }
+  end
+
+  if not char.can_reach_entity(target) then
+    local dist = distance_2d(char.position, target.position)
+    local max_reach = char.reach_distance or 10
+    return nil, {
+      code = "OUT_OF_REACH",
+      message = "Target '" .. target.name .. "' is out of reach (" .. tostring(round2(dist)) .. " > " .. tostring(round2(max_reach)) .. " tiles)",
+      details = {
+        unit_number = target.unit_number,
+        name = target.name,
+        position = { x = round2(target.position.x), y = round2(target.position.y) },
+        distance = round2(dist),
+        max_reach = round2(max_reach),
+      },
+      hint = "Call move_to within " .. tostring(math.floor(max_reach)) .. " tiles of the target first.",
+    }
+  end
+
+  local inv = get_char_inv(char)
+  local pack_count = (inv and inv.valid) and inv.get_item_count("repair-pack") or 0
+  if pack_count < 1 then
+    return nil, {
+      code = "INSUFFICIENT_ITEMS",
+      message = "Missing 'repair-pack' in character inventory to repair '" .. target.name .. "'",
+      details = { item = "repair-pack", needed = 1, have = pack_count, unit_number = target.unit_number },
+      hint = "Craft or obtain a 'repair-pack' before calling repair_entity.",
+    }
+  end
+
+  local missing_hp = max_hp - cur_hp
+  local desired = missing_hp
+  if params.amount ~= nil then
+    local req_amt = tonumber(params.amount)
+    if not req_amt or req_amt <= 0 then
+      return nil, {
+        code = "INVALID_PARAMS",
+        message = "amount must be a positive number",
+        details = { amount = params.amount },
+        hint = "Pass a positive numeric amount or omit amount to repair to full health.",
+      }
+    end
+    desired = math.min(missing_hp, req_amt)
+  end
+
+  local health_before = round2(cur_hp)
+  local healed = consume_repair_pack_durability(inv, desired)
+  if healed <= 0 then
+    return nil, {
+      code = "INSUFFICIENT_ITEMS",
+      message = "Unable to consume 'repair-pack' durability",
+      details = { item = "repair-pack", have = inv.get_item_count("repair-pack") },
+      hint = "Ensure a valid 'repair-pack' is in the character main inventory.",
+    }
+  end
+
+  face_position(char, target.position)
+  target.health = math.min(max_hp, cur_hp + healed)
+  local health_after = round2(target.health)
+
+  return {
+    repaired = true,
+    unit_number = target.unit_number,
+    name = target.name,
+    health_before = health_before,
+    health_after = health_after,
+    max_health = round2(max_hp),
   }, nil
 end
 
