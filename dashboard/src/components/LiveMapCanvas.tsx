@@ -249,14 +249,17 @@ export function LiveMapCanvas({
     return () => window.cancelAnimationFrame(rafId);
   }, [pingRing]);
 
-  // Close tile context menu on Escape
+  // Close tile context menu on Escape (capture phase so App does not also clear selectedAgentId)
   useEffect(() => {
     if (!contextMenu) return;
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setContextMenu(null);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setContextMenu(null);
+      }
     };
-    window.addEventListener("keydown", onEsc);
-    return () => window.removeEventListener("keydown", onEsc);
+    window.addEventListener("keydown", onEsc, true);
+    return () => window.removeEventListener("keydown", onEsc, true);
   }, [contextMenu]);
 
   // Follow selected agent when Lock Selected is enabled

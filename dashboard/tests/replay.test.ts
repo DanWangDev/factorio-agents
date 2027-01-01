@@ -31,8 +31,10 @@ import {
   updateSwarmControl,
 } from "../src/lib/api";
 import {
+  ALL_LOG_KINDS,
   DEFAULT_LOG_KINDS,
   aggregateLlmSummary,
+  aggregateLlmSummaryAtIndex,
   buildAgentTree,
   buildReplayTimeline,
   canMutateLiveServer,
@@ -1474,5 +1476,152 @@ describe("PR-5 replay engine, hierarchy, health, and isolation", () => {
       ),
     ).rejects.toThrow(ReplayReadOnlyError);
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("PR-10 review: aggregates Replay LlmSummary via timeline.llmCallIndices up to cursor in O(K)", () => {
+    const events: EventEnvelope[] = [];
+    const baseTs = 1735403000000;
+    for (let seq = 1; seq <= 10_000; seq += 1) {
+      if (seq === 500 || seq === 2500 || seq === 7500 || seq === 9990) {
+        events.push({
+          seq,
+          ts_ms: baseTs + seq * 100,
+          tick: seq * 10,
+          kind: "llm_call",
+          agent_id: seq === 2500 ? "iron-1" : "coord-1",
+          parent_agent_id: null,
+          payload: {
+            agent_id: seq === 2500 ? "iron-1" : "coord-1",
+            role: seq === 2500 ? "worker" : "coordinator",
+            model: "gemini-2.5-flash",
+            purpose: "step",
+            latency_ms: seq === 500 ? 200 : seq === 2500 ? 400 : 300,
+            input_tokens: 100,
+            output_tokens: 25,
+            cached_tokens: 10,
+            est_cost_usd: 0.0001,
+            status: seq === 7500 ? "error" : "ok",
+            decision: `decision-${seq}`,
+            ts_ms: baseTs + seq * 100,
+          },
+        });
+      } else {
+        events.push({
+          seq,
+          ts_ms: baseTs + seq * 100,
+          tick: seq * 10,
+          kind: "telemetry",
+          agent_id: null,
+          parent_agent_id: null,
+          payload: { tick: seq * 10, ups: 60, overlay_enabled: true, agents: [] },
+        });
+      }
+    }
+
+    const timeline = buildReplayTimeline(events);
+    expect(timeline.llmCallIndices).toEqual([499, 2499, 7499, 9989]);
+
+    // Cursor before first llm_call -> 0 calls
+    const beforeFirst = aggregateLlmSummaryAtIndex(timeline, 100, 30);
+    expect(beforeFirst.total_calls).toBe(0);
+    expect(beforeFirst.avg_latency_ms).toBe(0);
+
+    // Cursor between seq 2500 and seq 7500 -> exactly first 2 calls
+    const mid = aggregateLlmSummaryAtIndex(timeline, 5000, 30);
+    const midExpected = aggregateLlmSummary(events.slice(0, 5001), 30);
+    expect(mid).toEqual(midExpected);
+    expect(mid.total_calls).toBe(2);
+    expect(mid.avg_latency_ms).toBe(300);
+    expect(mid.total_input_tokens).toBe(200);
+    expect(mid.error_calls).toBe(0);
+
+    // Cursor at end -> all 4 calls, fast O(K) aggregation
+    const t0 = performance.now();
+    const end = aggregateLlmSummaryAtIndex(timeline, 9999, 30);
+    const elapsedMs = performance.now() - t0;
+    expect(end.total_calls).toBe(4);
+    expect(end.error_calls).toBe(1);
+    expect(end.total_output_tokens).toBe(100);
+    expect(elapsedMs).toBeLessThan(20);
+  });
+
+  it("PR-10 review: filterLogEvents search with telemetry enabled over 10,000 events stays under 50 ms", () => {
+    const events: EventEnvelope[] = [];
+    const baseTs = 1735404000000;
+    for (let seq = 1; seq <= 10_000; seq += 1) {
+      if (seq === 4242) {
+        events.push({
+          seq,
+          ts_ms: baseTs + seq * 100,
+          tick: seq * 30,
+          kind: "comms",
+          agent_id: "iron-1",
+          parent_agent_id: "coord-1",
+          payload: {
+            comm_kind: "direct",
+            from_agent_id: "iron-1",
+            to_agent_id: "power-1",
+            message: "Deliver 40 plates to BoilerDepot",
+          },
+        });
+      } else {
+        events.push({
+          seq,
+          ts_ms: baseTs + seq * 100,
+          tick: seq * 30,
+          kind: "telemetry",
+          agent_id: null,
+          parent_agent_id: null,
+          payload: {
+            tick: seq * 30,
+            ups: 60,
+            overlay_enabled: true,
+            agents: [
+              {
+                id: "eng-1",
+                position: { x: seq * 0.1, y: -seq * 0.1 },
+                inventory: { "iron-plate": seq, "copper-plate": seq, coal: 50 },
+                thought_summary: "Smelting plates at BoilerDepot",
+              },
+            ],
+            production: {
+              items_produced_total: { "iron-plate": seq, "copper-plate": seq },
+              items_consumed_total: { "iron-ore": seq },
+              items_produced_per_min: { "iron-plate": 45 },
+              items_consumed_per_min: { "iron-ore": 45 },
+            },
+          },
+        });
+      }
+    }
+
+    const allKinds = new Set<string>(ALL_LOG_KINDS);
+
+    // Search for payload text: matches non-telemetry comms event, skips telemetry JSON.stringify
+    const t0 = performance.now();
+    const matched = filterLogEvents(events, {
+      agentFilter: "all",
+      selectedAgentId: null,
+      enabledKinds: allKinds,
+      severity: "all",
+      search: "boilerdepot",
+    });
+    const elapsedMs = performance.now() - t0;
+
+    expect(matched.map((e) => e.seq)).toEqual([4242]);
+    expect(elapsedMs).toBeLessThan(50);
+
+    // Lightweight telemetry fields (tick / kind) still match quickly
+    const t1 = performance.now();
+    const tickMatch = filterLogEvents(events, {
+      agentFilter: "all",
+      selectedAgentId: null,
+      enabledKinds: allKinds,
+      severity: "all",
+      search: "300000",
+    });
+    const elapsedTickMs = performance.now() - t1;
+    expect(tickMatch.map((e) => e.seq)).toEqual([10_000]);
+    expect(elapsedTickMs).toBeLessThan(50);
   });
 });

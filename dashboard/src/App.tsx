@@ -29,7 +29,6 @@ export function App() {
   const [missionPopoverOpen, setMissionPopoverOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
-  const filterInputRef = useRef<HTMLInputElement | null>(null);
   const logSearchRef = useRef<HTMLInputElement | null>(null);
 
   const {
@@ -83,6 +82,9 @@ export function App() {
       }
 
       if (event.key === "Escape") {
+        if (event.defaultPrevented) {
+          return;
+        }
         if (shortcutsOpen) {
           setShortcutsOpen(false);
           return;
@@ -272,7 +274,6 @@ export function App() {
           />
 
           <TelemetryCharts
-            ref={filterInputRef}
             mode={stream.mode}
             series={stream.state.series}
             power={snapshot?.power ?? null}

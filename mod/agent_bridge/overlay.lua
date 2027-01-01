@@ -204,7 +204,13 @@ end
 
 function M.clear_comms_overlays()
   if type(storage.speech_bubbles) == "table" then
-    for _, bubble in pairs(storage.speech_bubbles) do
+    local bubble_ids = {}
+    for agent_id, _ in pairs(storage.speech_bubbles) do
+      bubble_ids[#bubble_ids + 1] = agent_id
+    end
+    table.sort(bubble_ids)
+    for _, agent_id in ipairs(bubble_ids) do
+      local bubble = storage.speech_bubbles[agent_id]
       if bubble then
         destroy_render_obj(bubble.render_obj)
       end
@@ -325,6 +331,7 @@ function M.cleanup_expired_comms(tick)
         expired_ids[#expired_ids + 1] = agent_id
       end
     end
+    table.sort(expired_ids)
     for _, agent_id in ipairs(expired_ids) do
       local bubble = storage.speech_bubbles[agent_id]
       if bubble then

@@ -1,4 +1,4 @@
-import { forwardRef, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { OKABE_ITO_PALETTE } from "../types/events";
 import type {
   AgentActivityMetrics,
@@ -77,37 +77,33 @@ function formatJoules(joules: number): string {
   return `${Math.round(joules)} J`;
 }
 
-export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps>(
-  function TelemetryCharts(
-    {
-      mode = "live",
-      series,
-      power,
-      agents,
-      agentTree = [],
-      reservations = [],
-      activityByAgent = {},
-      dagSnapshot = null,
-      events = [],
-      llmSummary = null,
-      swarmControl = null,
-      liveMutationsAllowed = false,
-      onUpdateGoal,
-      onUpdateSwarmControl,
-      onForceReplan,
-      onSaveCheckpoint,
-      onTriggerDrill,
-      onSeekSeq,
-      logSearchRef,
-      activeTab: controlledTab,
-      onTabChange,
-      selectedAgentId,
-      onSelectAgent,
-      initialHiddenItems,
-      initialTab = "telemetry",
-    },
-    filterInputRef,
-  ) {
+export function TelemetryCharts({
+  mode = "live",
+  series,
+  power,
+  agents,
+  agentTree = [],
+  reservations = [],
+  activityByAgent = {},
+  dagSnapshot = null,
+  events = [],
+  llmSummary = null,
+  swarmControl = null,
+  liveMutationsAllowed = false,
+  onUpdateGoal,
+  onUpdateSwarmControl,
+  onForceReplan,
+  onSaveCheckpoint,
+  onTriggerDrill,
+  onSeekSeq,
+  logSearchRef,
+  activeTab: controlledTab,
+  onTabChange,
+  selectedAgentId,
+  onSelectAgent,
+  initialHiddenItems,
+  initialTab = "telemetry",
+}: TelemetryChartsProps) {
     const [uncontrolledTab, setUncontrolledTab] = useState<AnalyticsTab>(initialTab);
     const activeTab = controlledTab ?? uncontrolledTab;
     const setActiveTab = (next: AnalyticsTab) => {
@@ -289,10 +285,9 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
 
                 <div className="control-group" style={{ gap: "6px" }}>
                   <input
-                    ref={filterInputRef}
                     type="search"
                     className="filter-input"
-                    placeholder="Filter items (hotkey: /)"
+                    placeholder="Filter items..."
                     aria-label="Filter items in telemetry chart"
                     value={itemFilter}
                     onChange={(e) => setItemFilter(e.target.value)}
@@ -495,5 +490,4 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
         )}
       </section>
     );
-  },
-);
+}

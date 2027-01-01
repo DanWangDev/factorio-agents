@@ -26,7 +26,7 @@ import {
   updateSwarmControl,
 } from "../lib/api";
 import {
-  aggregateLlmSummary,
+  aggregateLlmSummaryAtIndex,
   buildReplayTimeline,
   canMutateLiveServer,
   computeBackoffMs,
@@ -436,7 +436,8 @@ export function useEventStream() {
       void catchUpLiveRun(liveRunIdRef.current);
     }
     void hydrateLiveDag();
-  }, [catchUpLiveRun, hydrateLiveDag]);
+    void hydrateLiveControlPlane();
+  }, [catchUpLiveRun, hydrateLiveControlPlane, hydrateLiveDag]);
 
   const handleChangeStride = useCallback(
     (nextStride: number) => {
@@ -684,13 +685,13 @@ export function useEventStream() {
 
   const effectiveLlmSummary = useMemo<LlmSummary>(() => {
     if (mode === "replay") {
-      return aggregateLlmSummary(activeState.eventsUpToCursor, 30);
+      return aggregateLlmSummaryAtIndex(activeTimeline, activeCursorIndex, 30);
     }
     if (liveLlmSummary && liveLlmSummary.total_calls > 0) {
       return liveLlmSummary;
     }
-    return aggregateLlmSummary(activeState.eventsUpToCursor, 30);
-  }, [activeState.eventsUpToCursor, liveLlmSummary, mode]);
+    return aggregateLlmSummaryAtIndex(activeTimeline, activeCursorIndex, 30);
+  }, [activeCursorIndex, activeTimeline, liveLlmSummary, mode]);
 
   const combinedAnomalies = useMemo(() => {
     const items = [...activeState.anomalies];

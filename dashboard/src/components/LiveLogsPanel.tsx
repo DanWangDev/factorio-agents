@@ -98,14 +98,22 @@ export function LiveLogsPanel({
   const listRef = useRef<HTMLDivElement | null>(null);
   const [scrollPaused, setScrollPaused] = useState(false);
   const [pausedNewCount, setPausedNewCount] = useState(0);
-  const lastSeenTotalRef = useRef(0);
+  const lastSeenSeqRef = useRef<number | null>(null);
+  const prevFilterRef = useRef<{
+    agentFilter: string;
+    effectiveSelectedAgent: string | null;
+    enabledKinds: Set<string>;
+    severity: LogSeverityFilter;
+    search: string;
+    mode: DashboardMode;
+  } | null>(null);
 
   const summary = useMemo<LlmSummary>(() => {
-    if (llmSummary && (mode === "live" || llmSummary.total_calls > 0)) {
+    if (llmSummary) {
       return llmSummary;
     }
     return aggregateLlmSummary(events, 30);
-  }, [events, llmSummary, mode]);
+  }, [events, llmSummary]);
 
   const filteredEvents = useMemo(
     () =>
@@ -126,14 +134,68 @@ export function LiveLogsPanel({
     return filteredEvents.slice(filteredEvents.length - MAX_RENDERED_ROWS);
   }, [filteredEvents]);
 
+  const tailSeq =
+    filteredEvents.length > 0 ? filteredEvents[filteredEvents.length - 1].seq : 0;
+  const effectiveSelectedAgent = agentFilter === "selected" ? selectedAgentId : null;
+
   useEffect(() => {
-    const total = filteredEvents.length;
-    const prev = lastSeenTotalRef.current;
-    lastSeenTotalRef.current = total;
+    const prevFilter = prevFilterRef.current;
+    const filterChanged =
+      prevFilter === null ||
+      prevFilter.agentFilter !== agentFilter ||
+      prevFilter.effectiveSelectedAgent !== effectiveSelectedAgent ||
+      prevFilter.enabledKinds !== enabledKinds ||
+      prevFilter.severity !== severity ||
+      prevFilter.search !== search ||
+      prevFilter.mode !== mode;
+
+    prevFilterRef.current = {
+      agentFilter,
+      effectiveSelectedAgent,
+      enabledKinds,
+      severity,
+      search,
+      mode,
+    };
+
+    if (filterChanged) {
+      lastSeenSeqRef.current = tailSeq;
+      setPausedNewCount(0);
+      if (!scrollPaused && listRef.current) {
+        listRef.current.scrollTop = listRef.current.scrollHeight;
+      }
+      return;
+    }
+
+    const prevSeq = lastSeenSeqRef.current ?? 0;
+
+    // Reset tracking cleanly on run rotation or backward replay scrub
+    if (tailSeq < prevSeq) {
+      lastSeenSeqRef.current = tailSeq;
+      setPausedNewCount(0);
+      if (!scrollPaused && listRef.current) {
+        listRef.current.scrollTop = listRef.current.scrollHeight;
+      }
+      return;
+    }
+
+    if (tailSeq === prevSeq) {
+      return;
+    }
+
+    let newlyArrived = 0;
+    for (let i = filteredEvents.length - 1; i >= 0; i -= 1) {
+      if (filteredEvents[i].seq > prevSeq) {
+        newlyArrived += 1;
+      } else {
+        break;
+      }
+    }
+    lastSeenSeqRef.current = tailSeq;
 
     if (scrollPaused) {
-      if (total > prev) {
-        setPausedNewCount((n) => n + (total - prev));
+      if (newlyArrived > 0) {
+        setPausedNewCount((n) => n + newlyArrived);
       }
       return;
     }
@@ -142,7 +204,17 @@ export function LiveLogsPanel({
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [filteredEvents.length, scrollPaused]);
+  }, [
+    agentFilter,
+    effectiveSelectedAgent,
+    enabledKinds,
+    filteredEvents,
+    mode,
+    scrollPaused,
+    search,
+    severity,
+    tailSeq,
+  ]);
 
   const handleScroll = () => {
     const el = listRef.current;

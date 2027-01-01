@@ -1296,13 +1296,19 @@ export function filterLogEvents(
       const summary = describeEvent(ev).toLowerCase();
       const hayAgent = (ev.agent_id || "").toLowerCase();
       const hayKind = ev.kind.toLowerCase();
-      if (
-        !summary.includes(query) &&
-        !hayAgent.includes(query) &&
-        !hayKind.includes(query) &&
-        !JSON.stringify(ev.payload).toLowerCase().includes(query)
-      ) {
-        continue;
+      const matchedLight =
+        summary.includes(query) ||
+        hayAgent.includes(query) ||
+        hayKind.includes(query) ||
+        String(ev.tick).includes(query);
+      if (!matchedLight) {
+        // Avoid expensive per-event JSON.stringify on high-frequency telemetry frames
+        if (ev.kind === "telemetry") {
+          continue;
+        }
+        if (!JSON.stringify(ev.payload).toLowerCase().includes(query)) {
+          continue;
+        }
       }
     }
     out.push(ev);
@@ -1310,8 +1316,10 @@ export function filterLogEvents(
   return out;
 }
 
-export function aggregateLlmSummary(
+function computeLlmSummary(
   events: EventEnvelope[],
+  indices: number[] | null,
+  endExclusive: number,
   recentLimit = 20,
 ): LlmSummary {
   let totalCalls = 0;
@@ -1327,9 +1335,9 @@ export function aggregateLlmSummary(
   const calls: LlmCallRecord[] = [];
   let latestTs = 0;
 
-  for (let i = 0; i < events.length; i += 1) {
-    const ev = events[i];
-    if (ev.kind !== "llm_call") continue;
+  for (let i = 0; i < endExclusive; i += 1) {
+    const ev = indices ? events[indices[i]] : events[i];
+    if (!ev || ev.kind !== "llm_call") continue;
     const p = ev.payload ?? {};
     const statusRaw = typeof p.status === "string" ? p.status : "ok";
     const status: LlmCallRecord["status"] =
@@ -1394,6 +1402,35 @@ export function aggregateLlmSummary(
     by_model: byModel,
     recent_calls: recent,
   };
+}
+
+export function aggregateLlmSummary(
+  events: EventEnvelope[],
+  recentLimit = 20,
+): LlmSummary {
+  return computeLlmSummary(events, null, events.length, recentLimit);
+}
+
+export function aggregateLlmSummaryAtIndex(
+  timeline: ReplayTimeline,
+  cursorIndex: number,
+  recentLimit = 20,
+): LlmSummary {
+  if (
+    timeline.llmCallIndices.length === 0 ||
+    timeline.events.length === 0 ||
+    cursorIndex < 0
+  ) {
+    return computeLlmSummary(timeline.events, timeline.llmCallIndices, 0, recentLimit);
+  }
+  const clampedIdx = Math.min(timeline.events.length - 1, cursorIndex);
+  const lastLlmPos = findLastLe(timeline.llmCallIndices, clampedIdx);
+  return computeLlmSummary(
+    timeline.events,
+    timeline.llmCallIndices,
+    lastLlmPos + 1,
+    recentLimit,
+  );
 }
 
 export function reconstructStateAtSeq(

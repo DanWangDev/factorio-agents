@@ -105,13 +105,21 @@ export function AgentRoster({
   const [stuckAgents, setStuckAgents] = useState<Record<string, boolean>>({});
 
   const flatAgents = useMemo<AgentSummary[]>(() => flattenAgentTree(agentTree), [agentTree]);
+  const flatAgentsRef = useRef<AgentSummary[]>(flatAgents);
+  flatAgentsRef.current = flatAgents;
 
   useEffect(() => {
+    if (mode !== "live") {
+      stuckTrackRef.current = {};
+      setStuckAgents((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
+
     const updateStuck = () => {
       const now = Date.now();
       const nextStuck: Record<string, boolean> = {};
       const activeIds = new Set<string>();
-      for (const agent of flatAgents) {
+      for (const agent of flatAgentsRef.current) {
         activeIds.add(agent.id);
         const taskKind = agent.active_task?.kind || "idle";
         const isBusy = !agent.paused && taskKind !== "idle";
@@ -132,13 +140,23 @@ export function AgentRoster({
           delete stuckTrackRef.current[id];
         }
       }
-      setStuckAgents(nextStuck);
+      setStuckAgents((prev) => {
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(nextStuck);
+        if (
+          prevKeys.length === nextKeys.length &&
+          nextKeys.every((id) => prev[id] === nextStuck[id])
+        ) {
+          return prev;
+        }
+        return nextStuck;
+      });
     };
 
     updateStuck();
     const timer = window.setInterval(updateStuck, 2000);
     return () => window.clearInterval(timer);
-  }, [flatAgents]);
+  }, [mode]);
 
   // Auto-reset 2-click despawn confirmation after 4s
   useEffect(() => {
@@ -248,7 +266,7 @@ export function AgentRoster({
 
     const draft = draftDirectives[agent.id] ?? "";
     const isBusy = busyAgentId === agent.id;
-    const isStuck = Boolean(stuckAgents[agent.id]);
+    const isStuck = mode === "live" && Boolean(stuckAgents[agent.id]);
     const isActiveTask = !agent.paused && (agent.active_task?.kind || "idle") !== "idle";
     const taskProgress =
       typeof agent.active_task?.progress === "number"
