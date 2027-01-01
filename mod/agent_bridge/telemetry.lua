@@ -324,15 +324,31 @@ local function collect_power()
 end
 
 local function collect_research(force)
-  if not force or not force.current_research then
+  if not force then
     return {
       current_research = nil,
       research_progress = 0,
+      completed_technologies = {},
     }
   end
+  local completed = {}
+  local techs = force.technologies
+  if techs ~= nil then
+    local ok_iter = pcall(function()
+      for tname, tech in pairs(techs) do
+        if tech and tech.researched == true then
+          completed[#completed + 1] = tostring(tname)
+        end
+      end
+    end)
+    if ok_iter then
+      table.sort(completed)
+    end
+  end
   return {
-    current_research = force.current_research.name,
-    research_progress = round2(force.research_progress or 0),
+    current_research = force.current_research and force.current_research.name or nil,
+    research_progress = force.current_research and round2(force.research_progress or 0) or 0,
+    completed_technologies = completed,
   }
 end
 

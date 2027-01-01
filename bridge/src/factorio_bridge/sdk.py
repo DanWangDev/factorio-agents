@@ -311,6 +311,7 @@ class AgentHandle:
         *,
         resource: str | None = None,
         name: str | None = None,
+        entity_type: Literal["resource", "tree", "simple-entity"] | None = None,
         count: int = 1,
         radius: float = 10.0,
         await_completion: bool = True,
@@ -321,6 +322,7 @@ class AgentHandle:
             self.agent_id,
             resource=resource,
             name=name,
+            entity_type=entity_type,
             count=count,
             radius=radius,
             await_completion=await_completion,
@@ -585,6 +587,24 @@ class AgentHandle:
             thought=thought,
         )
 
+    async def scan_water_edges(
+        self,
+        *,
+        radius: float = 48.0,
+        limit: int = 8,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.scan_water_edges(
+            self.agent_id,
+            radius=radius,
+            limit=limit,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
     async def inspect_entity(
         self,
         *,
@@ -802,6 +822,142 @@ class FactorioAgentClient:
     ) -> dict[str, Any]:
         body = snapshot.model_dump() if isinstance(snapshot, DagSnapshot) else dict(snapshot)
         return await self._request("POST", "/api/dag", json_body=body)
+
+    async def get_swarm_control(self) -> dict[str, Any]:
+        return await self._request("GET", "/api/swarm/control")
+
+    async def update_swarm_control(
+        self,
+        *,
+        goal: str | None = None,
+        preset: str | None = None,
+        policy_mode: Literal["gemini", "heuristic"] | None = None,
+        llm_frozen: bool | None = None,
+        auto_expand_phases: bool | None = None,
+        budget_cap_usd: float | None = None,
+        max_rpm: int | None = None,
+    ) -> dict[str, Any]:
+        body = _strip_none(
+            {
+                "goal": goal,
+                "preset": preset,
+                "policy_mode": policy_mode,
+                "llm_frozen": llm_frozen,
+                "auto_expand_phases": auto_expand_phases,
+                "budget_cap_usd": budget_cap_usd,
+                "max_rpm": max_rpm,
+            }
+        )
+        return await self._request("POST", "/api/swarm/control", json_body=body)
+
+    async def update_goal(
+        self,
+        goal: str,
+        *,
+        preset: str | None = None,
+        strategy: Literal["append", "replan_tail"] = "replan_tail",
+    ) -> dict[str, Any]:
+        body = _strip_none({"goal": goal, "preset": preset, "strategy": strategy})
+        return await self._request("POST", "/api/dag/goal", json_body=body)
+
+    async def list_swarm_commands(
+        self,
+        *,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        params = {"status": status} if status is not None else None
+        return await self._request("GET", "/api/swarm/commands", params=params)
+
+    async def enqueue_swarm_command(
+        self,
+        command: Literal["reset_bot", "retry_node", "force_replan", "inject_fault", "save_checkpoint"],
+        *,
+        agent_id: str | None = None,
+        node_id: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        body = _strip_none(
+            {
+                "command": command,
+                "agent_id": agent_id,
+                "node_id": node_id,
+                "note": note,
+            }
+        )
+        return await self._request("POST", "/api/swarm/commands", json_body=body)
+
+    async def ack_swarm_command(
+        self,
+        command_id: str,
+        *,
+        status: Literal["acknowledged", "failed"] = "acknowledged",
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        cid = _quote_segment(command_id, name="command_id")
+        body = _strip_none({"status": status, "note": note})
+        return await self._request("POST", f"/api/swarm/commands/{cid}/ack", json_body=body)
+
+    async def record_llm_call(self, record: dict[str, Any]) -> dict[str, Any]:
+        return await self._request("POST", "/api/telemetry/llm", json_body=dict(record))
+
+    async def get_llm_summary(self, *, recent_limit: int = 20) -> dict[str, Any]:
+        return await self._request(
+            "GET",
+            "/api/telemetry/llm/summary",
+            params={"recent_limit": recent_limit},
+        )
+
+    async def save_checkpoint(self, name: str) -> dict[str, Any]:
+        return await self._request("POST", "/api/checkpoints", json_body={"name": name})
+
+    async def trigger_drill(
+        self,
+        kind: Literal["furnace_loss", "power_outage", "defense_drill"],
+        *,
+        agent_id: str | None = None,
+        position: dict[str, float] | Position | None = None,
+    ) -> dict[str, Any]:
+        kseg = _quote_segment(kind, name="kind")
+        body: dict[str, Any] = {}
+        if agent_id is not None:
+            body["agent_id"] = agent_id
+        if position is not None:
+            body["position"] = (
+                {"x": position.x, "y": position.y}
+                if isinstance(position, Position)
+                else {"x": float(position["x"]), "y": float(position["y"])}
+            )
+        return await self._request("POST", f"/api/drills/{kseg}", json_body=body)
+
+    async def get_run_metadata(self, run_id: str) -> dict[str, Any]:
+        rid = _quote_segment(run_id, name="run_id")
+        return await self._request("GET", f"/api/runs/{rid}/metadata")
+
+    async def upsert_run_metadata(
+        self,
+        run_id: str,
+        *,
+        goal: str | None = None,
+        mode: str | None = None,
+        worker_model: str | None = None,
+        coordinator_model: str | None = None,
+        checkpoint_name: str | None = None,
+        tags: list[str] | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        rid = _quote_segment(run_id, name="run_id")
+        body = _strip_none(
+            {
+                "goal": goal,
+                "mode": mode,
+                "worker_model": worker_model,
+                "coordinator_model": coordinator_model,
+                "checkpoint_name": checkpoint_name,
+                "tags": tags,
+                "notes": notes,
+            }
+        )
+        return await self._request("POST", f"/api/runs/{rid}/metadata", json_body=body)
 
     async def reset_world(self) -> dict[str, Any]:
         return await self._request("POST", "/api/reset")
@@ -1034,7 +1190,7 @@ class FactorioAgentClient:
         except (OSError, WebSocketException) as exc:
             raise _broker_unreachable_error(ws_url, exc) from exc
 
-    # --- Typed wrappers for all 23 ACTION_REGISTRY actions ---
+    # --- Typed wrappers for all 24 ACTION_REGISTRY actions ---
 
     async def move_to(
         self,
@@ -1065,6 +1221,7 @@ class FactorioAgentClient:
         *,
         resource: str | None = None,
         name: str | None = None,
+        entity_type: Literal["resource", "tree", "simple-entity"] | None = None,
         count: int = 1,
         radius: float = 10.0,
         await_completion: bool = True,
@@ -1075,6 +1232,7 @@ class FactorioAgentClient:
             {
                 "resource": resource,
                 "name": name,
+                "entity_type": entity_type,
                 "count": count,
                 "radius": radius,
                 "await_completion": await_completion,
@@ -1377,6 +1535,27 @@ class FactorioAgentClient:
         )
         return await self.call_action(agent_id, "scan_hostiles", params)
 
+    async def scan_water_edges(
+        self,
+        agent_id: str,
+        *,
+        radius: float = 48.0,
+        limit: int = 8,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "radius": radius,
+                "limit": limit,
+                "x": x,
+                "y": y,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "scan_water_edges", params)
+
     async def inspect_entity(
         self,
         agent_id: str,
@@ -1558,6 +1737,7 @@ class SyncAgentHandle:
         *,
         resource: str | None = None,
         name: str | None = None,
+        entity_type: Literal["resource", "tree", "simple-entity"] | None = None,
         count: int = 1,
         radius: float = 10.0,
         await_completion: bool = True,
@@ -1568,6 +1748,7 @@ class SyncAgentHandle:
             self.agent_id,
             resource=resource,
             name=name,
+            entity_type=entity_type,
             count=count,
             radius=radius,
             await_completion=await_completion,
@@ -1848,6 +2029,24 @@ class SyncAgentHandle:
             thought=thought,
         )
 
+    def scan_water_edges(
+        self,
+        *,
+        radius: float = 48.0,
+        limit: int = 8,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.scan_water_edges(
+            self.agent_id,
+            radius=radius,
+            limit=limit,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
     def check_placement(
         self,
         name: str,
@@ -2050,6 +2249,142 @@ class SyncFactorioAgentClient:
         body = snapshot.model_dump() if isinstance(snapshot, DagSnapshot) else dict(snapshot)
         return self._request("POST", "/api/dag", json_body=body)
 
+    def get_swarm_control(self) -> dict[str, Any]:
+        return self._request("GET", "/api/swarm/control")
+
+    def update_swarm_control(
+        self,
+        *,
+        goal: str | None = None,
+        preset: str | None = None,
+        policy_mode: Literal["gemini", "heuristic"] | None = None,
+        llm_frozen: bool | None = None,
+        auto_expand_phases: bool | None = None,
+        budget_cap_usd: float | None = None,
+        max_rpm: int | None = None,
+    ) -> dict[str, Any]:
+        body = _strip_none(
+            {
+                "goal": goal,
+                "preset": preset,
+                "policy_mode": policy_mode,
+                "llm_frozen": llm_frozen,
+                "auto_expand_phases": auto_expand_phases,
+                "budget_cap_usd": budget_cap_usd,
+                "max_rpm": max_rpm,
+            }
+        )
+        return self._request("POST", "/api/swarm/control", json_body=body)
+
+    def update_goal(
+        self,
+        goal: str,
+        *,
+        preset: str | None = None,
+        strategy: Literal["append", "replan_tail"] = "replan_tail",
+    ) -> dict[str, Any]:
+        body = _strip_none({"goal": goal, "preset": preset, "strategy": strategy})
+        return self._request("POST", "/api/dag/goal", json_body=body)
+
+    def list_swarm_commands(
+        self,
+        *,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        params = {"status": status} if status is not None else None
+        return self._request("GET", "/api/swarm/commands", params=params)
+
+    def enqueue_swarm_command(
+        self,
+        command: Literal["reset_bot", "retry_node", "force_replan", "inject_fault", "save_checkpoint"],
+        *,
+        agent_id: str | None = None,
+        node_id: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        body = _strip_none(
+            {
+                "command": command,
+                "agent_id": agent_id,
+                "node_id": node_id,
+                "note": note,
+            }
+        )
+        return self._request("POST", "/api/swarm/commands", json_body=body)
+
+    def ack_swarm_command(
+        self,
+        command_id: str,
+        *,
+        status: Literal["acknowledged", "failed"] = "acknowledged",
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        cid = _quote_segment(command_id, name="command_id")
+        body = _strip_none({"status": status, "note": note})
+        return self._request("POST", f"/api/swarm/commands/{cid}/ack", json_body=body)
+
+    def record_llm_call(self, record: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/telemetry/llm", json_body=dict(record))
+
+    def get_llm_summary(self, *, recent_limit: int = 20) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            "/api/telemetry/llm/summary",
+            params={"recent_limit": recent_limit},
+        )
+
+    def save_checkpoint(self, name: str) -> dict[str, Any]:
+        return self._request("POST", "/api/checkpoints", json_body={"name": name})
+
+    def trigger_drill(
+        self,
+        kind: Literal["furnace_loss", "power_outage", "defense_drill"],
+        *,
+        agent_id: str | None = None,
+        position: dict[str, float] | Position | None = None,
+    ) -> dict[str, Any]:
+        kseg = _quote_segment(kind, name="kind")
+        body: dict[str, Any] = {}
+        if agent_id is not None:
+            body["agent_id"] = agent_id
+        if position is not None:
+            body["position"] = (
+                {"x": position.x, "y": position.y}
+                if isinstance(position, Position)
+                else {"x": float(position["x"]), "y": float(position["y"])}
+            )
+        return self._request("POST", f"/api/drills/{kseg}", json_body=body)
+
+    def get_run_metadata(self, run_id: str) -> dict[str, Any]:
+        rid = _quote_segment(run_id, name="run_id")
+        return self._request("GET", f"/api/runs/{rid}/metadata")
+
+    def upsert_run_metadata(
+        self,
+        run_id: str,
+        *,
+        goal: str | None = None,
+        mode: str | None = None,
+        worker_model: str | None = None,
+        coordinator_model: str | None = None,
+        checkpoint_name: str | None = None,
+        tags: list[str] | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        rid = _quote_segment(run_id, name="run_id")
+        body = _strip_none(
+            {
+                "goal": goal,
+                "mode": mode,
+                "worker_model": worker_model,
+                "coordinator_model": coordinator_model,
+                "checkpoint_name": checkpoint_name,
+                "tags": tags,
+                "notes": notes,
+            }
+        )
+        return self._request("POST", f"/api/runs/{rid}/metadata", json_body=body)
+
     def reset_world(self) -> dict[str, Any]:
         return self._request("POST", "/api/reset")
 
@@ -2223,7 +2558,7 @@ class SyncFactorioAgentClient:
             timeout_s=override_timeout,
         )
 
-    # --- Typed wrappers for all 23 ACTION_REGISTRY actions ---
+    # --- Typed wrappers for all 24 ACTION_REGISTRY actions ---
 
     def move_to(
         self,
@@ -2254,6 +2589,7 @@ class SyncFactorioAgentClient:
         *,
         resource: str | None = None,
         name: str | None = None,
+        entity_type: Literal["resource", "tree", "simple-entity"] | None = None,
         count: int = 1,
         radius: float = 10.0,
         await_completion: bool = True,
@@ -2264,6 +2600,7 @@ class SyncFactorioAgentClient:
             {
                 "resource": resource,
                 "name": name,
+                "entity_type": entity_type,
                 "count": count,
                 "radius": radius,
                 "await_completion": await_completion,
@@ -2565,6 +2902,27 @@ class SyncFactorioAgentClient:
             }
         )
         return self.call_action(agent_id, "scan_hostiles", params)
+
+    def scan_water_edges(
+        self,
+        agent_id: str,
+        *,
+        radius: float = 48.0,
+        limit: int = 8,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "radius": radius,
+                "limit": limit,
+                "x": x,
+                "y": y,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "scan_water_edges", params)
 
     def inspect_entity(
         self,

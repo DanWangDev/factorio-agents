@@ -696,6 +696,172 @@ function M.scan_hostiles(agent, params)
   }
 end
 
+local WATER_TILE_NAMES = {
+  "water",
+  "deepwater",
+  "water-green",
+  "deepwater-green",
+}
+
+local CARDINAL_DIRS = {
+  { name = "north", enum = defines.direction.north, dx = 0, dy = -1 },
+  { name = "east", enum = defines.direction.east, dx = 1, dy = 0 },
+  { name = "south", enum = defines.direction.south, dx = 0, dy = 1 },
+  { name = "west", enum = defines.direction.west, dx = -1, dy = 0 },
+}
+
+function M.scan_water_edges(agent, params)
+  local char = agent.entity
+  local surface = char.surface
+  local radius = math.min(MAX_SCAN_RADIUS, math.max(1, tonumber(params.radius) or 48))
+  local limit = math.min(20, math.max(1, math.floor(tonumber(params.limit) or 8)))
+  local origin = {
+    x = tonumber(params.x) or char.position.x,
+    y = tonumber(params.y) or char.position.y,
+  }
+
+  chart_bounded_area(char.force, surface, origin, radius)
+
+  local tiles = {}
+  if surface.find_tiles_filtered then
+    local ok_tiles, found = pcall(function()
+      return surface.find_tiles_filtered({
+        area = {
+          { origin.x - radius, origin.y - radius },
+          { origin.x + radius, origin.y + radius },
+        },
+        name = WATER_TILE_NAMES,
+      })
+    end)
+    if ok_tiles and type(found) == "table" then
+      tiles = found
+    end
+  end
+
+  local water_set = {}
+  local water_coords = {}
+  for _, tile in ipairs(tiles) do
+    if tile and tile.valid ~= false and tile.position then
+      local tx = math.floor(tile.position.x)
+      local ty = math.floor(tile.position.y)
+      local key = tostring(tx) .. ":" .. tostring(ty)
+      if not water_set[key] then
+        water_set[key] = true
+        water_coords[#water_coords + 1] = { x = tx, y = ty }
+      end
+    end
+  end
+
+  -- Collect deduplicated shoreline candidate tiles (both land edge neighbors and water edge tiles)
+  -- and sort by distance to origin before probing can_place_entity so scan stays < 2 ms.
+  local seen_cand = {}
+  local candidates = {}
+  local function add_candidate(cx, cy)
+    local key = tostring(cx) .. ":" .. tostring(cy)
+    if seen_cand[key] then
+      return
+    end
+    seen_cand[key] = true
+    local px = cx + 0.5
+    local py = cy + 0.5
+    local dist = distance_2d(origin, { x = px, y = py })
+    candidates[#candidates + 1] = { x = px, y = py, dist = dist }
+  end
+
+  for _, wc in ipairs(water_coords) do
+    local is_shore_water = false
+    for _, d in ipairs(CARDINAL_DIRS) do
+      local nx = wc.x + d.dx
+      local ny = wc.y + d.dy
+      local nkey = tostring(nx) .. ":" .. tostring(ny)
+      if not water_set[nkey] then
+        is_shore_water = true
+        add_candidate(nx, ny)
+      end
+    end
+    if is_shore_water then
+      add_candidate(wc.x, wc.y)
+    end
+  end
+
+  table.sort(candidates, function(a, b)
+    if a.dist ~= b.dist then
+      return a.dist < b.dist
+    end
+    if a.x ~= b.x then
+      return a.x < b.x
+    end
+    return a.y < b.y
+  end)
+
+  local placements = {}
+  local max_probes = math.min(#candidates, 160)
+  for i = 1, max_probes do
+    local cand = candidates[i]
+    local cand_pos = { x = cand.x, y = cand.y }
+    for _, dir in ipairs(CARDINAL_DIRS) do
+      local ok_place, can_place = pcall(function()
+        return surface.can_place_entity({
+          name = "offshore-pump",
+          position = cand_pos,
+          direction = dir.enum,
+          force = char.force,
+          build_check_type = defines.build_check_type.manual,
+        })
+      end)
+      if ok_place and can_place == true then
+        local tx = math.floor(cand.x)
+        local ty = math.floor(cand.y)
+        local plus_key = tostring(tx + dir.dx) .. ":" .. tostring(ty + dir.dy)
+        local minus_key = tostring(tx - dir.dx) .. ":" .. tostring(ty - dir.dy)
+        -- In Factorio 2.1, offshore-pump direction points toward water; fluid outputs on the land side.
+        local out_dx, out_dy = -dir.dx, -dir.dy
+        if water_set[minus_key] and not water_set[plus_key] then
+          out_dx, out_dy = dir.dx, dir.dy
+        end
+        placements[#placements + 1] = {
+          position = { x = round2(cand.x), y = round2(cand.y) },
+          direction = dir.name,
+          distance = round2(cand.dist),
+          output_position = {
+            x = round2(cand.x + out_dx),
+            y = round2(cand.y + out_dy),
+          },
+        }
+        break
+      end
+    end
+    if #placements >= limit * 2 then
+      break
+    end
+  end
+
+  table.sort(placements, function(a, b)
+    if a.distance ~= b.distance then
+      return a.distance < b.distance
+    end
+    if a.position.x ~= b.position.x then
+      return a.position.x < b.position.x
+    end
+    if a.position.y ~= b.position.y then
+      return a.position.y < b.position.y
+    end
+    return a.direction < b.direction
+  end)
+
+  local sliced = {}
+  for i = 1, math.min(#placements, limit) do
+    sliced[#sliced + 1] = placements[i]
+  end
+
+  return {
+    origin = { x = round2(origin.x), y = round2(origin.y) },
+    radius = radius,
+    total = #placements,
+    placements = sliced,
+  }
+end
+
 function M.find_blocker_and_nearest(surface, name, pos, proto)
   local blocker_info = nil
   local box = proto and proto.collision_box

@@ -336,6 +336,25 @@ local NATURAL_MINABLE_TYPES = {
   ["simple-entity"] = true,
 }
 
+local function check_human_owned(target, action_name)
+  local unit_num = target and target.unit_number
+  if unit_num and storage.human_entities and storage.human_entities[unit_num] then
+    local owner = (storage.entity_owners and storage.entity_owners[unit_num]) or "human"
+    return {
+      code = "HUMAN_OWNED_ENTITY",
+      message = "Cannot execute '" .. tostring(action_name) .. "' on human-owned entity '" .. tostring(target.name) .. "' (#" .. tostring(unit_num) .. ")",
+      details = {
+        unit_number = unit_num,
+        name = target.name,
+        owner_agent_id = owner,
+        action = action_name,
+      },
+      hint = "Human-built factory structures are protected from bot deconstruction, rotation, recipe overrides, and looting.",
+    }
+  end
+  return nil
+end
+
 local function find_nearest_minable(char, params)
   local surface = char.surface
   local radius = math.min(32, math.max(1, tonumber(params.radius) or 10))
@@ -344,12 +363,18 @@ local function find_nearest_minable(char, params)
     radius = radius,
   }
   local explicit_name = false
+  local entity_type = type(params.entity_type) == "string" and params.entity_type ~= "" and params.entity_type or nil
   if type(params.resource) == "string" and params.resource ~= "" then
     filter.type = "resource"
     filter.name = params.resource
   elseif type(params.name) == "string" and params.name ~= "" then
     filter.name = params.name
     explicit_name = true
+    if entity_type and NATURAL_MINABLE_TYPES[entity_type] then
+      filter.type = entity_type
+    end
+  elseif entity_type and NATURAL_MINABLE_TYPES[entity_type] then
+    filter.type = entity_type
   else
     filter.type = "resource"
   end
@@ -395,11 +420,11 @@ function M.mine_nearest(agent, params)
   end
 
   if not target then
-    local wanted = params.resource or params.name or "resource"
+    local wanted = params.resource or params.name or params.entity_type or "resource"
     return nil, {
       code = "RESOURCE_NOT_FOUND",
       message = "No minable '" .. tostring(wanted) .. "' found within radius " .. tostring(params.radius or 10),
-      details = { resource = params.resource, name = params.name, radius = params.radius or 10 },
+      details = { resource = params.resource, name = params.name, entity_type = params.entity_type, radius = params.radius or 10 },
       hint = "Call scan_resources to locate a patch and move_to its nearest_tile first.",
     }
   end
@@ -908,6 +933,11 @@ function M.rotate_entity(agent, params)
     }
   end
 
+  local human_err = check_human_owned(target, "rotate_entity")
+  if human_err then
+    return nil, human_err
+  end
+
   if not char.can_reach_entity(target) then
     local dist = distance_2d(char.position, target.position)
     local max_reach = char.reach_distance or 10
@@ -1188,6 +1218,11 @@ function M.pick_up_entity(agent, params)
     }
   end
 
+  local human_err = check_human_owned(target, "pick_up_entity")
+  if human_err then
+    return nil, human_err
+  end
+
   if target.type == "character" then
     return nil, {
       code = "INVALID_TARGET",
@@ -1404,6 +1439,11 @@ function M.take_items(agent, params)
     }
   end
 
+  local human_err = check_human_owned(target, "take_items")
+  if human_err then
+    return nil, human_err
+  end
+
   if not char.can_reach_entity(target) then
     local dist = distance_2d(char.position, target.position)
     local max_reach = char.reach_distance or 10
@@ -1504,6 +1544,11 @@ function M.set_recipe(agent, params)
       details = params,
       hint = "Call scan_entities to obtain a valid unit_number or position.",
     }
+  end
+
+  local human_err = check_human_owned(target, "set_recipe")
+  if human_err then
+    return nil, human_err
   end
 
   if not char.can_reach_entity(target) then

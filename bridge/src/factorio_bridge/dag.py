@@ -63,6 +63,7 @@ class DoneRule(BaseModel):
     ] = "item_produced_total"
     item: str | None = None
     min_value: float = 0.0
+    baseline_mode: Literal["delta", "lifetime"] = "delta"
     technology: str | None = None
     agent_id: str | None = None
     zone: str | None = None
@@ -129,6 +130,7 @@ class DagPatchOp(BaseModel):
         "add_node",
         "add_dependency",
         "replace_blocked_node",
+        "remove_pending_node",
         "reprioritize",
         "assign_zone",
     ]
@@ -181,10 +183,18 @@ class WorkerBid(BaseModel):
 class EscalationPacket(BaseModel):
     """Compact (< 1.5 KB) event-driven World Digest sent to the Coordinator LLM."""
 
-    trigger: Literal["cold_start", "worker_escalation", "hostile_alert", "phase_complete"]
+    trigger: Literal[
+        "cold_start",
+        "worker_escalation",
+        "hostile_alert",
+        "phase_complete",
+        "goal_changed",
+        "operator_replan",
+    ]
     dag_version: int
     tick: int = 0
     reason: str
+    operator_note: str | None = None
     degraded_nodes: list[dict[str, Any]] = Field(default_factory=list)
     blocked_nodes: list[str] = Field(default_factory=list)
     ready_nodes: list[str] = Field(default_factory=list)
@@ -367,6 +377,8 @@ class MilestoneDagReconciler:
         goal: str = "",
         dag_version: int = 1,
         cooldown_s: float = 30.0,
+        alert_ttl_s: float = 15.0,
+        production_baseline: Mapping[str, int] | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
     ) -> None:
@@ -374,9 +386,15 @@ class MilestoneDagReconciler:
             raise ValueError("dag_version must be >= 0")
         if cooldown_s < 0:
             raise ValueError("cooldown_s must be >= 0")
+        if alert_ttl_s < 0:
+            raise ValueError("alert_ttl_s must be >= 0")
         self.goal = goal
         self._dag_version = int(dag_version)
         self.cooldown_s = float(cooldown_s)
+        self.alert_ttl_s = float(alert_ttl_s)
+        self.production_baseline: dict[str, int] = {
+            str(k): int(v) for k, v in (production_baseline or {}).items()
+        }
         self._clock = clock
         self._wall_clock = wall_clock
         self.coordinator_llm_calls: int = 0
@@ -409,6 +427,126 @@ class MilestoneDagReconciler:
 
     def get_node(self, node_id: str) -> MilestoneNode | None:
         return self._nodes.get(node_id)
+
+    def capture_production_baseline(
+        self,
+        telemetry: TelemetrySnapshot | Mapping[str, Any],
+    ) -> dict[str, int]:
+        """Snapshot current lifetime production totals so delta-mode DoneRules track new output."""
+        snap = _coerce_telemetry(telemetry)
+        self.production_baseline = {
+            str(k): int(v) for k, v in snap.production.items_produced_total.items()
+        }
+        return dict(self.production_baseline)
+
+    def set_goal(self, goal: str) -> str:
+        """Update the high-level DAG goal and allow phase_complete re-evaluation."""
+        self.goal = str(goal).strip()[:500]
+        self._last_phase_complete_version = None
+        return self.goal
+
+    def reset_node(self, node_id: str) -> MilestoneNode:
+        """Reset a DEGRADED, BLOCKED, or RUNNING node back to READY and clear breach/assignment."""
+        node = self._nodes.get(node_id)
+        if node is None:
+            raise KeyError(f"Unknown milestone node: {node_id!r}")
+        if node.status in ("DEGRADED", "BLOCKED", "RUNNING", "PENDING"):
+            node.status = "READY"
+        node.assigned_agent_id = None
+        node.degraded_reason = None
+        node.blocked_by = []
+        self._breach_started_at.pop(node_id, None)
+        return node.model_copy(deep=True)
+
+    def _filter_active_alerts(
+        self,
+        active_alerts: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Expire stale alerts (> alert_ttl_s) and deduplicate by seq/id/world_event_id."""
+        now_mono = float(self._clock())
+        now_wall_ms = int(self._wall_clock() * 1000)
+        ttl_s = self.alert_ttl_s
+        ttl_ms = ttl_s * 1000.0
+
+        seen_keys: set[tuple[Any, ...]] = set()
+        filtered: list[dict[str, Any]] = []
+        for raw in active_alerts:
+            if not isinstance(raw, Mapping):
+                continue
+            rec_at = raw.get("received_at")
+            if isinstance(rec_at, (int, float)) and (now_mono - float(rec_at)) > ttl_s:
+                continue
+            ts_ms = raw.get("ts_ms")
+            if isinstance(ts_ms, (int, float)) and (now_wall_ms - float(ts_ms)) > ttl_ms:
+                continue
+
+            dedup_id = raw.get("seq")
+            if dedup_id is None:
+                dedup_id = raw.get("id")
+            if dedup_id is None:
+                dedup_id = raw.get("world_event_id")
+            if dedup_id is not None:
+                key: tuple[Any, ...] = ("id", dedup_id)
+            else:
+                chunk = raw.get("chunk")
+                chunk_key = (
+                    (chunk.get("x"), chunk.get("y")) if isinstance(chunk, Mapping) else None
+                )
+                key = (
+                    "sig",
+                    raw.get("incident_type"),
+                    raw.get("unit_number"),
+                    raw.get("entity_name"),
+                    raw.get("zone"),
+                    raw.get("agent_id"),
+                    raw.get("owner_agent_id"),
+                    chunk_key,
+                )
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            filtered.append(dict(raw))
+        return filtered
+
+    def _is_relevant_hostile_alert(
+        self,
+        alert: Mapping[str, Any],
+        snap: TelemetrySnapshot,
+    ) -> bool:
+        """Return True iff a hostile/loss alert matches an active agent, owned entity, or active zone."""
+        active_agent_ids = {a.id for a in snap.agents}
+        alert_agent = alert.get("agent_id")
+        owner_agent = alert.get("owner_agent_id")
+        if isinstance(alert_agent, str) and alert_agent and (
+            alert_agent in active_agent_ids or not active_agent_ids
+        ):
+            return True
+        if isinstance(owner_agent, str) and owner_agent:
+            return True
+
+        active_zones = {n.zone for n in self._nodes.values() if n.zone}
+        for n in self._nodes.values():
+            if n.invariant_rule is not None and n.invariant_rule.zone:
+                active_zones.add(n.invariant_rule.zone)
+
+        alert_zone = alert.get("zone")
+        if isinstance(alert_zone, str) and alert_zone and alert_zone in active_zones:
+            return True
+
+        pos = alert.get("position")
+        if isinstance(pos, Mapping):
+            px = pos.get("x")
+            py = pos.get("y")
+            if isinstance(px, (int, float)) and isinstance(py, (int, float)):
+                for n in self._nodes.values():
+                    if n.zone_center is not None:
+                        if math.hypot(float(px) - n.zone_center.x, float(py) - n.zone_center.y) <= n.zone_radius:
+                            return True
+
+        for n in self._nodes.values():
+            if n.invariant_rule is not None and _alert_matches_node(alert, n, n.invariant_rule):
+                return True
+        return False
 
     def mark_manual_done(self, node_id: str) -> None:
         """Mark a manual-predicate milestone as satisfied."""
@@ -472,7 +610,12 @@ class MilestoneDagReconciler:
 
         if rule.kind == "item_produced_total":
             item = rule.item or ""
-            actual = int(telemetry.production.items_produced_total.get(item, 0))
+            current_total = int(telemetry.production.items_produced_total.get(item, 0))
+            if rule.baseline_mode == "delta":
+                baseline_total = int(self.production_baseline.get(item, 0))
+                actual = max(0, current_total - baseline_total)
+            else:
+                actual = current_total
             ok = actual >= rule.min_value
             return ok, f"{item}: {actual}/{int(rule.min_value)}"
 
@@ -514,9 +657,13 @@ class MilestoneDagReconciler:
 
         if rule.kind == "research_complete":
             tech = rule.technology or ""
-            done = tech in completed_technologies or (
-                telemetry.research.current_research == tech
-                and telemetry.research.research_progress >= 1.0
+            done = (
+                tech in completed_technologies
+                or tech in telemetry.research.completed_technologies
+                or (
+                    telemetry.research.current_research == tech
+                    and telemetry.research.research_progress >= 1.0
+                )
             )
             return done, f"research {tech}: {'done' if done else f'{telemetry.research.research_progress * 100:.0f}%'}"
 
@@ -659,8 +806,9 @@ class MilestoneDagReconciler:
         snap = _coerce_telemetry(telemetry)
         self._last_tick = snap.tick
         now = float(self._clock())
-        tech_set = set(completed_technologies)
+        tech_set = set(completed_technologies) | set(snap.research.completed_technologies)
         manual_set = set(manual_completions)
+        filtered_alerts = self._filter_active_alerts(active_alerts)
 
         order = _topological_order(self._nodes) if self._nodes else []
 
@@ -682,7 +830,7 @@ class MilestoneDagReconciler:
                 node.done_rule,
                 node,
                 snap,
-                active_alerts=active_alerts,
+                active_alerts=filtered_alerts,
                 electric_network_connectivity=electric_network_connectivity,
                 zone_hostiles=zone_hostiles,
                 completed_technologies=tech_set,
@@ -697,7 +845,7 @@ class MilestoneDagReconciler:
                     node.invariant_rule,
                     node,
                     snap,
-                    active_alerts=active_alerts,
+                    active_alerts=filtered_alerts,
                     electric_network_connectivity=electric_network_connectivity,
                     zone_hostiles=zone_hostiles,
                 )
@@ -905,6 +1053,40 @@ class MilestoneDagReconciler:
                 breach_ids_to_clear.add(replacement.id)
                 summaries.append(f"replace:{op.node_id}->{replacement.id}")
 
+            elif op.op == "remove_pending_node":
+                if not op.node_id:
+                    raise DagPatchError(
+                        "INVALID_PATCH_OP",
+                        "remove_pending_node requires 'node_id'",
+                    )
+                existing = candidate.get(op.node_id)
+                if existing is None:
+                    raise DagPatchError(
+                        "NODE_NOT_FOUND",
+                        f"Unknown node {op.node_id!r}",
+                        details={"node_id": op.node_id},
+                    )
+                if existing.status in ("RUNNING", "DONE", "DEGRADED"):
+                    raise DagPatchError(
+                        "PROTECTED_NODE_STATE",
+                        f"Cannot remove {existing.status} node {existing.id!r}",
+                        details={"node_id": existing.id, "status": existing.status},
+                    )
+                dependents = [
+                    other.id
+                    for other in candidate.values()
+                    if other.id != op.node_id and op.node_id in other.depends_on
+                ]
+                if dependents:
+                    raise DagPatchError(
+                        "NODE_HAS_DEPENDENTS",
+                        f"Cannot remove node {op.node_id!r} because other nodes depend on it: {', '.join(sorted(dependents))}",
+                        details={"node_id": op.node_id, "dependents": sorted(dependents)},
+                    )
+                del candidate[op.node_id]
+                breach_ids_to_clear.add(op.node_id)
+                summaries.append(f"-{op.node_id}")
+
             elif op.op == "reprioritize":
                 if not op.node_id or op.priority is None:
                     raise DagPatchError(
@@ -1104,9 +1286,13 @@ class MilestoneDagReconciler:
         active_alerts: Sequence[Mapping[str, Any]] = (),
         worker_escalations: Sequence[str] = (),
         cold_start: bool = False,
+        goal_changed: bool = False,
+        operator_replan: bool = False,
+        operator_note: str | None = None,
     ) -> EscalationPacket | None:
-        """Build a compact (< 1.5 KB) EscalationPacket ONLY on cold_start, crisis/escalation, or phase_complete."""
+        """Build a compact (< 1.5 KB) EscalationPacket ONLY on cold_start, crisis/escalation, goal/operator replan, or phase_complete."""
         snap = _coerce_telemetry(telemetry)
+        filtered_alerts = self._filter_active_alerts(active_alerts)
 
         degraded_without_recovery = [
             node
@@ -1116,16 +1302,30 @@ class MilestoneDagReconciler:
         ]
         critical_alerts = [
             alert
-            for alert in active_alerts
+            for alert in filtered_alerts
             if str(alert.get("incident_type") or "") in ("SECTOR_ATTACKED", "ENTITY_LOST")
+            and self._is_relevant_hostile_alert(alert, snap)
         ]
 
-        trigger: Literal["cold_start", "worker_escalation", "hostile_alert", "phase_complete"] | None = None
+        trigger: Literal[
+            "cold_start",
+            "worker_escalation",
+            "hostile_alert",
+            "phase_complete",
+            "goal_changed",
+            "operator_replan",
+        ] | None = None
         reason = ""
 
         if cold_start or not self._nodes:
             trigger = "cold_start"
             reason = "Initial DAG bootstrap required"
+        elif operator_replan:
+            trigger = "operator_replan"
+            reason = (operator_note or "Operator requested DAG replan")[:160]
+        elif goal_changed:
+            trigger = "goal_changed"
+            reason = (operator_note or f"Goal changed: {self.goal}")[:160]
         elif worker_escalations:
             trigger = "worker_escalation"
             reason = "; ".join(worker_escalations)[:160]
@@ -1203,6 +1403,7 @@ class MilestoneDagReconciler:
             dag_version=self._dag_version,
             tick=snap.tick,
             reason=reason,
+            operator_note=operator_note[:120] if operator_note else None,
             degraded_nodes=degraded_summary,
             blocked_nodes=blocked_ids,
             ready_nodes=ready_ids,

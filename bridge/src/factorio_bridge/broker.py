@@ -26,18 +26,24 @@ from factorio_bridge.actions import (
 )
 from factorio_bridge.alerts import AlertCoalescer
 from factorio_bridge.dag import DagSnapshot
-from factorio_bridge.event_store import EventSink
+from factorio_bridge.event_store import EventSink, SqliteEventStore
 from factorio_bridge.models import (
     AgentSummary,
     BatchOpResult,
     BatchRequest,
     BatchResponse,
+    CheckpointRequest,
     DirectiveRecord,
     DiscreteEventMarker,
+    DrillKind,
+    DrillRequest,
     ErrorDetail,
     EventEnvelope,
     EventKind,
+    GoalUpdateRequest,
     HealthStatus,
+    LlmCallRecord,
+    LlmSummary,
     Position,
     ReservationRecord,
     ReservationRequest,
@@ -45,7 +51,13 @@ from factorio_bridge.models import (
     RpcResponse,
     RunEventsPage,
     RunIndex,
+    RunMetadataRecord,
+    RunMetadataRequest,
     RunSummary,
+    SwarmCommandRecord,
+    SwarmCommandRequest,
+    SwarmControlState,
+    SwarmControlUpdateRequest,
     TelemetrySnapshot,
     WorldEventRecord,
 )
@@ -593,6 +605,20 @@ class FactorioBroker:
         self._last_ups: float = 60.0
         self._last_telemetry: TelemetrySnapshot | None = None
         self._dag_snapshot: dict[str, Any] | None = None
+        self._swarm_control: SwarmControlState = SwarmControlState(updated_ts_ms=now_ms())
+        self._swarm_commands: collections.deque[SwarmCommandRecord] = collections.deque(maxlen=200)
+        self._llm_calls: collections.deque[LlmCallRecord] = collections.deque(maxlen=500)
+        self._llm_total_calls: int = 0
+        self._llm_error_calls: int = 0
+        self._llm_rate_limited_calls: int = 0
+        self._llm_input_tokens: int = 0
+        self._llm_output_tokens: int = 0
+        self._llm_cached_tokens: int = 0
+        self._llm_cost_usd: float = 0.0
+        self._llm_latency_sum_ms: float = 0.0
+        self._llm_by_agent: dict[str, int] = {}
+        self._llm_by_model: dict[str, int] = {}
+        self._run_metadata: dict[str, RunMetadataRecord] = {}
         self._last_world_event_id: int = 0
         self._missed_polls: int = 0
         self._active_mods: dict[str, str] = {}
@@ -1076,6 +1102,280 @@ class FactorioBroker:
         tick = validated.tick if validated.tick > 0 else self._last_tick
         await self._emit("dag_update", payload, tick=tick)
         return payload
+
+    def get_swarm_control(self) -> SwarmControlState:
+        return self._swarm_control.model_copy(deep=True)
+
+    async def update_swarm_control(
+        self,
+        req: SwarmControlUpdateRequest,
+    ) -> SwarmControlState:
+        updates = req.model_dump(exclude_none=True)
+        if "goal" in updates and updates["goal"] != self._swarm_control.goal:
+            updates["goal_version"] = self._swarm_control.goal_version + 1
+        updates["updated_ts_ms"] = now_ms()
+        self._swarm_control = self._swarm_control.model_copy(update=updates)
+        await self._emit(
+            "control",
+            {
+                "action": "swarm_control_updated",
+                "control": self._swarm_control.model_dump(),
+            },
+        )
+        return self.get_swarm_control()
+
+    async def update_goal(self, req: GoalUpdateRequest) -> dict[str, Any]:
+        updates: dict[str, Any] = {
+            "goal": req.goal,
+            "goal_version": self._swarm_control.goal_version + 1,
+            "updated_ts_ms": now_ms(),
+        }
+        if req.preset is not None:
+            updates["preset"] = req.preset
+        self._swarm_control = self._swarm_control.model_copy(update=updates)
+        await self._emit(
+            "control",
+            {
+                "action": "goal_updated",
+                "goal": self._swarm_control.goal,
+                "goal_version": self._swarm_control.goal_version,
+                "preset": self._swarm_control.preset,
+                "strategy": req.strategy,
+                "control": self._swarm_control.model_dump(),
+            },
+        )
+        return {
+            "ok": True,
+            "goal": self._swarm_control.goal,
+            "goal_version": self._swarm_control.goal_version,
+            "preset": self._swarm_control.preset,
+            "strategy": req.strategy,
+            "control": self._swarm_control.model_dump(),
+        }
+
+    def list_swarm_commands(
+        self,
+        *,
+        status: str | None = None,
+    ) -> list[SwarmCommandRecord]:
+        items = list(self._swarm_commands)
+        if status is not None:
+            items = [c for c in items if c.status == status]
+        return [c.model_copy(deep=True) for c in items]
+
+    async def enqueue_swarm_command(
+        self,
+        req: SwarmCommandRequest,
+    ) -> SwarmCommandRecord:
+        ts = now_ms()
+        record = SwarmCommandRecord(
+            command_id=f"cmd-{uuid.uuid4().hex[:8]}",
+            command=req.command,
+            agent_id=req.agent_id,
+            node_id=req.node_id,
+            note=req.note,
+            status="pending",
+            created_ts_ms=ts,
+            updated_ts_ms=ts,
+        )
+        self._swarm_commands.append(record)
+        await self._emit(
+            "control",
+            {
+                "action": "swarm_command_queued",
+                "command_id": record.command_id,
+                "command": record.command,
+                "agent_id": record.agent_id,
+                "node_id": record.node_id,
+                "note": record.note,
+            },
+            agent_id=record.agent_id,
+        )
+        return record.model_copy(deep=True)
+
+    async def ack_swarm_command(
+        self,
+        command_id: str,
+        *,
+        status: str = "acknowledged",
+        note: str | None = None,
+    ) -> SwarmCommandRecord:
+        target = next((c for c in self._swarm_commands if c.command_id == command_id), None)
+        if target is None:
+            raise BrokerError(
+                404,
+                ErrorDetail(
+                    code="COMMAND_NOT_FOUND",
+                    message=f"Swarm command {command_id!r} not found",
+                    details={"command_id": command_id},
+                    hint="List active commands via GET /api/swarm/commands.",
+                ),
+            )
+        target.status = status  # type: ignore[assignment]
+        target.ack_note = note
+        target.updated_ts_ms = now_ms()
+        await self._emit(
+            "control",
+            {
+                "action": f"swarm_command_{status}",
+                "command_id": target.command_id,
+                "command": target.command,
+                "status": status,
+                "note": note,
+            },
+            agent_id=target.agent_id,
+        )
+        return target.model_copy(deep=True)
+
+    async def record_llm_call(self, record: LlmCallRecord) -> LlmCallRecord:
+        ts = record.ts_ms if record.ts_ms > 0 else now_ms()
+        stored = record.model_copy(update={"ts_ms": ts})
+        self._llm_calls.append(stored)
+        self._llm_total_calls += 1
+        if stored.status == "error":
+            self._llm_error_calls += 1
+        elif stored.status == "rate_limited":
+            self._llm_rate_limited_calls += 1
+        self._llm_input_tokens += stored.input_tokens
+        self._llm_output_tokens += stored.output_tokens
+        self._llm_cached_tokens += stored.cached_tokens
+        self._llm_cost_usd += stored.est_cost_usd
+        self._llm_latency_sum_ms += stored.latency_ms
+        self._llm_by_agent[stored.agent_id] = self._llm_by_agent.get(stored.agent_id, 0) + 1
+        self._llm_by_model[stored.model] = self._llm_by_model.get(stored.model, 0) + 1
+        await self._emit(
+            "llm_call",
+            stored.model_dump(exclude_none=True),
+            agent_id=stored.agent_id,
+        )
+        return stored
+
+    def get_llm_summary(self, *, recent_limit: int = 20) -> LlmSummary:
+        cutoff_ms = now_ms() - 60_000
+        calls_last_min = sum(1 for c in self._llm_calls if c.ts_ms >= cutoff_ms)
+        avg_lat = (
+            round(self._llm_latency_sum_ms / self._llm_total_calls, 2)
+            if self._llm_total_calls > 0
+            else 0.0
+        )
+        recent_slice = list(self._llm_calls)[-max(1, min(100, recent_limit)) :]
+        recent_slice.reverse()
+        return LlmSummary(
+            total_calls=self._llm_total_calls,
+            error_calls=self._llm_error_calls,
+            rate_limited_calls=self._llm_rate_limited_calls,
+            total_input_tokens=self._llm_input_tokens,
+            total_output_tokens=self._llm_output_tokens,
+            total_cached_tokens=self._llm_cached_tokens,
+            total_est_cost_usd=round(self._llm_cost_usd, 6),
+            avg_latency_ms=avg_lat,
+            calls_last_minute=calls_last_min,
+            by_agent=dict(sorted(self._llm_by_agent.items())),
+            by_model=dict(sorted(self._llm_by_model.items())),
+            recent_calls=[c.model_copy(deep=True) for c in recent_slice],
+        )
+
+    async def save_checkpoint(self, req: CheckpointRequest) -> dict[str, Any]:
+        resp = await self._rpc_or_raise(
+            "save_checkpoint",
+            params={"name": req.name},
+            priority=PRIORITY_CONTROL,
+        )
+        data = dict(resp.data) if isinstance(resp.data, dict) else {"saved": True, "name": req.name}
+        data.setdefault("tick", resp.tick)
+        await self._emit(
+            "control",
+            {"action": "save_checkpoint", **data},
+            tick=resp.tick,
+        )
+        with contextlib.suppress(Exception):
+            await self.upsert_run_metadata(
+                self.run_logger.run_id,
+                RunMetadataRequest(checkpoint_name=req.name),
+            )
+        return {"ok": True, **data}
+
+    async def trigger_drill(
+        self,
+        kind: DrillKind,
+        req: DrillRequest | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"kind": kind}
+        if req is not None:
+            if req.agent_id is not None:
+                params["agent_id"] = req.agent_id
+            if req.position is not None:
+                params["position"] = {"x": req.position.x, "y": req.position.y}
+        resp = await self._rpc_or_raise(
+            "trigger_drill",
+            params=params,
+            priority=PRIORITY_CONTROL,
+        )
+        data = dict(resp.data) if isinstance(resp.data, dict) else {"triggered": True, "kind": kind}
+        data.setdefault("tick", resp.tick)
+        await self._emit(
+            "control",
+            {"action": "trigger_drill", **data},
+            tick=resp.tick,
+            agent_id=req.agent_id if req is not None else None,
+        )
+        return {"ok": True, **data}
+
+    def _sqlite_stores(self) -> list[SqliteEventStore]:
+        return [s for s in self._event_sinks if isinstance(s, SqliteEventStore)]
+
+    def get_run_metadata(self, run_id: str) -> RunMetadataRecord:
+        validated = validate_run_id(run_id)
+        for store in self._sqlite_stores():
+            row = store.get_run_metadata(validated)
+            if row is not None:
+                return RunMetadataRecord.model_validate(row)
+        existing = self._run_metadata.get(validated)
+        if existing is not None:
+            return existing.model_copy(deep=True)
+        return RunMetadataRecord(run_id=validated)
+
+    async def upsert_run_metadata(
+        self,
+        run_id: str,
+        req: RunMetadataRequest,
+    ) -> RunMetadataRecord:
+        validated = validate_run_id(run_id)
+        ts = now_ms()
+        current = self.get_run_metadata(validated)
+        updates = req.model_dump(exclude_none=True)
+        started_ts = current.started_ts_ms if current.started_ts_ms > 0 else ts
+        merged = current.model_copy(
+            update={
+                **updates,
+                "started_ts_ms": started_ts,
+                "updated_ts_ms": ts,
+            }
+        )
+        self._run_metadata[validated] = merged
+        for store in self._sqlite_stores():
+            await asyncio.to_thread(
+                store.upsert_run_metadata,
+                validated,
+                started_ts_ms=merged.started_ts_ms,
+                goal=merged.goal,
+                mode=merged.mode,
+                worker_model=merged.worker_model,
+                coordinator_model=merged.coordinator_model,
+                checkpoint_name=merged.checkpoint_name,
+                tags=merged.tags,
+                notes=merged.notes,
+                updated_ts_ms=merged.updated_ts_ms,
+            )
+        await self._emit(
+            "control",
+            {
+                "action": "run_metadata_updated",
+                "run_id": validated,
+                "metadata": merged.model_dump(),
+            },
+        )
+        return merged.model_copy(deep=True)
 
     async def spawn_agent(
         self,
@@ -1769,6 +2069,18 @@ class FactorioBroker:
         self._directives.clear()
         self._pause_events.clear()
         self._seen_landmarks.clear()
+        self._swarm_commands.clear()
+        self._llm_calls.clear()
+        self._llm_total_calls = 0
+        self._llm_error_calls = 0
+        self._llm_rate_limited_calls = 0
+        self._llm_input_tokens = 0
+        self._llm_output_tokens = 0
+        self._llm_cached_tokens = 0
+        self._llm_cost_usd = 0.0
+        self._llm_latency_sum_ms = 0.0
+        self._llm_by_agent.clear()
+        self._llm_by_model.clear()
         self.reservations.clear()
         self.alert_coalescer.clear()
         self._last_world_event_id = 0

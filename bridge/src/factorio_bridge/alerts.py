@@ -89,7 +89,16 @@ class AlertCoalescer:
             is_hostile = self._is_hostile_cause(str(cause_force) if cause_force is not None else None)
             unit_num = data.get("unit_number")
             entity_name = data.get("entity_name")
+            owner_agent_id = data.get("owner_agent_id")
             damage = float(data.get("damage_amount") or 0.0)
+            if damage <= 0.0:
+                return None
+            if (
+                owner_agent_id is None
+                and isinstance(entity_name, str)
+                and entity_name.startswith("crash-site-")
+            ):
+                return None
 
             bucket_key = ("DAMAGE", cx, cy)
             existing = self._buckets.get(bucket_key)
