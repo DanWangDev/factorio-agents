@@ -15,7 +15,11 @@ export type KnownEventKind =
   | "reservation"
   | "world_event"
   | "alert"
-  | "dag_update";
+  | "dag_update"
+  | "llm_call"
+  | "comms";
+
+export type AnalyticsTab = "telemetry" | "comparison" | "dag" | "logs";
 
 export type MilestoneStatus =
   | "PENDING"
@@ -348,6 +352,103 @@ export interface ConnectionHealthInfo {
   state: ConnectionHealthState;
   detail: string;
   staleSeconds?: number;
+}
+
+export interface SwarmControlState {
+  goal: string;
+  goal_version: number;
+  preset: string;
+  policy_mode: "gemini" | "heuristic";
+  llm_frozen: boolean;
+  auto_expand_phases: boolean;
+  budget_cap_usd: number;
+  max_rpm: number;
+  updated_ts_ms: number;
+}
+
+export interface SwarmControlUpdatePayload {
+  goal?: string;
+  preset?: string;
+  policy_mode?: "gemini" | "heuristic";
+  llm_frozen?: boolean;
+  auto_expand_phases?: boolean;
+  budget_cap_usd?: number;
+  max_rpm?: number;
+}
+
+export type SwarmCommandKind =
+  | "reset_bot"
+  | "retry_node"
+  | "force_replan"
+  | "inject_fault"
+  | "save_checkpoint";
+
+export type DrillKind = "furnace_loss" | "power_outage" | "defense_drill";
+
+export interface LlmCallRecord {
+  agent_id: string;
+  role: string;
+  model: string;
+  purpose: string;
+  latency_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  est_cost_usd: number;
+  status: "ok" | "error" | "rate_limited" | "fallback";
+  digest_summary?: string | null;
+  decision?: string | null;
+  rationale?: string | null;
+  error_code?: string | null;
+  ts_ms: number;
+}
+
+export interface LlmSummary {
+  total_calls: number;
+  error_calls: number;
+  rate_limited_calls: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cached_tokens: number;
+  total_est_cost_usd: number;
+  avg_latency_ms: number;
+  calls_last_minute: number;
+  by_agent: Record<string, number>;
+  by_model: Record<string, number>;
+  recent_calls: LlmCallRecord[];
+}
+
+export interface CommEventFlash {
+  id: string;
+  seq: number;
+  tick: number;
+  ts_ms: number;
+  commKind: "direct" | "broadcast";
+  fromAgentId: string;
+  toAgentId: string | null;
+  message: string;
+  fromPosition: Position | null;
+  toPosition: Position | null;
+  color: string;
+}
+
+export interface SpawnAgentPayload {
+  agent_id: string;
+  parent_agent_id?: string | null;
+  role?: string;
+  color?: string | null;
+  starter_kit?: "freeplay" | "empty";
+  position?: Position;
+}
+
+export type LogSeverityFilter = "all" | "error" | "warn" | "info";
+
+export interface LogFilterOptions {
+  agentFilter: string; // "all" | "selected" | specific agent_id
+  selectedAgentId: string | null;
+  enabledKinds: ReadonlySet<string>;
+  severity: LogSeverityFilter;
+  search: string;
 }
 
 const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;

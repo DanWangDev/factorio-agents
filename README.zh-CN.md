@@ -68,7 +68,7 @@ flowchart TD
 - **可复现的纯基础版 Docker 运行时。** 固定 `factoriotools/factorio:2.1.28` 与 `platform: linux/amd64`，设置 `DLC_SPACE_AGE=false`、`auto_pause: false`、固定地图种子 `424242` 与 `peaceful_mode: true`。通过 `/repo/server:ro` 和 `/repo/mod:ro` 只读挂载并由 `server/entrypoint.sh` 复制到命名卷，避免容器 UID `845` 的 `chown` 破坏宿主机文件权限。
 - **单写入标准库 RCON Broker。** 基于 Python 标准库 `asyncio` 实现 TCP RCON 协议帧封装，完整支持超过 4 KB 的分片响应重组、优先级队列（`control > action > telemetry`）、超时即时关闭套接字防止流污染，以及通过 `EmptyDictAsList` 将 Lua 空表 `{}` 统一转换为 JSON 数组 `[]`。
 - **混合公平玩法与异步 Tick 契约。** 每个智能体操控独立的 `character` 实体，采用 `LuaSurface.request_path` 逐帧碰撞寻路、按 `mining_time` 计时的公平开采与真实合成建造，同时开放有界全局地图与资源扫描（`scan_resources`、`scan_entities`、`check_placement`）和字符串方向映射（`"north"`、`"east"`、`"south"`、`"west"`）。
-- **游戏内与浏览器双观测体系。** 游戏内采用 Factorio 2.0 原生 `LuaRendering`（`LuaRenderObject`）与 `LuaGui`（`256x192` 画中画视角及 `defines.controllers.remote` 跟随）；浏览器端采用 Factorio 工业暗色主题 TypeScript Vite 控制台，共享单份 `RunLogger` JSONL 日志、有界队列 WebSocket 广播和 `after_seq` 分页回放。
+- **游戏内与浏览器双观测与运维体系。** 游戏内采用 Factorio 2.0 原生 `LuaRendering`（`LuaRenderObject`、自动淡出对话气泡与 3 秒机器人通讯连线）与 `LuaGui`（`256x192` 画中画视角及 `defines.controllers.remote` 跟随）；浏览器端采用 Factorio 工业暗色主题 TypeScript Vite 控制台，支持任务目标与蜂群控制弹窗、Tab 4 实时日志与 LLM 决策检查器、交互式生成/取消/销毁与地图右键下发指令，并共享单份 `RunLogger` JSONL 日志与 `after_seq` 分页回放。
 - **多智能体协同。** 支持单服务器并发运行多个智能体，内置按 `unit_number` 归属统计（`storage.entity_owners`）、带 120 秒心跳 TTL 自动释放的建议/严格区域预约，以及单智能体暂停与人工指令确认闭环。
 
 ## 快速开始
@@ -120,6 +120,8 @@ npm --prefix dashboard test
 | `PR-6` | 多智能体协同（聊天广播、地图标记、带 120 秒 TTL 的区域预约）、多智能体对比面板、双智能体铁铜冶炼验证脚本与完整复现教程 | `PR-4`、`PR-5` | 已完成 |
 | `PR-7` | Phase 2 世界事件中断、`AlertCoalescer` 告警聚合、60 Hz 受伤撤退反射、`repair_entity`、`scan_hostiles`、`POST /api/batch` 单 Tick 批处理与可选 SQLite `EventSink` | `PR-6` | 已完成 |
 | `PR-8` | 确定性 `MilestoneDagReconciler`、`GET/POST /api/dag`（`dag_update`）、`examples/gemini_swarm.py`（`--mode heuristic\|gemini`、`--inject-fault`）与控制台标签页 3（`Milestone DAG`） | `PR-7` | 已完成 |
+| `PR-9` | 长周期控制面（`/api/swarm/control`、`/api/dag/goal`、`/api/swarm/commands`、`/api/telemetry/llm`、`/api/checkpoints`、`/api/drills/*`）、人类实体保护、`scan_water_edges` 与蒸汽发电/自动化预设 | `PR-8` | 已完成 |
+| `PR-10` | 机器人点对点通讯 `message_agent` 与游戏内气泡/3 秒连线（`comms` 事件）、Lua `handle_batch` 玩法白名单、控制台任务弹窗、标签页 4 `Live Logs` + LLM 决策检查器与交互式地图/名单控制 | `PR-9` | 已完成 |
 
 ## 文档与架构决策记录（ADR）
 
@@ -150,6 +152,8 @@ npm --prefix dashboard test
 | [0004](docs/adr/0004-native-overlay-and-browser-observability.md) | 游戏内原生叠加层与 TypeScript Vite 浏览器可观测性 | 已接受 |
 | [0005](docs/adr/0005-release-please-and-isolated-agent-workflow.md) | Release Please 自动化发布与三智能体隔离工作流 | 已接受 |
 | [0006](docs/adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md) | 分层控制频率与策略无关 Broker 边界 | 已接受 |
+| [0007](docs/adr/0007-long-horizon-control-plane-and-live-intervention.md) | 长周期控制面、实时人工干预与联机安全原语 | 已接受 |
+| [0008](docs/adr/0008-inter-agent-comms-overlay-and-console-control.md) | 智能体间通讯叠加层、批处理白名单与浏览器运维控制台 | 已接受 |
 
 ## 开发与发布工作流
 

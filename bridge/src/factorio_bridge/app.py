@@ -236,6 +236,10 @@ def create_app(
     async def post_agent_resume(agent_id: str) -> dict[str, Any]:
         return await active_broker.resume_agent(agent_id)
 
+    @app.post("/api/agents/{agent_id}/cancel")
+    async def post_agent_cancel(agent_id: str) -> dict[str, Any]:
+        return await active_broker.dispatch_action(agent_id, "cancel_task", {})
+
     @app.post("/api/agents/{agent_id}/directive", response_model=DirectiveRecord, status_code=201)
     async def post_agent_directive(agent_id: str, req: DirectiveRequest) -> DirectiveRecord:
         return await active_broker.add_directive(agent_id, req.text, pause=req.pause)

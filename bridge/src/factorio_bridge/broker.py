@@ -331,6 +331,10 @@ class RunLogger:
             else:
                 if env.kind == "dag_update":
                     summary = f"DAG v{env.payload.get('dag_version', '?')}"
+                elif env.kind == "comms":
+                    to_id = env.payload.get("to_agent_id")
+                    msg = str(env.payload.get("message") or "")
+                    summary = f"-> {to_id}: {msg}" if to_id else msg
                 else:
                     summary = str(
                         env.payload.get("action")
@@ -1811,6 +1815,73 @@ class FactorioBroker:
                 )
                 raise BrokerError(404, err)
 
+    async def _emit_comms_event_if_applicable(
+        self,
+        agent_id: str,
+        action: str,
+        lua_params: dict[str, Any],
+        final_data: Any,
+        *,
+        tick: int,
+    ) -> None:
+        if action == "say":
+            sender = self._agents.get(agent_id)
+            from_pos = (
+                final_data.get("position")
+                if isinstance(final_data, dict) and isinstance(final_data.get("position"), dict)
+                else (sender.position.model_dump() if sender is not None else None)
+            )
+            message = str(
+                (final_data.get("message") if isinstance(final_data, dict) else None)
+                or lua_params.get("message")
+                or ""
+            )
+            payload: dict[str, Any] = {
+                "comm_kind": "broadcast",
+                "from_agent_id": agent_id,
+                "message": message,
+            }
+            if from_pos is not None:
+                payload["from_position"] = from_pos
+            await self._emit("comms", payload, tick=tick, agent_id=agent_id)
+        elif action == "message_agent":
+            sender = self._agents.get(agent_id)
+            to_agent_id = str(
+                (final_data.get("to_agent_id") if isinstance(final_data, dict) else None)
+                or lua_params.get("to_agent_id")
+                or ""
+            )
+            recipient = self._agents.get(to_agent_id)
+            message = str(
+                (final_data.get("message") if isinstance(final_data, dict) else None)
+                or lua_params.get("message")
+                or ""
+            )
+            from_pos = (
+                final_data.get("from_position")
+                if isinstance(final_data, dict) and isinstance(final_data.get("from_position"), dict)
+                else (sender.position.model_dump() if sender is not None else None)
+            )
+            to_pos = (
+                final_data.get("to_position")
+                if isinstance(final_data, dict) and isinstance(final_data.get("to_position"), dict)
+                else (recipient.position.model_dump() if recipient is not None else None)
+            )
+            payload = {
+                "comm_kind": "direct",
+                "from_agent_id": str(
+                    (final_data.get("from_agent_id") if isinstance(final_data, dict) else None)
+                    or agent_id
+                ),
+                "to_agent_id": to_agent_id,
+                "message": message,
+            }
+            if from_pos is not None:
+                payload["from_position"] = from_pos
+            if to_pos is not None:
+                payload["to_position"] = to_pos
+            await self._emit("comms", payload, tick=tick, agent_id=agent_id)
+
     async def dispatch_action(
         self,
         agent_id: str,
@@ -1936,6 +2007,13 @@ class FactorioBroker:
                 tick=final_tick,
                 agent_id=agent_id,
             )
+            await self._emit_comms_event_if_applicable(
+                agent_id,
+                action,
+                lua_params,
+                final_data,
+                tick=final_tick,
+            )
 
         return {
             "req_id": resp.req_id,
@@ -2049,6 +2127,13 @@ class FactorioBroker:
                         {"action": action, "params": lua_params, "data": coerced, "batch": True},
                         tick=batch_tick,
                         agent_id=agent_id,
+                    )
+                    await self._emit_comms_event_if_applicable(
+                        agent_id,
+                        action,
+                        lua_params,
+                        coerced,
+                        tick=batch_tick,
                     )
                 else:
                     raw_err = raw_item.get("error")

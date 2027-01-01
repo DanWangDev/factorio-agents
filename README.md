@@ -68,7 +68,7 @@ flowchart TD
 - **Reproducible base-game Docker runtime.** Pins `factoriotools/factorio:2.1.28` on `linux/amd64` with `DLC_SPACE_AGE=false`, `auto_pause: false`, deterministic seed `424242`, and `peaceful_mode: true`. Mounts `./server` and `./mod` read-only at `/repo/` so container UID `845` never modifies host files.
 - **Single-writer stdlib RCON broker.** Uses Python stdlib `asyncio` TCP RCON framing with support for payloads larger than 4 KB, priority scheduling (`control > action > telemetry`), immediate socket close on timeout, and `EmptyDictAsList` coercion for empty Lua tables.
 - **Hybrid fair-play character contract.** Agents control real `character` entities with collision-aware `request_path` movement, tick-timed mining, real crafting and building recipes, string directions (`"north"`, `"east"`, `"south"`, `"west"`), and structured wide map scans (`scan_resources`, `scan_entities`, `check_placement`).
-- **Dual spectator and observability views.** Combines a native 60 FPS in-game Factorio `LuaRendering` and `LuaGui` overlay (entity-anchored labels, path lines, `256x192` PiP camera, remote-view follow) with a Factorio Industrial Dark TypeScript Vite browser dashboard and `after_seq` paged JSONL replay.
+- **Dual spectator and observability views.** Combines a native 60 FPS in-game Factorio `LuaRendering` and `LuaGui` overlay (entity-anchored labels, auto-fading speech bubbles, 3-second colored inter-bot comm lines, path lines, `256x192` PiP camera, remote-view follow) with a Factorio Industrial Dark TypeScript Vite browser ops console (Mission & Swarm Command popover, Tab 4 Live Logs + LLM Decision Inspector, interactive bot spawn/cancel/despawn & tile right-click controls, and `after_seq` paged JSONL replay).
 - **Multi-agent ready.** Supports N independent agents on one server with per-agent inventories, action attribution (`storage.entity_owners`), advisory or strict zone reservations with 120-second TTL expiry, and per-agent pause and operator directive workflows.
 
 ## Quickstart
@@ -120,6 +120,8 @@ Delivery is organized into six phased pull requests (`PR-1` through `PR-6`) trac
 | `PR-6` | Multi-agent coordination (`say`, chart tags, zone reservations with 120s TTL), per-agent comparison panel, 2-agent iron and copper verifier, full replay tutorial | `PR-4`, `PR-5` | Complete |
 | `PR-7` | Phase 2 world-event interrupts, `AlertCoalescer`, 60 Hz damage-retreat reflexes, `repair_entity`, `scan_hostiles`, `POST /api/batch` 1-tick RPC, optional SQLite `EventSink` | `PR-6` | Complete |
 | `PR-8` | Deterministic `MilestoneDagReconciler`, `GET/POST /api/dag` (`dag_update`), `examples/gemini_swarm.py` (`--mode heuristic|gemini`, `--inject-fault`), Dashboard Tab 3 (`Milestone DAG`) | `PR-7` | Complete |
+| `PR-9` | Long-horizon control plane (`/api/swarm/control`, `/api/dag/goal`, `/api/swarm/commands`, `/api/telemetry/llm`, `/api/checkpoints`, `/api/drills/*`), human-entity co-op protection, `scan_water_edges`, steam power & automation swarm presets | `PR-8` | Complete |
+| `PR-10` | Inter-bot `message_agent` with speech bubbles & 3s comm lines (`comms` events), Lua `handle_batch` allowlist, Dashboard Mission Pill/Command Popover, Tab 4 `Live Logs` + LLM Decision Inspector, interactive Roster & Map tile controls | `PR-9` | Complete |
 
 ## Documentation and ADRs
 
@@ -150,6 +152,8 @@ All locked architectural decisions are indexed in [docs/adr/README.md](docs/adr/
 | [0004](docs/adr/0004-native-overlay-and-browser-observability.md) | Native Factorio overlay and TypeScript Vite browser observability | Accepted |
 | [0005](docs/adr/0005-release-please-and-isolated-agent-workflow.md) | Release Please automation and isolated three-agent workflow | Accepted |
 | [0006](docs/adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md) | Tiered control frequency and policy-agnostic broker | Accepted |
+| [0007](docs/adr/0007-long-horizon-control-plane-and-live-intervention.md) | Long-horizon control plane, live intervention, and co-op safety primitives | Accepted |
+| [0008](docs/adr/0008-inter-agent-comms-overlay-and-console-control.md) | Inter-agent comms overlay, batch allowlist, and browser ops console | Accepted |
 
 ## Development workflow
 

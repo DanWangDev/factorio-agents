@@ -1,19 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  cancelAgentTask,
+  createReservation,
+  despawnAgent,
+  enqueueSwarmCommand,
   fetchDagSnapshot,
   fetchHealth,
+  fetchLlmSummary,
   fetchRunEvents,
   fetchRunIndex,
   fetchRuns,
+  fetchSwarmControl,
   fetchTelemetry,
+  moveAgentTo,
   pauseAgent,
   pauseAll,
   resumeAgent,
   resumeAll,
+  saveCheckpoint,
   sendDirective,
+  spawnAgent,
   toggleOverlay,
+  triggerDrill,
+  updateGoal,
+  updateSwarmControl,
 } from "../lib/api";
 import {
+  aggregateLlmSummary,
   buildReplayTimeline,
   canMutateLiveServer,
   computeBackoffMs,
@@ -29,10 +42,17 @@ import type {
   ConnectionHealthInfo,
   DagSnapshot,
   DashboardMode,
+  DrillKind,
   EventEnvelope,
   HealthStatus,
+  LlmSummary,
+  Position,
+  ReservationArea,
   RunIndex,
   RunSummary,
+  SpawnAgentPayload,
+  SwarmControlState,
+  SwarmControlUpdatePayload,
 } from "../types/events";
 
 const LIVE_EVENT_BUFFER_CAP = 2000;
@@ -57,6 +77,8 @@ export function useEventStream() {
   // Live state (completely isolated from replay state)
   const [liveEvents, setLiveEvents] = useState<EventEnvelope[]>([]);
   const [liveDagSnapshot, setLiveDagSnapshot] = useState<DagSnapshot | null>(null);
+  const [swarmControl, setSwarmControl] = useState<SwarmControlState | null>(null);
+  const [liveLlmSummary, setLiveLlmSummary] = useState<LlmSummary | null>(null);
   const liveRunIdRef = useRef<string>("");
   const lastLiveSeqRef = useRef<number>(0);
 
@@ -100,6 +122,23 @@ export function useEventStream() {
       }
     } catch {
       // Best-effort hydration; WS dag_update events also keep liveDagSnapshot current
+    }
+  }, []);
+
+  const hydrateLiveControlPlane = useCallback(async () => {
+    if (modeRef.current !== "live") {
+      return;
+    }
+    try {
+      const [ctrl, llm] = await Promise.all([
+        fetchSwarmControl(),
+        fetchLlmSummary(30),
+      ]);
+      if (modeRef.current !== "live") return;
+      setSwarmControl(ctrl);
+      setLiveLlmSummary(llm);
+    } catch {
+      // Best-effort hydration
     }
   }, []);
 
@@ -172,7 +211,10 @@ export function useEventStream() {
           if (modeRef.current === "live") {
             await catchUpLiveRun(nextHealth.run_id);
             await hydrateLiveDag();
+            await hydrateLiveControlPlane();
           }
+        } else if (modeRef.current === "live") {
+          void hydrateLiveControlPlane();
         }
         if (nextHealth.rcon_ok && lastLiveSeqRef.current === 0 && modeRef.current === "live") {
           try {
@@ -212,7 +254,7 @@ export function useEventStream() {
       window.clearInterval(healthTimer);
       window.clearInterval(clockTimer);
     };
-  }, [catchUpLiveRun, hydrateLiveDag, refreshRuns]);
+  }, [catchUpLiveRun, hydrateLiveControlPlane, hydrateLiveDag, refreshRuns]);
 
   // Live WebSocket stream with exponential backoff reconnect + after_seq catch-up
   useEffect(() => {
@@ -263,6 +305,14 @@ export function useEventStream() {
               if (nextDag) {
                 setLiveDagSnapshot(nextDag);
               }
+            } else if (ev.kind === "llm_call" || ev.kind === "control") {
+              if (
+                ev.kind === "llm_call" ||
+                ev.payload.action === "swarm_control_updated" ||
+                ev.payload.action === "goal_updated"
+              ) {
+                void hydrateLiveControlPlane();
+              }
             }
           }
           if (ev.kind === "telemetry") {
@@ -302,7 +352,7 @@ export function useEventStream() {
         ws.close();
       }
     };
-  }, [catchUpLiveRun, hydrateLiveDag, wsGeneration]);
+  }, [catchUpLiveRun, hydrateLiveControlPlane, hydrateLiveDag, wsGeneration]);
 
   const retryConnection = useCallback(() => {
     setReconnectAttempt(0);
@@ -566,6 +616,82 @@ export function useEventStream() {
     [mode, runLiveAction],
   );
 
+  const onUpdateGoal = useCallback(
+    (goal: string, preset?: string, strategy: "append" | "replan_tail" = "replan_tail") =>
+      runLiveAction(async () => {
+        const res = await updateGoal(goal, preset, strategy, mode);
+        if (res.control) {
+          setSwarmControl(res.control);
+        }
+      }),
+    [mode, runLiveAction],
+  );
+
+  const onUpdateSwarmControl = useCallback(
+    (patch: SwarmControlUpdatePayload) =>
+      runLiveAction(async () => {
+        const next = await updateSwarmControl(patch, mode);
+        setSwarmControl(next);
+      }),
+    [mode, runLiveAction],
+  );
+
+  const onForceReplan = useCallback(
+    (note = "Operator triggered Force Replan from console") =>
+      runLiveAction(() => enqueueSwarmCommand("force_replan", { note }, mode)),
+    [mode, runLiveAction],
+  );
+
+  const onSaveCheckpoint = useCallback(
+    (name: string) => runLiveAction(() => saveCheckpoint(name, mode)),
+    [mode, runLiveAction],
+  );
+
+  const onTriggerDrill = useCallback(
+    (kind: DrillKind, opts: { agent_id?: string; position?: Position } = {}) =>
+      runLiveAction(() => triggerDrill(kind, opts, mode)),
+    [mode, runLiveAction],
+  );
+
+  const onSpawnAgent = useCallback(
+    (payload: SpawnAgentPayload) => runLiveAction(() => spawnAgent(payload, mode)),
+    [mode, runLiveAction],
+  );
+
+  const onDespawnAgent = useCallback(
+    (agentId: string) => runLiveAction(() => despawnAgent(agentId, mode)),
+    [mode, runLiveAction],
+  );
+
+  const onCancelAgentTask = useCallback(
+    (agentId: string) => runLiveAction(() => cancelAgentTask(agentId, mode)),
+    [mode, runLiveAction],
+  );
+
+  const onMoveAgentTo = useCallback(
+    (agentId: string, x: number, y: number) =>
+      runLiveAction(() => moveAgentTo(agentId, x, y, mode)),
+    [mode, runLiveAction],
+  );
+
+  const onReserveZone = useCallback(
+    (agentId: string, label: string, area: ReservationArea) =>
+      runLiveAction(() =>
+        createReservation({ agent_id: agentId, label, area, strict: false, ttl_s: 120 }, mode),
+      ),
+    [mode, runLiveAction],
+  );
+
+  const effectiveLlmSummary = useMemo<LlmSummary>(() => {
+    if (mode === "replay") {
+      return aggregateLlmSummary(activeState.eventsUpToCursor, 30);
+    }
+    if (liveLlmSummary && liveLlmSummary.total_calls > 0) {
+      return liveLlmSummary;
+    }
+    return aggregateLlmSummary(activeState.eventsUpToCursor, 30);
+  }, [activeState.eventsUpToCursor, liveLlmSummary, mode]);
+
   const combinedAnomalies = useMemo(() => {
     const items = [...activeState.anomalies];
     if (mode === "live" && connectionHealth.state === "FACTORIO OFFLINE") {
@@ -630,5 +756,17 @@ export function useEventStream() {
     onResumeAll,
     onSendDirective,
     onToggleOverlay,
+    swarmControl,
+    llmSummary: effectiveLlmSummary,
+    onUpdateGoal,
+    onUpdateSwarmControl,
+    onForceReplan,
+    onSaveCheckpoint,
+    onTriggerDrill,
+    onSpawnAgent,
+    onDespawnAgent,
+    onCancelAgentTask,
+    onMoveAgentTo,
+    onReserveZone,
   };
 }

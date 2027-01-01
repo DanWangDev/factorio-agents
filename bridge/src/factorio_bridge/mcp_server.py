@@ -65,7 +65,7 @@ FACTORIO_GUIDE_MARKDOWN = """# Factorio 2.1 Agent Gameplay Guide
 
 ## Multi-Agent Coordination
 - Claim a work zone or `task_key` with `reserve_zone` (default 120 s TTL; set `strict=true` to reject overlapping claims with `RESERVATION_CONFLICT`), inspect active claims via `list_reservations`, and free them via `release_reservation`.
-- Broadcast short updates in game chat with `say(message=...)` and place shared map markers with `add_chart_tag(x=..., y=..., text=..., icon=...)`.
+- Broadcast short updates in game chat with `say(message=...)`, send direct bot-to-bot messages (with speech bubble and 3s comm line) via `message_agent(to_agent_id=..., message=...)`, and place shared map markers with `add_chart_tag(x=..., y=..., text=..., icon=...)`.
 
 ## Directives & Error Recovery
 - Check `pending_directives` returned in `get_agent_state`, `get_pending_directives`, and every action reply.
@@ -154,6 +154,10 @@ def generate_default_thought(action: str, params: dict[str, Any]) -> str:
     if action == "say":
         msg = params.get("message") or "chat"
         return _clip_thought(f"Saying: {msg}")
+    if action == "message_agent":
+        to_id = params.get("to_agent_id") or "agent"
+        msg = params.get("message") or "ping"
+        return _clip_thought(f"To {to_id}: {msg}")
     if action == "add_chart_tag":
         label = params.get("text") or params.get("icon") or "marker"
         return _clip_thought(f"Tagging map: {label}")
@@ -831,7 +835,7 @@ def create_mcp_server(
         except FactorioApiError as exc:
             return format_mcp_response(exc.to_response_dict())
 
-    # --- Registry-Driven Gameplay Action Tools (all 24 actions from ACTION_REGISTRY) ---
+    # --- Registry-Driven Gameplay Action Tools (all 25 actions from ACTION_REGISTRY) ---
 
     for spec in ACTION_REGISTRY.values():
         handler = _make_action_tool_handler(spec, session, pool)

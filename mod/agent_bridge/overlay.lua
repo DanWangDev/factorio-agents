@@ -10,6 +10,10 @@ local TEXT_COLOR = { r = 0.94, g = 0.96, b = 0.98, a = 1.0 }
 local MUTED_COLOR = { r = 0.72, g = 0.76, b = 0.82, a = 1.0 }
 local THOUGHT_TTL_TICKS = 900
 local THOUGHT_MAX_CHARS = 48
+local SPEECH_BUBBLE_TTL_TICKS = 330
+local SPEECH_BUBBLE_MAX_CHARS = 56
+local COMM_LINE_TTL_TICKS = 180
+local COMM_LINE_MAX_ACTIVE = 64
 local STAGGER_RADIUS_SQ = 16.0
 local STAGGER_STEP_Y = 1.15
 local ZOOM_LEVELS = { 0.25, 0.5, 1.0 }
@@ -32,6 +36,17 @@ function M.sanitize_thought(text)
   local single = tostring(text):gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
   if #single > THOUGHT_MAX_CHARS then
     return single:sub(1, THOUGHT_MAX_CHARS - 3) .. "..."
+  end
+  return single
+end
+
+function M.sanitize_speech(text)
+  if text == nil then
+    return ""
+  end
+  local single = tostring(text):gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+  if #single > SPEECH_BUBBLE_MAX_CHARS then
+    return single:sub(1, SPEECH_BUBBLE_MAX_CHARS - 3) .. "..."
   end
   return single
 end
@@ -161,6 +176,180 @@ function M.destroy_agent_overlay(agent)
   destroy_render_obj(objs.thought)
   M.clear_agent_path(agent)
   agent.render_objects = {}
+end
+
+function M.clear_agent_comms(agent_id)
+  if not agent_id then
+    return
+  end
+  if type(storage.speech_bubbles) == "table" then
+    local bubble = storage.speech_bubbles[agent_id]
+    if bubble then
+      destroy_render_obj(bubble.render_obj)
+      storage.speech_bubbles[agent_id] = nil
+    end
+  end
+  if type(storage.comm_lines) == "table" then
+    for i = #storage.comm_lines, 1, -1 do
+      local entry = storage.comm_lines[i]
+      if not entry or entry.from_agent_id == agent_id or entry.to_agent_id == agent_id then
+        if entry then
+          destroy_render_obj(entry.render_obj)
+        end
+        table.remove(storage.comm_lines, i)
+      end
+    end
+  end
+end
+
+function M.clear_comms_overlays()
+  if type(storage.speech_bubbles) == "table" then
+    for _, bubble in pairs(storage.speech_bubbles) do
+      if bubble then
+        destroy_render_obj(bubble.render_obj)
+      end
+    end
+  end
+  storage.speech_bubbles = {}
+
+  if type(storage.comm_lines) == "table" then
+    for _, entry in ipairs(storage.comm_lines) do
+      if entry then
+        destroy_render_obj(entry.render_obj)
+      end
+    end
+  end
+  storage.comm_lines = {}
+end
+
+function M.show_speech_bubble(agent, text, kind)
+  if not agent or not agent.entity or not agent.entity.valid then
+    return nil
+  end
+  storage.speech_bubbles = storage.speech_bubbles or {}
+  local prev = storage.speech_bubbles[agent.agent_id]
+  if prev then
+    destroy_render_obj(prev.render_obj)
+    storage.speech_bubbles[agent.agent_id] = nil
+  end
+
+  if storage.overlay_enabled ~= true then
+    return nil
+  end
+
+  local sanitized = M.sanitize_speech(text)
+  if sanitized == "" then
+    return nil
+  end
+
+  local entity = agent.entity
+  local obj = rendering.draw_text({
+    text = sanitized,
+    surface = entity.surface,
+    target = { entity = entity, offset = { 0, -2.95 } },
+    color = M.hex_to_color(agent.color),
+    scale = 0.85,
+    alignment = "center",
+    scale_with_zoom = false,
+    visible = true,
+  })
+  storage.speech_bubbles[agent.agent_id] = {
+    render_obj = obj,
+    expires_tick = game.tick + SPEECH_BUBBLE_TTL_TICKS,
+    text = sanitized,
+    kind = kind or "broadcast",
+  }
+  return obj
+end
+
+function M.show_comm_line(from_agent, to_agent)
+  if not from_agent or not to_agent then
+    return nil
+  end
+  local from_ent = from_agent.entity
+  local to_ent = to_agent.entity
+  if not from_ent or not from_ent.valid or not to_ent or not to_ent.valid then
+    return nil
+  end
+  if from_ent.surface ~= to_ent.surface then
+    return nil
+  end
+  if storage.overlay_enabled ~= true then
+    return nil
+  end
+
+  storage.comm_lines = storage.comm_lines or {}
+  while #storage.comm_lines >= COMM_LINE_MAX_ACTIVE do
+    local oldest = table.remove(storage.comm_lines, 1)
+    if oldest then
+      destroy_render_obj(oldest.render_obj)
+    end
+  end
+
+  local line_obj = rendering.draw_line({
+    color = M.hex_to_color(from_agent.color),
+    width = 2.5,
+    from = { entity = from_ent, offset = { 0, -0.5 } },
+    to = { entity = to_ent, offset = { 0, -0.5 } },
+    surface = from_ent.surface,
+    visible = true,
+  })
+  storage.comm_lines[#storage.comm_lines + 1] = {
+    render_obj = line_obj,
+    from_agent_id = from_agent.agent_id,
+    to_agent_id = to_agent.agent_id,
+    expires_tick = game.tick + COMM_LINE_TTL_TICKS,
+  }
+  return line_obj
+end
+
+function M.cleanup_expired_comms(tick)
+  if storage.overlay_enabled ~= true then
+    if
+      (type(storage.speech_bubbles) == "table" and next(storage.speech_bubbles) ~= nil)
+      or (type(storage.comm_lines) == "table" and #storage.comm_lines > 0)
+    then
+      M.clear_comms_overlays()
+    end
+    return
+  end
+
+  local current_tick = tick or game.tick
+  if type(storage.speech_bubbles) == "table" then
+    local expired_ids = {}
+    for agent_id, bubble in pairs(storage.speech_bubbles) do
+      local agent = storage.agents and storage.agents[agent_id]
+      local agent_ok = agent ~= nil and agent.entity ~= nil and agent.entity.valid == true
+      local obj_ok = bubble ~= nil and bubble.render_obj ~= nil and bubble.render_obj.valid == true
+      if (not agent_ok) or (not obj_ok) or current_tick >= (bubble.expires_tick or 0) then
+        expired_ids[#expired_ids + 1] = agent_id
+      end
+    end
+    for _, agent_id in ipairs(expired_ids) do
+      local bubble = storage.speech_bubbles[agent_id]
+      if bubble then
+        destroy_render_obj(bubble.render_obj)
+      end
+      storage.speech_bubbles[agent_id] = nil
+    end
+  end
+
+  if type(storage.comm_lines) == "table" then
+    for i = #storage.comm_lines, 1, -1 do
+      local entry = storage.comm_lines[i]
+      local from_agent = entry and storage.agents and storage.agents[entry.from_agent_id]
+      local to_agent = entry and storage.agents and storage.agents[entry.to_agent_id]
+      local from_ok = from_agent ~= nil and from_agent.entity ~= nil and from_agent.entity.valid == true
+      local to_ok = to_agent ~= nil and to_agent.entity ~= nil and to_agent.entity.valid == true
+      local obj_ok = entry ~= nil and entry.render_obj ~= nil and entry.render_obj.valid == true
+      if (not from_ok) or (not to_ok) or (not obj_ok) or current_tick >= (entry.expires_tick or 0) then
+        if entry then
+          destroy_render_obj(entry.render_obj)
+        end
+        table.remove(storage.comm_lines, i)
+      end
+    end
+  end
 end
 
 local function compute_stagger_slots()
@@ -544,11 +733,25 @@ function M.check_all_overlays()
       },
     }
   end
+  local bubble_count = 0
+  for _, bubble in pairs(storage.speech_bubbles or {}) do
+    if bubble and bubble.render_obj and bubble.render_obj.valid then
+      bubble_count = bubble_count + 1
+    end
+  end
+  local comm_line_count = 0
+  for _, line in ipairs(storage.comm_lines or {}) do
+    if line and line.render_obj and line.render_obj.valid then
+      comm_line_count = comm_line_count + 1
+    end
+  end
   return {
     overlay_enabled = storage.overlay_enabled == true,
     all_valid = all_valid,
     agent_count = #report,
     zone_overlay_count = #(storage.zone_overlays or {}),
+    active_speech_bubbles = bubble_count,
+    active_comm_lines = comm_line_count,
     agents = report,
   }
 end
@@ -802,6 +1005,7 @@ function M.on_agent_removed(agent_id, reason, skip_gui_refresh)
   if agent then
     M.destroy_agent_overlay(agent)
   end
+  M.clear_agent_comms(agent_id)
 
   local label_reason = tostring(reason or "offline")
   for _, player in pairs(game.connected_players) do
@@ -850,6 +1054,9 @@ function M.handle_gui_click(event)
 
   if name == "agent_bridge_overlay_toggle" then
     storage.overlay_enabled = not (storage.overlay_enabled == true)
+    if not storage.overlay_enabled then
+      M.clear_comms_overlays()
+    end
     M.sync_all_overlays()
     M.redraw_zone_overlays()
     M.refresh_all_guis()

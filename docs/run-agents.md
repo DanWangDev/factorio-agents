@@ -57,10 +57,10 @@ When ready, the terminal prints every endpoint:
 
 Open [http://127.0.0.1:5173](http://127.0.0.1:5173) in your browser:
 
-- **Top Command Bar:** `LIVE` / `REPLAY` mode switcher, 4-state connection badge, live Tick / UPS / Research readout, `Pause All`, and the world-space `Overlay` toggle.
-- **2D Factory Map:** Y-down chunk grid (`32x32`), wheel-zoom-to-cursor, drag-pan, 60-step agent trails, parent-to-subagent delegation lines, landmarks, and colored **zone reservation rectangles**.
-- **Analytics Dock:** Switch between **Telemetry** (Top-5 items/min production/consumption + electric grid load), **Agent Comparison** (per-agent `mined`, `crafted`, `placed`, server-attributed `owned_entities`, error rate, active zones, and Coordinator → Sub-Agent team rollups), and **Milestone DAG** (live and replayable DAG version, Coordinator LLM call count, milestone status pills, clickable agent assignments, invariant readouts, and recent patch history).
-- **Agent Roster:** Expandable Agent → Sub-Agent cards with per-agent `Pause` / `Resume`, inventory, recent events, and operator directives (`Send` or `Send & Pause`).
+- **Top Command Bar:** `LIVE` / `REPLAY` mode switcher, 4-state connection badge, live Tick / UPS / Research readout, **Mission Pill & Swarm Command Popover** (live goal editor, preset chips, Gemini/Heuristic toggle, `Freeze LLM → Heuristic Fallback`, `Force Replan`, `Save Checkpoint`, and sandboxed Crisis Drills), `Pause All`, world-space `Overlay` toggle, and `?` Keyboard Shortcuts modal.
+- **2D Factory Map:** Y-down chunk grid (`32x32`), wheel-zoom-to-cursor, drag-pan, 60-step agent trails, parent-to-subagent delegation lines, 3-second inter-bot **comm-line flashes + mini bubbles**, landmarks, colored **zone reservation rectangles**, and **Right-click / `Shift+Click` tile direct controls** (move selected bot, send tile directive, reserve 16×16 zone, copy coords).
+- **Analytics Dock:** Switch (`1`–`4`) between **Telemetry** (Top-5 items/min production/consumption + electric grid load), **Agent Comparison** (per-agent `mined`, `crafted`, `placed`, server-attributed `owned_entities`, error rate, active zones, and Coordinator → Sub-Agent team rollups), **Milestone DAG** (inline Mission Command Bar, DAG version, milestone status pills, clickable agent assignments, invariant readouts, and recent patch history), and **Live Logs** (agent/kind/severity/`/` search filters with `telemetry` off by default, smart auto-scroll pause, Replay `Jump #seq`, and a dedicated **LLM Decision Inspector** + rolling LLM Summary bar).
+- **Agent Roster:** `+ Spawn` inline bot spawner, expandable Agent → Sub-Agent cards with task progress/ETA, 20 s `STUCK` badge, inventory slot load bar, `Center Map`, `Cancel Task`, 2-click `Despawn`, per-agent `Pause` / `Resume`, Quick Directive chips, and operator directives (`Send` or `Send & Pause`). All mutating controls lock automatically in Replay and Offline modes.
 
 ### Desktop Factorio 2.1.28 LAN Spectator (Optional)
 
@@ -92,7 +92,7 @@ python examples/hello_bot.py
 
 ## Step 5: Connect an LLM client via MCP
 
-`factorio-mcp` wraps the FastAPI broker over HTTP (never opening a competing RCON socket) and exposes all 23 `ACTION_REGISTRY` actions, `reserve_zone` / `list_reservations` / `release_reservation`, directives, and the `factorio://guide` resource.
+`factorio-mcp` wraps the FastAPI broker over HTTP (never opening a competing RCON socket) and exposes all 25 `ACTION_REGISTRY` actions (including `say`, `message_agent`, `add_chart_tag`, `scan_water_edges`), `reserve_zone` / `list_reservations` / `release_reservation`, directives, and the `factorio://guide` resource.
 
 Copy-paste the snippet for **Claude Desktop**, **Cursor**, **Gemini CLI**, or **Streamable HTTP** from [docs/mcp-usage.md](mcp-usage.md). For example, in Claude Desktop (`claude_desktop_config.json`):
 
