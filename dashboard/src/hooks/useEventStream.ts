@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  fetchDagSnapshot,
   fetchHealth,
   fetchRunEvents,
   fetchRunIndex,
@@ -17,12 +18,16 @@ import {
   canMutateLiveServer,
   computeBackoffMs,
   deriveConnectionHealth,
+  extractLatestDagSnapshot,
   mergeEventsBySeq,
   mergeLiveEvents,
+  normalizeDagSnapshot,
   reconstructStateAtIndex,
+  resolveEffectiveDagSnapshot,
 } from "../lib/replay";
 import type {
   ConnectionHealthInfo,
+  DagSnapshot,
   DashboardMode,
   EventEnvelope,
   HealthStatus,
@@ -51,6 +56,7 @@ export function useEventStream() {
 
   // Live state (completely isolated from replay state)
   const [liveEvents, setLiveEvents] = useState<EventEnvelope[]>([]);
+  const [liveDagSnapshot, setLiveDagSnapshot] = useState<DagSnapshot | null>(null);
   const liveRunIdRef = useRef<string>("");
   const lastLiveSeqRef = useRef<number>(0);
 
@@ -80,6 +86,23 @@ export function useEventStream() {
     }
   }, []);
 
+  const hydrateLiveDag = useCallback(async () => {
+    if (modeRef.current !== "live") {
+      return;
+    }
+    try {
+      const dag = await fetchDagSnapshot();
+      if (modeRef.current !== "live") {
+        return;
+      }
+      if (dag) {
+        setLiveDagSnapshot(dag);
+      }
+    } catch {
+      // Best-effort hydration; WS dag_update events also keep liveDagSnapshot current
+    }
+  }, []);
+
   const catchUpLiveRun = useCallback(async (runId: string) => {
     if (!runId || modeRef.current !== "live") {
       return;
@@ -88,6 +111,7 @@ export function useEventStream() {
       let cursor = lastLiveSeqRef.current;
       let hasMore = true;
       let sawTelemetry = false;
+      let latestDag: DagSnapshot | null = null;
       let collected: EventEnvelope[] = [];
 
       while (hasMore && liveRunIdRef.current === runId && modeRef.current === "live") {
@@ -100,6 +124,10 @@ export function useEventStream() {
           return;
         }
         if (page.events.length > 0) {
+          const pageDag = extractLatestDagSnapshot(page.events);
+          if (pageDag) {
+            latestDag = pageDag;
+          }
           collected = mergeLiveEvents(collected, page.events, LIVE_EVENT_BUFFER_CAP);
           if (page.events.some((ev) => ev.kind === "telemetry")) {
             sawTelemetry = true;
@@ -111,11 +139,16 @@ export function useEventStream() {
         }
       }
 
-      if (collected.length > 0 && liveRunIdRef.current === runId && modeRef.current === "live") {
-        lastLiveSeqRef.current = Math.max(lastLiveSeqRef.current, cursor);
-        setLiveEvents((prev) => mergeLiveEvents(prev, collected, LIVE_EVENT_BUFFER_CAP));
-        if (sawTelemetry) {
-          setLastTelemetryAtMs(Date.now());
+      if (liveRunIdRef.current === runId && modeRef.current === "live") {
+        if (latestDag) {
+          setLiveDagSnapshot(latestDag);
+        }
+        if (collected.length > 0) {
+          lastLiveSeqRef.current = Math.max(lastLiveSeqRef.current, cursor);
+          setLiveEvents((prev) => mergeLiveEvents(prev, collected, LIVE_EVENT_BUFFER_CAP));
+          if (sawTelemetry) {
+            setLastTelemetryAtMs(Date.now());
+          }
         }
       }
     } catch {
@@ -135,8 +168,10 @@ export function useEventStream() {
           liveRunIdRef.current = nextHealth.run_id;
           lastLiveSeqRef.current = 0;
           setLiveEvents([]);
+          setLiveDagSnapshot(null);
           if (modeRef.current === "live") {
             await catchUpLiveRun(nextHealth.run_id);
+            await hydrateLiveDag();
           }
         }
         if (nextHealth.rcon_ok && lastLiveSeqRef.current === 0 && modeRef.current === "live") {
@@ -177,7 +212,7 @@ export function useEventStream() {
       window.clearInterval(healthTimer);
       window.clearInterval(clockTimer);
     };
-  }, [catchUpLiveRun, refreshRuns]);
+  }, [catchUpLiveRun, hydrateLiveDag, refreshRuns]);
 
   // Live WebSocket stream with exponential backoff reconnect + after_seq catch-up
   useEffect(() => {
@@ -200,8 +235,11 @@ export function useEventStream() {
         attempt = 0;
         setReconnectAttempt(0);
         setWsConnected(true);
-        if (liveRunIdRef.current) {
-          void catchUpLiveRun(liveRunIdRef.current);
+        if (modeRef.current === "live") {
+          if (liveRunIdRef.current) {
+            void catchUpLiveRun(liveRunIdRef.current);
+          }
+          void hydrateLiveDag();
         }
       };
 
@@ -216,9 +254,16 @@ export function useEventStream() {
             // Run rotated on broker reset
             lastLiveSeqRef.current = ev.seq;
             setLiveEvents([ev]);
+            setLiveDagSnapshot(ev.kind === "dag_update" ? normalizeDagSnapshot(ev.payload) : null);
           } else {
             lastLiveSeqRef.current = Math.max(lastLiveSeqRef.current, ev.seq);
             setLiveEvents((prev) => mergeLiveEvents(prev, [ev], LIVE_EVENT_BUFFER_CAP));
+            if (ev.kind === "dag_update") {
+              const nextDag = normalizeDagSnapshot(ev.payload);
+              if (nextDag) {
+                setLiveDagSnapshot(nextDag);
+              }
+            }
           }
           if (ev.kind === "telemetry") {
             setLastTelemetryAtMs(Date.now());
@@ -257,7 +302,7 @@ export function useEventStream() {
         ws.close();
       }
     };
-  }, [catchUpLiveRun, wsGeneration]);
+  }, [catchUpLiveRun, hydrateLiveDag, wsGeneration]);
 
   const retryConnection = useCallback(() => {
     setReconnectAttempt(0);
@@ -340,7 +385,8 @@ export function useEventStream() {
     if (liveRunIdRef.current) {
       void catchUpLiveRun(liveRunIdRef.current);
     }
-  }, [catchUpLiveRun]);
+    void hydrateLiveDag();
+  }, [catchUpLiveRun, hydrateLiveDag]);
 
   const handleChangeStride = useCallback(
     (nextStride: number) => {
@@ -360,10 +406,18 @@ export function useEventStream() {
   const activeCursorIndex =
     mode === "live" ? activeTimeline.events.length - 1 : replayCursorIndex;
 
-  const activeState = useMemo(
-    () => reconstructStateAtIndex(activeTimeline, activeCursorIndex),
-    [activeTimeline, activeCursorIndex],
-  );
+  const activeState = useMemo(() => {
+    const reconstructed = reconstructStateAtIndex(activeTimeline, activeCursorIndex);
+    const effectiveDagSnapshot = resolveEffectiveDagSnapshot(
+      mode,
+      reconstructed.dagSnapshot,
+      liveDagSnapshot,
+    );
+    if (effectiveDagSnapshot === reconstructed.dagSnapshot) {
+      return reconstructed;
+    }
+    return { ...reconstructed, dagSnapshot: effectiveDagSnapshot };
+  }, [activeTimeline, activeCursorIndex, mode, liveDagSnapshot]);
 
   // Replay playback timer
   useEffect(() => {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import pathlib
@@ -11,6 +12,7 @@ from typing import Any
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from factorio_bridge import (
     DagPatch,
@@ -634,6 +636,11 @@ async def test_rest_and_sdk_dag_roundtrip_emits_dag_update(tmp_path: pathlib.Pat
     page = run_logger.get_run_events("dag-test-run", after_seq=0, limit=50)
     assert any(ev.kind == "dag_update" and ev.payload["dag_version"] == 3 for ev in page.events)
 
+    # Verify RunLogger.get_run_index summarizes dag_update markers as "DAG v<version>"
+    run_index = run_logger.get_run_index("dag-test-run")
+    dag_markers = [m for m in run_index.markers if m.kind == "dag_update"]
+    assert [m.summary for m in dag_markers] == ["DAG v2", "DAG v3"]
+
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -779,3 +786,502 @@ async def test_mocked_gemini_coordinator_and_worker_loop() -> None:
     assert len(worker.history) <= 6
     assert max(observed_windows) <= 7
     assert worker.escalations == []
+
+
+@pytest.mark.unit
+def test_patch_sanitizes_forged_done_and_running_states() -> None:
+    """Coordinator patches cannot forge DONE/RUNNING status or bypass done_rule / PROTECTED_STATES."""
+    clock = _ManualClock(300.0)
+    reconciler = MilestoneDagReconciler(
+        [
+            MilestoneNode(
+                id="M0_dep",
+                status="DEGRADED",
+                done_rule=DoneRule(kind="item_produced_total", item="coal", min_value=500),
+            ),
+            MilestoneNode(
+                id="M1_blocked",
+                status="BLOCKED",
+                depends_on=["M0_dep"],
+                blocked_by=["M0_dep"],
+                degraded_reason="old reason",
+                assigned_agent_id="worker-1",
+                done_rule=DoneRule(kind="item_produced_total", item="iron-plate", min_value=500),
+            ),
+        ],
+        dag_version=1,
+        clock=clock,
+    )
+
+    # 1. add_node proposing status="DONE" with forged metadata is sanitized to PENDING
+    reconciler.apply_patch(
+        DagPatch(
+            base_dag_version=1,
+            scope="forge-test",
+            critical_override=True,
+            ops=[
+                DagPatchOp(
+                    op="add_node",
+                    node=MilestoneNode(
+                        id="M_forged_done",
+                        status="DONE",
+                        assigned_agent_id="iron-1",
+                        degraded_reason="forged",
+                        blocked_by=["M1_blocked"],
+                        invariant_summary="forged summary",
+                        done_rule=DoneRule(kind="item_produced_total", item="iron-plate", min_value=999),
+                    ),
+                ),
+            ],
+        )
+    )
+    forged_done = reconciler.get_node("M_forged_done")
+    assert forged_done is not None
+    assert forged_done.status == "PENDING"
+    assert forged_done.assigned_agent_id is None
+    assert forged_done.degraded_reason is None
+    assert forged_done.blocked_by == []
+    assert forged_done.invariant_summary == ""
+
+    # Reconciling with 0 iron plates transitions it to READY (never DONE!)
+    reconciler.reconcile(_make_telemetry(tick=100, produced_total={"iron-plate": 0}))
+    assert reconciler.get_node("M_forged_done").status == "READY"
+
+    # 2. replace_blocked_node proposing status="RUNNING" or "DONE" is also sanitized to PENDING
+    reconciler.apply_patch(
+        DagPatch(
+            base_dag_version=2,
+            scope="forge-test",
+            critical_override=True,
+            ops=[
+                DagPatchOp(
+                    op="replace_blocked_node",
+                    node_id="M1_blocked",
+                    node=MilestoneNode(
+                        id="M1_replaced",
+                        status="RUNNING",
+                        assigned_agent_id="iron-1",
+                        degraded_reason="still degraded",
+                        blocked_by=["M_forged_done"],
+                        done_rule=DoneRule(kind="item_produced_total", item="copper-plate", min_value=500),
+                    ),
+                ),
+            ],
+        )
+    )
+    replaced = reconciler.get_node("M1_replaced")
+    assert replaced is not None
+    assert replaced.status == "PENDING"
+    assert replaced.assigned_agent_id is None
+    assert replaced.degraded_reason is None
+    assert replaced.blocked_by == []
+
+    # Because it was NOT locked into PROTECTED_STATES, another patch can still update it!
+    reconciler.apply_patch(
+        DagPatch(
+            base_dag_version=3,
+            scope="forge-test",
+            critical_override=True,
+            ops=[DagPatchOp(op="reprioritize", node_id="M1_replaced", priority=99)],
+        )
+    )
+    assert reconciler.get_node("M1_replaced").priority == 99
+
+
+@pytest.mark.unit
+def test_degraded_node_releases_pinned_worker_when_recovery_dependency_patched() -> None:
+    """Assigning an agent to DEGRADED M1 then patching M1 <- M1a releases the worker for M1a (no deadlock)."""
+    clock = _ManualClock(400.0)
+    reconciler = MilestoneDagReconciler(
+        [
+            MilestoneNode(
+                id="M1",
+                role="smelter",
+                zone="iron-patch",
+                status="DEGRADED",
+                degraded_reason="ENTITY_LOST (stone-furnace)",
+                done_rule=DoneRule(kind="owned_entities", agent_id="iron-1", min_value=2),
+                invariant_rule=InvariantRule(
+                    kind="owned_entities",
+                    agent_id="iron-1",
+                    min_value=2,
+                    degrade_after_s=0.0,
+                ),
+            )
+        ],
+        dag_version=1,
+        clock=clock,
+    )
+    agents = [AgentSummary(id="iron-1", role="smelter", owned_entities=1)]
+    tel = _make_telemetry(tick=100, agents=agents)
+
+    # 1. Worker gets assigned to DEGRADED M1 before Coordinator patch arrives
+    bids_before = reconciler.assign_workers(agents)
+    assert len(bids_before) == 1
+    assert bids_before[0].node_id == "M1"
+    assert reconciler.get_node("M1").assigned_agent_id == "iron-1"
+
+    # 2. Coordinator patches M1a and adds dependency M1 <- M1a
+    reconciler.apply_patch(
+        DagPatch(
+            base_dag_version=1,
+            scope="recovery",
+            critical_override=True,
+            ops=[
+                DagPatchOp(
+                    op="add_node",
+                    node=MilestoneNode(
+                        id="M1a",
+                        role="smelter",
+                        zone="iron-patch",
+                        priority=95,
+                        done_rule=DoneRule(kind="owned_entities", agent_id="iron-1", min_value=2),
+                    ),
+                ),
+                DagPatchOp(op="add_dependency", node_id="M1", depends_on_id="M1a"),
+            ],
+        )
+    )
+    # apply_patch releases pinned worker immediately
+    assert reconciler.get_node("M1").assigned_agent_id is None
+
+    # Also verify reconcile() clears pinned worker if somehow still assigned on DEGRADED with incomplete dep
+    reconciler.get_node("M1").assigned_agent_id = "iron-1"
+    reconciler.reconcile(tel)
+    assert reconciler.get_node("M1").status == "DEGRADED"
+    assert reconciler.get_node("M1").assigned_agent_id is None
+    assert reconciler.get_node("M1a").status == "READY"
+
+    # 3. assign_workers() immediately assigns iron-1 to M1a (zero deadlock!)
+    bids_after = reconciler.assign_workers(agents)
+    assert len(bids_after) == 1
+    assert bids_after[0].node_id == "M1a"
+    assert bids_after[0].agent_id == "iron-1"
+    assert reconciler.get_node("M1a").status == "RUNNING"
+
+
+@pytest.mark.unit
+def test_worst_case_escalation_digest_strictly_under_1536_bytes_and_snapshot_bounds() -> None:
+    """Worst-case 64-char IDs/reasons/alerts stay strictly < 1536 bytes; DagSnapshot enforces Pydantic bounds."""
+    clock = _ManualClock(600.0)
+    nodes: list[MilestoneNode] = []
+    for i in range(12):
+        nid = f"M{i:02d}_" + ("x" * 60)  # 64 chars
+        nodes.append(
+            MilestoneNode(
+                id=nid,
+                title="T" * 100,
+                role="smelter",
+                zone="zone_" + ("z" * 59),
+                status="DEGRADED" if i < 6 else ("BLOCKED" if i < 9 else "DONE"),
+                degraded_reason="R" * 120 if i < 6 else None,
+            )
+        )
+    reconciler = MilestoneDagReconciler(nodes, goal="G" * 200, dag_version=99, clock=clock)
+    agents = [
+        AgentSummary(id=f"agent_{i}_" + ("a" * 30), role="smelter", owned_entities=i)
+        for i in range(8)
+    ]
+    tel = _make_telemetry(
+        tick=999_999,
+        produced_total={f"very-long-item-name-{i}": 100000 + i for i in range(10)},
+        agents=agents,
+    )
+    alerts = [
+        {
+            "incident_type": "SECTOR_ATTACKED",
+            "zone": "zone_" + ("q" * 59),
+            "entity_name": "stone-furnace-" + ("e" * 50),
+        }
+        for _ in range(6)
+    ]
+    packet = reconciler.build_escalation_if_needed(
+        tel,
+        active_alerts=alerts,
+        worker_escalations=["W" * 200, "E" * 200],
+    )
+    assert packet is not None
+    raw_bytes = len(json.dumps(packet.model_dump(), separators=(",", ":")).encode("utf-8"))
+    assert packet.digest_bytes == raw_bytes
+    assert packet.digest_bytes < 1536
+
+    # DagSnapshot Pydantic bounds checks
+    with pytest.raises(ValidationError):
+        DagSnapshot(dag_version=-1)
+    with pytest.raises(ValidationError):
+        DagSnapshot(tick=-5)
+    with pytest.raises(ValidationError):
+        DagSnapshot(coordinator_llm_calls=-1)
+    with pytest.raises(ValidationError):
+        DagSnapshot(goal="x" * 501)
+    with pytest.raises(ValidationError):
+        DagSnapshot(nodes=[MilestoneNode(id=f"N{i}") for i in range(257)])
+    with pytest.raises(ValidationError):
+        DagSnapshot(
+            patch_history=[
+                {
+                    "dag_version": i + 1,
+                    "base_dag_version": i,
+                    "scope": "s",
+                    "reason": "r",
+                    "author": "a",
+                    "op_count": 1,
+                    "summary": "sum",
+                    "applied_ts_ms": 1,
+                }
+                for i in range(51)
+            ]
+        )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_gemini_worker_schema_casing_error_handling_and_advisory_guard() -> None:
+    """Verify lowercase JSON Schema 2020-12 types, missing directive_id guard, LLM error backoff, and advisory tool filter."""
+    mod = _load_gemini_swarm_module()
+
+    # 1. All WORKER_TOOL_SCHEMAS types are lowercase JSON Schema 2020-12 types
+    valid_types = {"object", "number", "string", "integer", "boolean", "array"}
+
+    def _assert_lowercase_types(schema_obj: Any) -> None:
+        if isinstance(schema_obj, dict):
+            if "type" in schema_obj:
+                assert schema_obj["type"] in valid_types, f"Non-lowercase schema type: {schema_obj['type']!r}"
+            for v in schema_obj.values():
+                _assert_lowercase_types(v)
+        elif isinstance(schema_obj, list):
+            for item in schema_obj:
+                _assert_lowercase_types(item)
+
+    for tool_schema in mod.WORKER_TOOL_SCHEMAS:
+        _assert_lowercase_types(tool_schema["parameters"])
+
+    class _MinimalClient:
+        def __init__(self) -> None:
+            self.actions: list[tuple[str, dict[str, Any]]] = []
+            self.thoughts: list[str] = []
+
+        async def get_state(self, _agent_id: str) -> dict[str, Any]:
+            return {"position": {"x": 0.0, "y": 0.0}, "inventory": {"stone-furnace": 1}, "paused": False}
+
+        async def set_thought(self, _agent_id: str, thought: str) -> dict[str, Any]:
+            self.thoughts.append(thought)
+            return {"thought": thought}
+
+        async def call_action(self, _agent_id: str, action: str, params: dict[str, Any]) -> dict[str, Any]:
+            self.actions.append((action, params))
+            return {"ok": True, "data": {"status": "completed"}}
+
+    client = _MinimalClient()
+    milestone = MilestoneNode(id="M1_iron_smelt", title="Iron", role="smelter", zone="iron-patch")
+
+    # 2. Missing directive_id returns structured INVALID_ARGS instead of raising KeyError
+    async def _missing_dir_step(_sys: str, _win: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"tool": "acknowledge_directive", "args": {"status": "acknowledged"}}
+
+    worker_dir = mod.GeminiWorkerAgent("iron-1", "smelter", client, error_backoff_s=0.0, step_fn=_missing_dir_step)
+    res_dir = await worker_dir.execute_turn(milestone)
+    assert res_dir["ok"] is False
+    assert res_dir["code"] == "INVALID_ARGS"
+
+    # 3. Non-fatal LLM/API exception returns structured LLM_ERROR with backoff instead of crashing
+    async def _failing_llm_step(_sys: str, _win: list[dict[str, Any]]) -> dict[str, Any]:
+        raise RuntimeError("Transient Gemini 503 error")
+
+    worker_err = mod.GeminiWorkerAgent("iron-1", "smelter", client, error_backoff_s=0.01, step_fn=_failing_llm_step)
+    res_err = await worker_err.execute_turn(milestone)
+    assert res_err["ok"] is False
+    assert res_err["code"] == "LLM_ERROR"
+    assert res_err["backoff_s"] >= 0.01
+
+    # 4. Advisory tool filter prevents wasting starter stone-furnace/burner-mining-drill before smelter setup
+    async def _place_step(_sys: str, _win: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "tool": "place_entity",
+            "args": {"name": "stone-furnace", "x": 1.0, "y": 1.0, "thought": "Placing early"},
+        }
+
+    worker_adv = mod.GeminiWorkerAgent("iron-1", "smelter", client, error_backoff_s=0.0, step_fn=_place_step)
+    res_adv = await worker_adv.execute_turn(milestone, allowed_tools=mod.ADVISORY_WORKER_TOOLS)
+    assert res_adv["ok"] is True
+    assert res_adv["blocked_tool"] == "place_entity"
+    assert client.actions == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_coordinator_llm_error_backoff_and_rebuild_site_fallback() -> None:
+    """Coordinator LLM failures fall back to heuristic or respect >= 5s backoff; _rebuild_iron_furnace uses iron_agent_id."""
+    mod = _load_gemini_swarm_module()
+    clock = _ManualClock(1000.0)
+    runner = mod.GeminiSwarmRunner(mode="heuristic", clock=clock)
+
+    # Force M1_iron_smelt into DEGRADED without heuristic-recoverable nodes by using an escalation on custom node
+    calls = {"n": 0}
+
+    class _FailingCoord:
+        async def propose_patch(self, _packet: Any, _reconciler: Any) -> Any:
+            calls["n"] += 1
+            raise RuntimeError("Gemini quota exhausted")
+
+    runner._coord_llm = _FailingCoord()
+    runner.reconciler = MilestoneDagReconciler(
+        [MilestoneNode(id="M_custom", status="READY")],
+        dag_version=1,
+        clock=clock,
+    )
+
+    class _StubClient:
+        def __init__(self) -> None:
+            self.published: list[Any] = []
+            self.placed: list[tuple[str, float, float]] = []
+
+        async def get_telemetry(self, *, fresh: bool = True) -> dict[str, Any]:
+            return _make_telemetry(tick=200, agents=[AgentSummary(id="copper-1", role="smelter")]).model_dump()
+
+        async def publish_dag_snapshot(self, snap: Any) -> dict[str, Any]:
+            self.published.append(snap)
+            return snap.model_dump()
+
+        async def get_state(self, _agent_id: str) -> dict[str, Any]:
+            return {"paused": False, "inventory": {"stone-furnace": 1}, "pending_directives": []}
+
+        def agent(self, agent_id: str) -> Any:
+            parent = self
+
+            class _Bot:
+                async def move_to(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+                    return {"ok": True}
+
+                async def place_entity(self, name: str, x: float, y: float, **_kw: Any) -> dict[str, Any]:
+                    parent.placed.append((f"{agent_id}:{name}", x, y))
+                    return {"data": {"unit_number": 77}}
+
+                async def insert_items(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+                    return {"ok": True}
+
+                async def say(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+                    return {"ok": True}
+
+            return _Bot()
+
+    stub = _StubClient()
+
+    # 1. Trigger worker_escalation repeatedly within 5 seconds -> Coordinator LLM called only ONCE!
+    runner.state.worker_escalations.append("worker stuck")
+    await runner._reconcile_and_escalate(stub, fresh=True)
+    assert calls["n"] == 1
+
+    clock.advance(2.0)
+    runner.state.worker_escalations.append("worker stuck")
+    await runner._reconcile_and_escalate(stub, fresh=True)
+    assert calls["n"] == 1  # Throttled!
+
+    clock.advance(3.5)
+    runner.state.worker_escalations.append("worker stuck")
+    await runner._reconcile_and_escalate(stub, fresh=True)
+    assert calls["n"] == 2  # Retried after >= 5.0s backoff!
+
+    # 2. _rebuild_iron_furnace works even when another agent (copper-1) wins the cost-bid
+    runner.state.iron_agent_id = "iron-1"
+    runner.state.sites["iron-1"] = {"furnace_pos": (12.0, -4.0), "furnace_unit": 10}
+    await runner._rebuild_iron_furnace(stub, "copper-1")
+    assert stub.placed == [("copper-1:stone-furnace", 12.0, -4.0)]
+    assert runner.state.sites["iron-1"]["furnace_unit"] == 77
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_swarm_runner_cleans_up_on_cancel_and_surfaces_worker_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SwarmRunner.run() cleans up spawned agents/reservations on CancelledError and surfaces worker crashes immediately."""
+    mod = _load_gemini_swarm_module()
+
+    class _FakeClient:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            self.spawned: set[str] = set()
+            self.reservations: list[dict[str, Any]] = [
+                {"reservation_id": "res-1", "agent_id": "iron-1"}
+            ]
+            self.removed: list[str] = []
+            self.released: list[str] = []
+
+        async def __aenter__(self) -> _FakeClient:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+        async def get_health(self) -> dict[str, Any]:
+            return {"run_id": "test-run"}
+
+        async def list_reservations(self) -> list[dict[str, Any]]:
+            return list(self.reservations)
+
+        async def release_reservation(self, rid: str) -> dict[str, Any]:
+            self.released.append(rid)
+            self.reservations = [r for r in self.reservations if r["reservation_id"] != rid]
+            return {"ok": True}
+
+        async def list_agents(self) -> list[dict[str, Any]]:
+            return [{"id": aid} for aid in sorted(self.spawned)]
+
+        async def spawn_agent(self, agent_id: str, **_kw: Any) -> dict[str, Any]:
+            self.spawned.add(agent_id)
+            return {"id": agent_id}
+
+        async def remove_agent(self, agent_id: str) -> dict[str, Any]:
+            self.removed.append(agent_id)
+            self.spawned.discard(agent_id)
+            return {"ok": True}
+
+        async def say(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def get_telemetry(self, *, fresh: bool = True) -> dict[str, Any]:
+            return _make_telemetry(tick=100).model_dump()
+
+        async def publish_dag_snapshot(self, snap: Any) -> dict[str, Any]:
+            return snap.model_dump()
+
+        async def stream_events(self) -> Any:
+            while True:
+                await asyncio.sleep(10.0)
+                yield {}
+
+    # Case 1: CancelledError (Ctrl+C) runs _cleanup_swarm and removes all spawned agents & reservations
+    client_cancel = _FakeClient()
+    monkeypatch.setattr(mod, "FactorioAgentClient", lambda *_a, **_kw: client_cancel)
+
+    runner1 = mod.GeminiSwarmRunner(mode="heuristic", duration=60.0)
+
+    async def _idle_worker(*_a: Any, **_kw: Any) -> None:
+        await asyncio.sleep(60.0)
+
+    monkeypatch.setattr(runner1, "_worker_loop", _idle_worker)
+
+    run_task = asyncio.create_task(runner1.run())
+    await asyncio.sleep(0.05)
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+
+    assert client_cancel.spawned == set()
+    assert set(client_cancel.removed) == set(mod.SWARM_AGENT_IDS)
+    assert "res-1" in client_cancel.released
+
+    # Case 2: Unexpected worker crash surfaces immediately (does not hang for 60s) and still cleans up
+    client_crash = _FakeClient()
+    monkeypatch.setattr(mod, "FactorioAgentClient", lambda *_a, **_kw: client_crash)
+    runner2 = mod.GeminiSwarmRunner(mode="heuristic", duration=60.0)
+
+    async def _crashing_worker(_client: Any, agent_id: str, *_a: Any) -> None:
+        if agent_id == "iron-1":
+            raise ValueError("Simulated unexpected worker bug")
+        await asyncio.sleep(60.0)
+
+    monkeypatch.setattr(runner2, "_worker_loop", _crashing_worker)
+
+    with pytest.raises(RuntimeError, match="worker-iron-1"):
+        await asyncio.wait_for(runner2.run(), timeout=5.0)
+    assert client_crash.spawned == set()
+    assert set(client_crash.removed) == set(mod.SWARM_AGENT_IDS)

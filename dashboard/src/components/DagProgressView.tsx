@@ -12,6 +12,7 @@ const STATUS_ORDER: readonly MilestoneStatus[] = [
   "DEGRADED",
   "BLOCKED",
   "READY",
+  "PENDING",
 ];
 
 function statusClassName(status: MilestoneStatus): string {

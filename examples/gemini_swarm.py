@@ -22,6 +22,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import pathlib
 import re
@@ -54,6 +55,20 @@ from factorio_bridge.models import Position  # noqa: E402
 SWARM_AGENT_IDS = ("coord-1", "iron-1", "copper-1", "scout-1")
 MAX_THOUGHT_LEN = 48
 WORKER_CONTEXT_TURNS = 6
+MIN_ESCALATION_BACKOFF_S = 5.0
+ADVISORY_WORKER_TOOLS: frozenset[str] = frozenset(
+    {
+        "scan_resources",
+        "check_placement",
+        "move_to",
+        "mine_nearest",
+        "wait_ticks",
+        "acknowledge_directive",
+        "say",
+    }
+)
+
+logger = logging.getLogger(__name__)
 
 
 def _clip_thought(text: str) -> str:
@@ -339,12 +354,12 @@ WORKER_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "move_to",
         "description": "Walk agent to target (x, y) coordinates.",
         "parameters": {
-            "type": "OBJECT",
+            "type": "object",
             "properties": {
-                "x": {"type": "NUMBER"},
-                "y": {"type": "NUMBER"},
-                "radius": {"type": "NUMBER"},
-                "thought": {"type": "STRING"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "radius": {"type": "number"},
+                "thought": {"type": "string"},
             },
             "required": ["x", "y"],
         },
@@ -353,11 +368,11 @@ WORKER_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "mine_nearest",
         "description": "Mine nearest resource (coal, iron-ore, copper-ore).",
         "parameters": {
-            "type": "OBJECT",
+            "type": "object",
             "properties": {
-                "resource": {"type": "STRING"},
-                "count": {"type": "INTEGER"},
-                "thought": {"type": "STRING"},
+                "resource": {"type": "string"},
+                "count": {"type": "integer"},
+                "thought": {"type": "string"},
             },
             "required": ["resource"],
         },
@@ -366,13 +381,13 @@ WORKER_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "place_entity",
         "description": "Place a building from inventory (burner-mining-drill, stone-furnace).",
         "parameters": {
-            "type": "OBJECT",
+            "type": "object",
             "properties": {
-                "name": {"type": "STRING"},
-                "x": {"type": "NUMBER"},
-                "y": {"type": "NUMBER"},
-                "direction": {"type": "STRING"},
-                "thought": {"type": "STRING"},
+                "name": {"type": "string"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "direction": {"type": "string"},
+                "thought": {"type": "string"},
             },
             "required": ["name", "x", "y"],
         },
@@ -381,13 +396,13 @@ WORKER_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "insert_items",
         "description": "Insert items (e.g., coal fuel) into a building by unit_number.",
         "parameters": {
-            "type": "OBJECT",
+            "type": "object",
             "properties": {
-                "item": {"type": "STRING"},
-                "count": {"type": "INTEGER"},
-                "unit_number": {"type": "INTEGER"},
-                "inventory": {"type": "STRING"},
-                "thought": {"type": "STRING"},
+                "item": {"type": "string"},
+                "count": {"type": "integer"},
+                "unit_number": {"type": "integer"},
+                "inventory": {"type": "string"},
+                "thought": {"type": "string"},
             },
             "required": ["item", "count", "unit_number"],
         },
@@ -396,11 +411,11 @@ WORKER_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "scan_resources",
         "description": "Scan resource patches around the agent.",
         "parameters": {
-            "type": "OBJECT",
+            "type": "object",
             "properties": {
-                "resource": {"type": "STRING"},
-                "radius": {"type": "NUMBER"},
-                "thought": {"type": "STRING"},
+                "resource": {"type": "string"},
+                "radius": {"type": "number"},
+                "thought": {"type": "string"},
             },
         },
     },
@@ -408,12 +423,12 @@ WORKER_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "check_placement",
         "description": "Check whether an entity can be placed at (x, y).",
         "parameters": {
-            "type": "OBJECT",
+            "type": "object",
             "properties": {
-                "name": {"type": "STRING"},
-                "x": {"type": "NUMBER"},
-                "y": {"type": "NUMBER"},
-                "direction": {"type": "STRING"},
+                "name": {"type": "string"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "direction": {"type": "string"},
             },
             "required": ["name", "x", "y"],
         },
@@ -422,10 +437,10 @@ WORKER_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "wait_ticks",
         "description": "Wait N simulation ticks while machines smelt or craft.",
         "parameters": {
-            "type": "OBJECT",
+            "type": "object",
             "properties": {
-                "ticks": {"type": "INTEGER"},
-                "thought": {"type": "STRING"},
+                "ticks": {"type": "integer"},
+                "thought": {"type": "string"},
             },
         },
     },
@@ -433,11 +448,11 @@ WORKER_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "acknowledge_directive",
         "description": "Acknowledge a queued operator directive from the Dashboard.",
         "parameters": {
-            "type": "OBJECT",
+            "type": "object",
             "properties": {
-                "directive_id": {"type": "STRING"},
-                "status": {"type": "STRING"},
-                "note": {"type": "STRING"},
+                "directive_id": {"type": "string"},
+                "status": {"type": "string"},
+                "note": {"type": "string"},
             },
             "required": ["directive_id"],
         },
@@ -446,10 +461,10 @@ WORKER_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "say",
         "description": "Broadcast a short status message to in-game Factorio chat.",
         "parameters": {
-            "type": "OBJECT",
+            "type": "object",
             "properties": {
-                "message": {"type": "STRING"},
-                "thought": {"type": "STRING"},
+                "message": {"type": "string"},
+                "thought": {"type": "string"},
             },
             "required": ["message"],
         },
@@ -468,6 +483,7 @@ class GeminiWorkerAgent:
         *,
         model: str = "gemini-2.5-flash",
         max_history_turns: int = WORKER_CONTEXT_TURNS,
+        error_backoff_s: float = 1.0,
         api_key: str | None = None,
         step_fn: Callable[[str, list[dict[str, Any]]], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
@@ -476,6 +492,7 @@ class GeminiWorkerAgent:
         self.client = client
         self.model = model
         self.max_history_turns = max_history_turns
+        self.error_backoff_s = max(0.0, float(error_backoff_s))
         self._api_key = api_key or os.environ.get("GEMINI_API_KEY", "").strip()
         self._step_fn = step_fn
         self._client: Any = None
@@ -487,6 +504,12 @@ class GeminiWorkerAgent:
         self.history.append(entry)
         if len(self.history) > self.max_history_turns:
             self.history = self.history[-self.max_history_turns :]
+
+    def _next_backoff_s(self) -> float:
+        if self.error_backoff_s <= 0.0:
+            return 0.0
+        exponent = min(max(0, self.consecutive_errors - 1), 3)
+        return min(5.0, self.error_backoff_s * (2**exponent))
 
     async def _ack_pending_directives(self, state: Mapping[str, Any]) -> list[str]:
         acked: list[str] = []
@@ -514,6 +537,8 @@ class GeminiWorkerAgent:
         self,
         milestone: MilestoneNode,
         state: Mapping[str, Any],
+        *,
+        allowed_tools: frozenset[str] | set[str] | None = None,
     ) -> dict[str, Any]:
         system_prompt = (
             f"You are Factorio worker '{self.agent_id}' (role={self.role}). "
@@ -541,13 +566,18 @@ class GeminiWorkerAgent:
         if self._client is None:
             self._client = genai.Client(api_key=self._api_key)
 
+        schemas = (
+            [s for s in WORKER_TOOL_SCHEMAS if s["name"] in allowed_tools]
+            if allowed_tools is not None
+            else WORKER_TOOL_SCHEMAS
+        )
         decls = [
             types.FunctionDeclaration(
                 name=schema["name"],
                 description=schema["description"],
                 parameters_json_schema=schema["parameters"],
             )
-            for schema in WORKER_TOOL_SCHEMAS
+            for schema in schemas
         ]
         config = types.GenerateContentConfig(
             system_instruction=system_prompt,
@@ -570,33 +600,146 @@ class GeminiWorkerAgent:
 
         return await asyncio.to_thread(_sync_step)
 
-    async def execute_turn(self, milestone: MilestoneNode) -> dict[str, Any]:
+    async def execute_turn(
+        self,
+        milestone: MilestoneNode,
+        *,
+        allowed_tools: frozenset[str] | set[str] | None = None,
+    ) -> dict[str, Any]:
         """Run one bounded short-context worker turn with local error handling."""
-        state = await self.client.get_state(self.agent_id)
-        acked = await self._ack_pending_directives(state)
+        acked: list[str] = []
+        try:
+            state = await self.client.get_state(self.agent_id)
+            acked = await self._ack_pending_directives(state)
+        except Exception as exc:
+            self.consecutive_errors += 1
+            backoff_s = self._next_backoff_s()
+            logger.warning(
+                "Worker %s state fetch failed on %s: %s (backoff=%.2fs)",
+                self.agent_id,
+                milestone.id,
+                exc,
+                backoff_s,
+            )
+            self._append_turn({"tool": None, "ok": False, "code": "STATE_ERROR", "message": str(exc)[:120]})
+            if self.consecutive_errors >= 3:
+                self.escalations.append(f"{self.agent_id} state error on {milestone.id}: {type(exc).__name__}")
+            if backoff_s > 0.0:
+                await asyncio.sleep(backoff_s)
+            return {
+                "ok": False,
+                "local_recovery": False,
+                "code": "STATE_ERROR",
+                "message": str(exc),
+                "backoff_s": backoff_s,
+                "acked_directives": acked,
+            }
+
         if state.get("paused"):
             return {"ok": True, "paused": True, "acked_directives": acked}
 
-        decision = await self._decide_tool_call(milestone, state)
+        try:
+            decision = await self._decide_tool_call(milestone, state, allowed_tools=allowed_tools)
+        except Exception as exc:
+            self.consecutive_errors += 1
+            backoff_s = self._next_backoff_s()
+            logger.warning(
+                "Worker %s LLM call failed on %s: %s (backoff=%.2fs)",
+                self.agent_id,
+                milestone.id,
+                exc,
+                backoff_s,
+            )
+            self._append_turn({"tool": None, "ok": False, "code": "LLM_ERROR", "message": str(exc)[:120]})
+            if self.consecutive_errors >= 3:
+                self.escalations.append(f"{self.agent_id} LLM error on {milestone.id}: {type(exc).__name__}")
+            if backoff_s > 0.0:
+                await asyncio.sleep(backoff_s)
+            return {
+                "ok": False,
+                "local_recovery": False,
+                "code": "LLM_ERROR",
+                "message": str(exc),
+                "backoff_s": backoff_s,
+                "acked_directives": acked,
+            }
+
+        if not isinstance(decision, Mapping):
+            decision = {}
         tool_name = decision.get("tool")
-        raw_args = dict(decision.get("args") or {})
+        raw_args = dict(decision.get("args") or {}) if isinstance(decision.get("args"), Mapping) else {}
         thought_raw = raw_args.get("thought") or decision.get("thought") or f"{milestone.id}"
         thought = _clip_thought(str(thought_raw))
 
         if not tool_name:
-            await self.client.set_thought(self.agent_id, thought)
+            with contextlib.suppress(Exception):
+                await self.client.set_thought(self.agent_id, thought)
+            self.consecutive_errors = 0
             self._append_turn({"milestone": milestone.id, "thought": thought, "result": "noop"})
             return {"ok": True, "tool": None, "thought": thought, "acked_directives": acked}
 
-        if tool_name == "acknowledge_directive":
-            res = await self.client.acknowledge_directive(
-                self.agent_id,
-                str(raw_args["directive_id"]),
-                status=str(raw_args.get("status") or "acknowledged"),
-                note=raw_args.get("note"),
+        if allowed_tools is not None and str(tool_name) not in allowed_tools:
+            with contextlib.suppress(Exception):
+                await self.client.set_thought(self.agent_id, thought)
+            self._append_turn(
+                {
+                    "milestone": milestone.id,
+                    "thought": thought,
+                    "blocked_tool": str(tool_name),
+                    "result": "advisory_only",
+                }
             )
-            self._append_turn({"tool": tool_name, "ok": True})
-            return {"ok": True, "tool": tool_name, "data": res, "acked_directives": acked}
+            return {
+                "ok": True,
+                "tool": None,
+                "blocked_tool": str(tool_name),
+                "thought": thought,
+                "acked_directives": acked,
+            }
+
+        if tool_name == "acknowledge_directive":
+            directive_id = raw_args.get("directive_id")
+            if not isinstance(directive_id, str) or not directive_id.strip():
+                self.consecutive_errors += 1
+                self._append_turn(
+                    {
+                        "tool": tool_name,
+                        "ok": False,
+                        "code": "INVALID_ARGS",
+                        "message": "Missing required 'directive_id'",
+                    }
+                )
+                return {
+                    "ok": False,
+                    "local_recovery": False,
+                    "code": "INVALID_ARGS",
+                    "message": "acknowledge_directive requires a non-empty 'directive_id'",
+                    "acked_directives": acked,
+                }
+            try:
+                res = await self.client.acknowledge_directive(
+                    self.agent_id,
+                    directive_id.strip(),
+                    status=str(raw_args.get("status") or "acknowledged"),
+                    note=raw_args.get("note"),
+                )
+                self.consecutive_errors = 0
+                self._append_turn({"tool": tool_name, "ok": True})
+                return {"ok": True, "tool": tool_name, "data": res, "acked_directives": acked}
+            except Exception as exc:
+                self.consecutive_errors += 1
+                backoff_s = self._next_backoff_s()
+                self._append_turn({"tool": tool_name, "ok": False, "code": "DIRECTIVE_ERROR", "message": str(exc)[:120]})
+                if backoff_s > 0.0:
+                    await asyncio.sleep(backoff_s)
+                return {
+                    "ok": False,
+                    "local_recovery": False,
+                    "code": "DIRECTIVE_ERROR",
+                    "message": str(exc),
+                    "backoff_s": backoff_s,
+                    "acked_directives": acked,
+                }
 
         if tool_name != "check_placement":
             raw_args["thought"] = thought
@@ -643,6 +786,30 @@ class GeminiWorkerAgent:
                 "local_recovery": False,
                 "code": exc.code,
                 "message": exc.message,
+                "acked_directives": acked,
+            }
+        except Exception as exc:
+            self.consecutive_errors += 1
+            backoff_s = self._next_backoff_s()
+            logger.warning(
+                "Worker %s action %s failed unexpectedly on %s: %s (backoff=%.2fs)",
+                self.agent_id,
+                tool_name,
+                milestone.id,
+                exc,
+                backoff_s,
+            )
+            self._append_turn({"tool": tool_name, "ok": False, "code": "WORKER_ERROR", "message": str(exc)[:120]})
+            if self.consecutive_errors >= 3:
+                self.escalations.append(f"{self.agent_id} error on {milestone.id}: {type(exc).__name__}")
+            if backoff_s > 0.0:
+                await asyncio.sleep(backoff_s)
+            return {
+                "ok": False,
+                "local_recovery": False,
+                "code": "WORKER_ERROR",
+                "message": str(exc),
+                "backoff_s": backoff_s,
                 "acked_directives": acked,
             }
 
@@ -810,17 +977,48 @@ async def _wait_if_paused(client: FactorioAgentClient, agent_id: str, stop_event
 
 
 async def _cleanup_swarm(client: FactorioAgentClient) -> None:
-    with contextlib.suppress(FactorioApiError):
+    with contextlib.suppress(FactorioApiError, Exception):
         for res in await client.list_reservations():
             if res.get("agent_id") in SWARM_AGENT_IDS:
-                with contextlib.suppress(FactorioApiError):
+                with contextlib.suppress(FactorioApiError, Exception):
                     await client.release_reservation(res["reservation_id"])
-    with contextlib.suppress(FactorioApiError):
+    with contextlib.suppress(FactorioApiError, Exception):
         existing = {a["id"] for a in await client.list_agents()}
         for aid in SWARM_AGENT_IDS:
             if aid in existing:
-                with contextlib.suppress(FactorioApiError):
+                with contextlib.suppress(FactorioApiError, Exception):
                     await client.remove_agent(aid)
+
+
+async def _ensure_stone_furnace(client: FactorioAgentClient, agent_id: str) -> None:
+    """Ensure the worker holds at least 1 stone-furnace, mining stone & crafting if needed."""
+    state = await client.get_state(agent_id)
+    inv = state.get("inventory") or {}
+    if int(inv.get("stone-furnace", 0)) >= 1:
+        return
+    bot = client.agent(agent_id)
+    stone_have = int(inv.get("stone", 0))
+    if stone_have < 5:
+        stone_patch = await _find_resource_patch(client, agent_id, "stone")
+        await bot.move_to(
+            stone_patch["nearest_tile"]["x"],
+            stone_patch["nearest_tile"]["y"],
+            radius=2.0,
+            timeout_s=35.0,
+            thought="Mining stone for furnace",
+        )
+        await bot.mine_nearest(
+            resource="stone",
+            count=5 - stone_have,
+            timeout_s=35.0,
+            thought="Gathering stone",
+        )
+    await bot.craft_item(
+        "stone-furnace",
+        count=1,
+        timeout_s=20.0,
+        thought="Crafting stone-furnace",
+    )
 
 
 class GeminiSwarmRunner:
@@ -837,6 +1035,8 @@ class GeminiSwarmRunner:
         duration: float = 180.0,
         inject_fault: bool = False,
         skip_cleanup: bool = False,
+        escalation_backoff_s: float = MIN_ESCALATION_BACKOFF_S,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.broker_url = broker_url.rstrip("/")
         self.mode: Literal["gemini", "heuristic"] = resolve_mode(mode)
@@ -846,12 +1046,16 @@ class GeminiSwarmRunner:
         self.duration = float(duration)
         self.inject_fault = inject_fault
         self.skip_cleanup = skip_cleanup
+        self._escalation_backoff_s = max(MIN_ESCALATION_BACKOFF_S, float(escalation_backoff_s))
+        self._clock = clock
+        self._escalation_retry_after: dict[str, float] = {}
 
         self.reconciler = MilestoneDagReconciler(
             build_initial_swarm_nodes(goal),
             goal=goal,
             dag_version=1,
             cooldown_s=30.0,
+            clock=clock,
         )
         self.state = SwarmRuntimeState()
         self._coord_llm: GeminiCoordinatorPolicy | None = (
@@ -929,15 +1133,53 @@ class GeminiSwarmRunner:
             self.state.worker_escalations.clear()
 
             if packet is not None and packet.trigger in ("worker_escalation", "hostile_alert"):
-                patch: DagPatch | None = None
-                if self._coord_llm is not None:
-                    patch = await self._coord_llm.propose_patch(packet, self.reconciler)
-                else:
-                    patch = build_heuristic_recovery_patch(packet, self.reconciler)
+                esc_key = (
+                    f"{packet.trigger}:{packet.dag_version}:"
+                    + ",".join(str(d.get("id") or "") for d in packet.degraded_nodes)
+                )
+                now = float(self._clock())
+                retry_after = self._escalation_retry_after.get(esc_key, 0.0)
+                if now >= retry_after:
+                    patch: DagPatch | None = None
+                    used_llm = False
+                    if self._coord_llm is not None:
+                        used_llm = True
+                        try:
+                            patch = await self._coord_llm.propose_patch(packet, self.reconciler)
+                        except Exception as exc:
+                            logger.warning(
+                                "Coordinator LLM propose_patch failed (%s); falling back to heuristic recovery",
+                                exc,
+                            )
+                            self._escalation_retry_after[esc_key] = now + self._escalation_backoff_s
+                            patch = build_heuristic_recovery_patch(packet, self.reconciler)
+                    else:
+                        patch = build_heuristic_recovery_patch(packet, self.reconciler)
 
-                if patch is not None:
-                    try:
-                        record = self.reconciler.apply_patch(patch)
+                    record = None
+                    if patch is not None:
+                        try:
+                            record = self.reconciler.apply_patch(patch)
+                        except DagPatchError as exc:
+                            logger.warning("DAG patch rejected (%s): %s", exc.code, exc.message)
+                            if used_llm:
+                                fallback = build_heuristic_recovery_patch(packet, self.reconciler)
+                                if fallback is not None:
+                                    try:
+                                        record = self.reconciler.apply_patch(fallback)
+                                    except DagPatchError as fb_exc:
+                                        logger.warning(
+                                            "Heuristic fallback patch rejected (%s): %s",
+                                            fb_exc.code,
+                                            fb_exc.message,
+                                        )
+                            if record is None:
+                                self._escalation_retry_after[esc_key] = now + self._escalation_backoff_s
+                    elif used_llm:
+                        self._escalation_retry_after[esc_key] = now + self._escalation_backoff_s
+
+                    if record is not None:
+                        self._escalation_retry_after.pop(esc_key, None)
                         self.state.fault_patch_applied = True
                         # Clear handled transient fault alerts once recovery node is patched in.
                         self.state.active_alerts.clear()
@@ -948,8 +1190,6 @@ class GeminiSwarmRunner:
                                 thought=_clip_thought(f"Patched DAG v{record.dag_version}"),
                             )
                         snap = self.reconciler.reconcile(tel)
-                    except DagPatchError:
-                        pass
 
             # Assign workers deterministically (< 1 ms)
             self.reconciler.assign_workers(tel.get("agents", []), tel.get("reservations", []))
@@ -972,18 +1212,19 @@ class GeminiSwarmRunner:
         }
 
         # Update DAG zone centers with real discovered patch coordinates!
-        iron_node = self.reconciler.get_node("M1_iron_smelt")
-        if iron_node is not None:
-            iron_node.zone_center = Position(
-                x=float(iron_patch["center"]["x"]),
-                y=float(iron_patch["center"]["y"]),
-            )
-        copper_node = self.reconciler.get_node("M2_copper_smelt")
-        if copper_node is not None:
-            copper_node.zone_center = Position(
-                x=float(copper_patch["center"]["x"]),
-                y=float(copper_patch["center"]["y"]),
-            )
+        async with self._reconcile_lock:
+            iron_node = self.reconciler.get_node("M1_iron_smelt")
+            if iron_node is not None:
+                iron_node.zone_center = Position(
+                    x=float(iron_patch["center"]["x"]),
+                    y=float(iron_patch["center"]["y"]),
+                )
+            copper_node = self.reconciler.get_node("M2_copper_smelt")
+            if copper_node is not None:
+                copper_node.zone_center = Position(
+                    x=float(copper_patch["center"]["x"]),
+                    y=float(copper_patch["center"]["y"]),
+                )
 
         with contextlib.suppress(FactorioApiError):
             await scout.add_chart_tag(
@@ -1001,7 +1242,8 @@ class GeminiSwarmRunner:
                 thought="Tagged copper patch",
             )
 
-        self.reconciler.mark_manual_done("M0_recon")
+        async with self._reconcile_lock:
+            self.reconciler.mark_manual_done("M0_recon")
         await self._reconcile_and_escalate(client, fresh=True, force_publish=True)
 
     async def _run_smelter_milestone(
@@ -1015,9 +1257,10 @@ class GeminiSwarmRunner:
         target_plates: int = 10,
     ) -> None:
         # Bind invariant agent_id to the winning cost-bid agent dynamically.
-        node = self.reconciler.get_node(milestone_id)
-        if node is not None and node.invariant_rule is not None:
-            node.invariant_rule.agent_id = agent_id
+        async with self._reconcile_lock:
+            node = self.reconciler.get_node(milestone_id)
+            if node is not None and node.invariant_rule is not None:
+                node.invariant_rule.agent_id = agent_id
         if milestone_id == "M1_iron_smelt":
             self.state.iron_agent_id = agent_id
         elif milestone_id == "M2_copper_smelt":
@@ -1084,7 +1327,8 @@ class GeminiSwarmRunner:
             thought=_clip_thought(f"Building {plate_name} line"),
         )
 
-        # 3. Place burner-mining-drill and stone-furnace
+        # 3. Ensure furnace is present, then place burner-mining-drill and stone-furnace
+        await _ensure_stone_furnace(client, agent_id)
         drill = (
             await bot.place_entity(
                 "burner-mining-drill",
@@ -1159,12 +1403,13 @@ class GeminiSwarmRunner:
 
     async def _rebuild_iron_furnace(self, client: FactorioAgentClient, agent_id: str) -> None:
         """Rebuild the lost iron stone-furnace to satisfy M2a_rebuild_iron and restore M1_iron_smelt."""
-        site = self.state.sites.get(agent_id)
+        site = self.state.sites.get(self.state.iron_agent_id) or self.state.sites.get(agent_id)
         if not site:
             return
         bot = client.agent(agent_id)
         fx, fy = site["furnace_pos"]
         await _wait_if_paused(client, agent_id, self._stop_event)
+        await _ensure_stone_furnace(client, agent_id)
         await bot.move_to(fx, fy, radius=4.0, timeout_s=20.0, thought="Rebuilding iron furnace")
         rebuilt = (
             await bot.place_entity(
@@ -1187,9 +1432,10 @@ class GeminiSwarmRunner:
             )
         await bot.say("Iron furnace rebuilt and online!")
         await self._reconcile_and_escalate(client, fresh=True, force_publish=True)
-        m1 = self.reconciler.get_node("M1_iron_smelt")
-        if m1 is not None and m1.status == "DONE":
-            self.state.fault_recovered = True
+        async with self._reconcile_lock:
+            m1 = self.reconciler.get_node("M1_iron_smelt")
+            if m1 is not None and m1.status == "DONE":
+                self.state.fault_recovered = True
 
     async def _run_final_sync(self, client: FactorioAgentClient) -> None:
         scout = client.agent("scout-1")
@@ -1201,7 +1447,8 @@ class GeminiSwarmRunner:
             ty = float(chk["nearest_valid_position"]["y"])
         await scout.move_to(tx, ty, radius=2.5, timeout_s=25.0, thought="Final perimeter patrol")
         await scout.say("All smelting lines verified DONE. Swarm sync complete!")
-        self.reconciler.mark_manual_done("M3_swarm_sync")
+        async with self._reconcile_lock:
+            self.reconciler.mark_manual_done("M3_swarm_sync")
         await self._reconcile_and_escalate(client, fresh=True, force_publish=True)
 
     async def _worker_loop(
@@ -1221,22 +1468,24 @@ class GeminiSwarmRunner:
 
             await _ack_directives_safe(client, agent_id)
 
-            # Find milestone assigned to this worker
+            # Find milestone assigned to this worker under reconciler lock
             assigned_node: MilestoneNode | None = None
-            for node in self.reconciler.nodes.values():
-                if node.assigned_agent_id == agent_id and node.status in ("RUNNING", "DEGRADED"):
-                    assigned_node = node
-                    break
+            m1_done = False
+            async with self._reconcile_lock:
+                for node in self.reconciler.nodes.values():
+                    if node.assigned_agent_id == agent_id and node.status in ("RUNNING", "DEGRADED"):
+                        assigned_node = node.model_copy(deep=True)
+                        break
+                m1 = self.reconciler.get_node("M1_iron_smelt")
+                m1_done = m1 is not None and m1.status == "DONE"
 
             if assigned_node is None:
                 # Check if fault injection should fire once M1_iron_smelt is DONE
-                m1 = self.reconciler.get_node("M1_iron_smelt")
                 if (
                     agent_id == self.state.iron_agent_id
                     and self.inject_fault
                     and not self.state.fault_injected
-                    and m1 is not None
-                    and m1.status == "DONE"
+                    and m1_done
                 ):
                     await self._inject_iron_fault(client, agent_id)
                     continue
@@ -1250,8 +1499,8 @@ class GeminiSwarmRunner:
                     await self._run_recon(client)
                 elif nid == "M1_iron_smelt":
                     if llm_worker is not None and not self.state.sites.get(agent_id):
-                        # Let Gemini execute an initial short-context turn, then complete smelting reliably
-                        await llm_worker.execute_turn(assigned_node)
+                        # Advisory/non-starter-wasting Gemini turn before deterministic smelting placement
+                        await llm_worker.execute_turn(assigned_node, allowed_tools=ADVISORY_WORKER_TOOLS)
                     await self._run_smelter_milestone(
                         client,
                         agent_id,
@@ -1262,7 +1511,7 @@ class GeminiSwarmRunner:
                     )
                 elif nid == "M2_copper_smelt":
                     if llm_worker is not None and not self.state.sites.get(agent_id):
-                        await llm_worker.execute_turn(assigned_node)
+                        await llm_worker.execute_turn(assigned_node, allowed_tools=ADVISORY_WORKER_TOOLS)
                     await self._run_smelter_milestone(
                         client,
                         agent_id,
@@ -1297,124 +1546,173 @@ class GeminiSwarmRunner:
         async with FactorioAgentClient(self.broker_url, timeout_s=60.0) as client:
             await _cleanup_swarm(client)
 
-            health = await client.get_health()
-            run_id = str(health.get("run_id") or "")
-
-            # Spawn coord-1 + 3 sub-agents with parent_agent_id="coord-1"
-            await client.spawn_agent(
-                "coord-1",
-                role="coordinator",
-                starter_kit="empty",
-                position={"x": 0.0, "y": 0.0},
-            )
-            await client.spawn_agent(
-                "iron-1",
-                parent_agent_id="coord-1",
-                role="smelter",
-                starter_kit="freeplay",
-                position={"x": 2.0, "y": 0.0},
-            )
-            await client.spawn_agent(
-                "copper-1",
-                parent_agent_id="coord-1",
-                role="smelter",
-                starter_kit="freeplay",
-                position={"x": -2.0, "y": 0.0},
-            )
-            await client.spawn_agent(
-                "scout-1",
-                parent_agent_id="coord-1",
-                role="scout",
-                starter_kit="empty",
-                position={"x": 0.0, "y": 3.0},
-            )
-
-            await client.say(
-                "coord-1",
-                f"Milestone Swarm online ({self.mode} mode): {self.goal[:80]}",
-                thought=_clip_thought(f"DAG v1 ({self.mode})"),
-            )
-
-            start_tel = await self._reconcile_and_escalate(client, fresh=True, force_publish=True)
-            start_tick = int(start_tel.get("tick", 0))
-
-            ws_task = asyncio.create_task(self._ws_listener(client))
-            worker_tasks = [
-                asyncio.create_task(self._worker_loop(client, "scout-1", "scout", deadline)),
-                asyncio.create_task(self._worker_loop(client, "iron-1", "smelter", deadline)),
-                asyncio.create_task(self._worker_loop(client, "copper-1", "smelter", deadline)),
-            ]
-
+            spawned = False
+            ws_task: asyncio.Task[None] | None = None
+            worker_tasks: list[asyncio.Task[None]] = []
             try:
+                health = await client.get_health()
+                run_id = str(health.get("run_id") or "")
+
+                # Spawn coord-1 + 3 sub-agents with parent_agent_id="coord-1"
+                spawned = True
+                await client.spawn_agent(
+                    "coord-1",
+                    role="coordinator",
+                    starter_kit="empty",
+                    position={"x": 0.0, "y": 0.0},
+                )
+                await client.spawn_agent(
+                    "iron-1",
+                    parent_agent_id="coord-1",
+                    role="smelter",
+                    starter_kit="freeplay",
+                    position={"x": 2.0, "y": 0.0},
+                )
+                await client.spawn_agent(
+                    "copper-1",
+                    parent_agent_id="coord-1",
+                    role="smelter",
+                    starter_kit="freeplay",
+                    position={"x": -2.0, "y": 0.0},
+                )
+                await client.spawn_agent(
+                    "scout-1",
+                    parent_agent_id="coord-1",
+                    role="scout",
+                    starter_kit="empty",
+                    position={"x": 0.0, "y": 3.0},
+                )
+
+                await client.say(
+                    "coord-1",
+                    f"Milestone Swarm online ({self.mode} mode): {self.goal[:80]}",
+                    thought=_clip_thought(f"DAG v1 ({self.mode})"),
+                )
+
+                start_tel = await self._reconcile_and_escalate(client, fresh=True, force_publish=True)
+                start_tick = int(start_tel.get("tick", 0))
+
+                ws_task = asyncio.create_task(self._ws_listener(client), name="ws-listener")
+                worker_tasks = [
+                    asyncio.create_task(
+                        self._worker_loop(client, "scout-1", "scout", deadline),
+                        name="worker-scout-1",
+                    ),
+                    asyncio.create_task(
+                        self._worker_loop(client, "iron-1", "smelter", deadline),
+                        name="worker-iron-1",
+                    ),
+                    asyncio.create_task(
+                        self._worker_loop(client, "copper-1", "smelter", deadline),
+                        name="worker-copper-1",
+                    ),
+                ]
+
                 while not self._stop_event.is_set():
                     if deadline is not None and time.monotonic() >= deadline:
                         break
+                    for task in worker_tasks:
+                        if task.done() and not task.cancelled():
+                            exc = task.exception()
+                            if exc is not None:
+                                logger.error("Worker task %s crashed unexpectedly: %r", task.get_name(), exc)
+                                raise RuntimeError(
+                                    f"Worker task {task.get_name()} failed unexpectedly: {exc}"
+                                ) from exc
+                    if ws_task.done() and not ws_task.cancelled():
+                        ws_exc = ws_task.exception()
+                        if ws_exc is not None:
+                            logger.warning("WS listener exited with error: %r", ws_exc)
+
                     await self._reconcile_and_escalate(client, fresh=False)
-                    snap = self.reconciler.snapshot()
+                    async with self._reconcile_lock:
+                        snap = self.reconciler.snapshot()
                     all_done = bool(snap.nodes) and all(n.status == "DONE" for n in snap.nodes)
                     fault_finished = (not self.inject_fault) or self.state.fault_recovered
                     if all_done and fault_finished:
                         # Publish final all-DONE DAG snapshot
-                        await self._publish_dag(client, force=True)
+                        async with self._reconcile_lock:
+                            await self._publish_dag(client, force=True)
                         if self.duration > 0:
                             break
                     await asyncio.sleep(0.5)
-            finally:
+
+                # Gracefully stop tasks before reading final telemetry
                 self._stop_event.set()
                 for task in (*worker_tasks, ws_task):
+                    if task is not None:
+                        task.cancel()
+                await asyncio.gather(
+                    *(t for t in (*worker_tasks, ws_task) if t is not None),
+                    return_exceptions=True,
+                )
+                worker_tasks = []
+                ws_task = None
+
+                end_tel = await client.get_telemetry(fresh=True)
+                elapsed_s = max(0.01, time.monotonic() - started_mono)
+                end_tick = int(end_tel.get("tick", start_tick))
+                ups = (end_tick - start_tick) / elapsed_s
+                prod_totals = end_tel.get("production", {}).get("items_produced_total", {})
+                async with self._reconcile_lock:
+                    final_dag = self.reconciler.snapshot()
+
+                agents_by_id = {a["id"]: a for a in end_tel.get("agents", [])}
+                hierarchy_ok = all(
+                    agents_by_id.get(cid, {}).get("parent_agent_id") == "coord-1"
+                    for cid in ("iron-1", "copper-1", "scout-1")
+                )
+
+                report: dict[str, Any] = {
+                    "ok": all(n.status == "DONE" for n in final_dag.nodes)
+                    and int(prod_totals.get("iron-plate", 0)) >= 10
+                    and int(prod_totals.get("copper-plate", 0)) >= 10
+                    and ((not self.inject_fault) or self.state.fault_recovered),
+                    "mode": self.mode,
+                    "run_id": run_id,
+                    "goal": self.goal,
+                    "duration_s": round(elapsed_s, 2),
+                    "ups": round(ups, 2),
+                    "hierarchy_ok": hierarchy_ok,
+                    "production": {
+                        "iron-plate": int(prod_totals.get("iron-plate", 0)),
+                        "copper-plate": int(prod_totals.get("copper-plate", 0)),
+                    },
+                    "dag": {
+                        "dag_version": final_dag.dag_version,
+                        "coordinator_llm_calls": final_dag.coordinator_llm_calls,
+                        "status_counts": final_dag.status_counts,
+                        "node_statuses": {n.id: n.status for n in final_dag.nodes},
+                        "patch_count": len(final_dag.patch_history),
+                        "dag_updates_published": self.state.dag_updates_published,
+                    },
+                    "fault_injection": {
+                        "enabled": self.inject_fault,
+                        "injected": self.state.fault_injected,
+                        "degraded_observed": self.state.fault_degraded_observed,
+                        "patch_applied": self.state.fault_patch_applied,
+                        "recovered": self.state.fault_recovered,
+                    },
+                    "ws_events_received": self.state.ws_events_received,
+                }
+                return report
+            finally:
+                self._stop_event.set()
+                pending_tasks = [t for t in (*worker_tasks, ws_task) if t is not None]
+                for task in pending_tasks:
                     task.cancel()
-                await asyncio.gather(*worker_tasks, ws_task, return_exceptions=True)
-
-            end_tel = await client.get_telemetry(fresh=True)
-            elapsed_s = max(0.01, time.monotonic() - started_mono)
-            end_tick = int(end_tel.get("tick", start_tick))
-            ups = (end_tick - start_tick) / elapsed_s
-            prod_totals = end_tel.get("production", {}).get("items_produced_total", {})
-            final_dag = self.reconciler.snapshot()
-
-            agents_by_id = {a["id"]: a for a in end_tel.get("agents", [])}
-            hierarchy_ok = all(
-                agents_by_id.get(cid, {}).get("parent_agent_id") == "coord-1"
-                for cid in ("iron-1", "copper-1", "scout-1")
-            )
-
-            report: dict[str, Any] = {
-                "ok": all(n.status == "DONE" for n in final_dag.nodes)
-                and int(prod_totals.get("iron-plate", 0)) >= 10
-                and int(prod_totals.get("copper-plate", 0)) >= 10
-                and ((not self.inject_fault) or self.state.fault_recovered),
-                "mode": self.mode,
-                "run_id": run_id,
-                "goal": self.goal,
-                "duration_s": round(elapsed_s, 2),
-                "ups": round(ups, 2),
-                "hierarchy_ok": hierarchy_ok,
-                "production": {
-                    "iron-plate": int(prod_totals.get("iron-plate", 0)),
-                    "copper-plate": int(prod_totals.get("copper-plate", 0)),
-                },
-                "dag": {
-                    "dag_version": final_dag.dag_version,
-                    "coordinator_llm_calls": final_dag.coordinator_llm_calls,
-                    "status_counts": final_dag.status_counts,
-                    "node_statuses": {n.id: n.status for n in final_dag.nodes},
-                    "patch_count": len(final_dag.patch_history),
-                    "dag_updates_published": self.state.dag_updates_published,
-                },
-                "fault_injection": {
-                    "enabled": self.inject_fault,
-                    "injected": self.state.fault_injected,
-                    "degraded_observed": self.state.fault_degraded_observed,
-                    "patch_applied": self.state.fault_patch_applied,
-                    "recovered": self.state.fault_recovered,
-                },
-                "ws_events_received": self.state.ws_events_received,
-            }
-
-            if not self.skip_cleanup:
-                await _cleanup_swarm(client)
-
-            return report
+                if pending_tasks:
+                    with contextlib.suppress(BaseException):
+                        await asyncio.wait_for(
+                            asyncio.gather(*pending_tasks, return_exceptions=True),
+                            timeout=5.0,
+                        )
+                if spawned and not self.skip_cleanup:
+                    with contextlib.suppress(BaseException):
+                        await asyncio.wait_for(
+                            asyncio.shield(_cleanup_swarm(client)),
+                            timeout=15.0,
+                        )
 
 
 def build_parser() -> argparse.ArgumentParser:

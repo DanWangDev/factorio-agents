@@ -199,15 +199,15 @@ class EscalationPacket(BaseModel):
 class DagSnapshot(BaseModel):
     """Serializable snapshot of the entire milestone DAG for REST, WS, Replay, and UI."""
 
-    dag_version: int = 1
-    goal: str = ""
-    coordinator_llm_calls: int = 0
-    tick: int = 0
-    updated_ts_ms: int = 0
+    dag_version: int = Field(default=1, ge=0)
+    goal: str = Field(default="", max_length=500)
+    coordinator_llm_calls: int = Field(default=0, ge=0)
+    tick: int = Field(default=0, ge=0)
+    updated_ts_ms: int = Field(default=0, ge=0)
     status_counts: dict[str, int] = Field(default_factory=dict)
-    nodes: list[MilestoneNode] = Field(default_factory=list)
+    nodes: list[MilestoneNode] = Field(default_factory=list, max_length=256)
     assignments: dict[str, str] = Field(default_factory=dict)
-    patch_history: list[DagPatchRecord] = Field(default_factory=list)
+    patch_history: list[DagPatchRecord] = Field(default_factory=list, max_length=50)
 
 
 DoneRule.model_rebuild()
@@ -706,19 +706,20 @@ class MilestoneDagReconciler:
             # 3. Apply state transitions with hysteresis & selective upstream blocking
             if unhealthy_deps:
                 node.blocked_by = unhealthy_deps
+                node.assigned_agent_id = None
                 if node.status != "DEGRADED":
                     node.status = "BLOCKED"
-                    node.assigned_agent_id = None
                 continue
 
             if incomplete_deps:
                 node.blocked_by = []
+                node.assigned_agent_id = None
                 if node.status == "DEGRADED":
-                    # Remain DEGRADED while recovery dependencies (e.g. M1a -> M1b) execute.
+                    # Remain DEGRADED while recovery dependencies (e.g. M1a -> M1b) execute,
+                    # releasing any pinned worker so it can execute the recovery prerequisite.
                     continue
                 if node.status != "PENDING":
                     node.status = "PENDING"
-                    node.assigned_agent_id = None
                 continue
 
             # All upstream dependencies are DONE.
@@ -802,12 +803,25 @@ class MilestoneDagReconciler:
             nid: node.model_copy(deep=True) for nid, node in self._nodes.items()
         }
         summaries: list[str] = []
+        breach_ids_to_clear: set[str] = set()
+
+        def _sanitize_patched_node(node: MilestoneNode) -> MilestoneNode:
+            return node.model_copy(
+                deep=True,
+                update={
+                    "status": "PENDING",
+                    "assigned_agent_id": None,
+                    "degraded_reason": None,
+                    "blocked_by": [],
+                    "invariant_summary": "",
+                },
+            )
 
         for op in parsed.ops:
             if op.op == "add_node":
                 if op.node is None:
                     raise DagPatchError("INVALID_PATCH_OP", "add_node requires 'node'")
-                new_node = op.node.model_copy(deep=True)
+                new_node = _sanitize_patched_node(op.node)
                 existing = candidate.get(new_node.id)
                 if existing is not None:
                     if existing.status in PROTECTED_STATES:
@@ -822,6 +836,7 @@ class MilestoneDagReconciler:
                         details={"node_id": new_node.id},
                     )
                 candidate[new_node.id] = new_node
+                breach_ids_to_clear.add(new_node.id)
                 summaries.append(f"+{new_node.id}")
 
             elif op.op == "add_dependency":
@@ -845,6 +860,9 @@ class MilestoneDagReconciler:
                     )
                 if op.depends_on_id not in target.depends_on:
                     target.depends_on.append(op.depends_on_id)
+                dep_node = candidate.get(op.depends_on_id)
+                if dep_node is None or dep_node.status != "DONE":
+                    target.assigned_agent_id = None
                 summaries.append(f"{op.node_id}<-{op.depends_on_id}")
 
             elif op.op == "replace_blocked_node":
@@ -866,7 +884,7 @@ class MilestoneDagReconciler:
                         f"Cannot replace {existing.status} node {existing.id!r}",
                         details={"node_id": existing.id, "status": existing.status},
                     )
-                replacement = op.node.model_copy(deep=True)
+                replacement = _sanitize_patched_node(op.node)
                 if replacement.id != op.node_id:
                     if replacement.id in candidate:
                         raise DagPatchError(
@@ -883,6 +901,8 @@ class MilestoneDagReconciler:
                         ]
                 else:
                     candidate[op.node_id] = replacement
+                breach_ids_to_clear.add(op.node_id)
+                breach_ids_to_clear.add(replacement.id)
                 summaries.append(f"replace:{op.node_id}->{replacement.id}")
 
             elif op.op == "reprioritize":
@@ -935,6 +955,8 @@ class MilestoneDagReconciler:
         _topological_order(candidate)
 
         self._nodes = candidate
+        for cleared_id in breach_ids_to_clear:
+            self._breach_started_at.pop(cleared_id, None)
         self._dag_version += 1
         self._scope_cooldowns[parsed.scope] = now
         self._last_phase_complete_version = None
@@ -1196,6 +1218,9 @@ class MilestoneDagReconciler:
         def _byte_len(pkt: EscalationPacket) -> int:
             return len(json.dumps(pkt.model_dump(), separators=(",", ":")).encode("utf-8"))
 
+        # Reserve 4-digit width for digest_bytes during trimming so final field assignment stays < MAX_DIGEST_BYTES.
+        packet.digest_bytes = MAX_DIGEST_BYTES - 1
+
         if _byte_len(packet) >= MAX_DIGEST_BYTES:
             packet.production_totals = {}
         if _byte_len(packet) >= MAX_DIGEST_BYTES:
@@ -1204,6 +1229,47 @@ class MilestoneDagReconciler:
             packet.done_nodes = packet.done_nodes[:4]
             packet.ready_nodes = packet.ready_nodes[:4]
             packet.blocked_nodes = packet.blocked_nodes[:4]
+        if _byte_len(packet) >= MAX_DIGEST_BYTES:
+            packet.agent_summary = []
+            packet.power_summary = {}
+        if _byte_len(packet) >= MAX_DIGEST_BYTES:
+            packet.done_nodes = []
+            packet.ready_nodes = []
+            packet.blocked_nodes = packet.blocked_nodes[:2]
+        if _byte_len(packet) >= MAX_DIGEST_BYTES:
+            packet.blocked_nodes = []
+            packet.active_alerts = [
+                {
+                    "type": str(a.get("type") or "ALERT")[:24],
+                    "zone": str(a["zone"])[:24] if a.get("zone") is not None else None,
+                    "entity": str(a["entity"])[:24] if a.get("entity") is not None else None,
+                }
+                for a in packet.active_alerts[:2]
+            ]
+        while _byte_len(packet) >= MAX_DIGEST_BYTES and packet.active_alerts:
+            packet.active_alerts.pop()
+        if _byte_len(packet) >= MAX_DIGEST_BYTES:
+            packet.degraded_nodes = [
+                {
+                    "id": str(d.get("id") or "")[:32],
+                    "zone": str(d.get("zone") or "")[:24],
+                    "reason": str(d.get("reason") or "")[:40],
+                }
+                for d in packet.degraded_nodes
+            ]
+        while _byte_len(packet) >= MAX_DIGEST_BYTES and len(packet.degraded_nodes) > 1:
+            packet.degraded_nodes.pop()
+        if _byte_len(packet) >= MAX_DIGEST_BYTES and packet.degraded_nodes:
+            packet.degraded_nodes = [
+                {"id": str(packet.degraded_nodes[0].get("id") or "")[:32]}
+            ]
+        if _byte_len(packet) >= MAX_DIGEST_BYTES:
+            packet.reason = packet.reason[:80]
+        if _byte_len(packet) >= MAX_DIGEST_BYTES:
+            packet.reason = packet.reason[:32]
+        if _byte_len(packet) >= MAX_DIGEST_BYTES:
+            packet.degraded_nodes = []
+            packet.reason = packet.reason[:16]
 
         size = _byte_len(packet)
         packet.digest_bytes = size

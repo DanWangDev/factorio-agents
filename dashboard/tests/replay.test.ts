@@ -11,6 +11,7 @@ import { DagProgressView } from "../src/components/DagProgressView";
 import { TelemetryCharts } from "../src/components/TelemetryCharts";
 import {
   ReplayReadOnlyError,
+  fetchDagSnapshot,
   pauseAgent,
   pauseAll,
   resumeAgent,
@@ -27,6 +28,7 @@ import {
   deriveConnectionHealth,
   describeEvent,
   downsampleMarkers,
+  extractLatestDagSnapshot,
   isTypingTarget,
   mergeEventsBySeq,
   mergeLiveEvents,
@@ -34,6 +36,7 @@ import {
   parseJsonlEvents,
   reconstructStateAtIndex,
   reconstructStateAtSeq,
+  resolveEffectiveDagSnapshot,
 } from "../src/lib/replay";
 import { OKABE_ITO_PALETTE } from "../src/types/events";
 import type {
@@ -1075,9 +1078,148 @@ describe("PR-5 replay engine, hierarchy, health, and isolation", () => {
     expect(dagTabHtml).toContain("Coordinator LLM calls: 2");
     expect(dagTabHtml).toContain("DEGRADED");
     expect(dagTabHtml).toContain("BLOCKED");
+    expect(dagTabHtml).toContain("PENDING: 0");
     expect(dagTabHtml).toContain("SECTOR_ATTACKED (boiler)");
     expect(dagTabHtml).toContain("@power-1");
     expect(dagTabHtml).toContain("v3→v4");
     expect(dagTabHtml).toContain("OVERRIDE");
+  });
+
+  it("hydrates Live DAG from GET /api/dag, persists past 2,000 telemetry events, and stays isolated from Replay mode", async () => {
+    const dagPayload = {
+      dag_version: 5,
+      goal: "Smelt iron & copper concurrently",
+      coordinator_llm_calls: 1,
+      tick: 500,
+      updated_ts_ms: 1735400500000,
+      status_counts: { PENDING: 1, READY: 0, RUNNING: 1, DONE: 2, DEGRADED: 0, BLOCKED: 0 },
+      nodes: [
+        {
+          id: "M0_recon",
+          title: "Recon",
+          role: "scout",
+          zone: "origin",
+          priority: 100,
+          depends_on: [],
+          status: "DONE",
+          assigned_agent_id: null,
+          degraded_reason: null,
+          blocked_by: [],
+          invariant_summary: "complete",
+        },
+        {
+          id: "M3_sync",
+          title: "Sync",
+          role: "scout",
+          zone: "origin",
+          priority: 60,
+          depends_on: ["M0_recon"],
+          status: "PENDING",
+          assigned_agent_id: null,
+          degraded_reason: null,
+          blocked_by: [],
+          invariant_summary: "pending",
+        },
+      ],
+      assignments: {},
+      patch_history: [],
+    };
+
+    // 1. fetchDagSnapshot calls GET /api/dag and handles both populated and null responses
+    const mockFetch = vi.fn();
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => dagPayload,
+    });
+    const hydrated = await fetchDagSnapshot(mockFetch as unknown as typeof fetch);
+    expect(mockFetch).toHaveBeenCalledWith(
+      "/api/dag",
+      expect.objectContaining({ method: "GET" }),
+    );
+    expect(hydrated?.dag_version).toBe(5);
+    expect(hydrated?.status_counts.PENDING).toBe(1);
+
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => null,
+    });
+    expect(await fetchDagSnapshot(mockFetch as unknown as typeof fetch)).toBeNull();
+
+    // 2. Simulate Live stream: dag_update at seq 1 followed by 2,050 telemetry events (exceeding 2,000 cap)
+    const dagEvent: EventEnvelope = {
+      seq: 1,
+      ts_ms: 1735400500000,
+      tick: 500,
+      kind: "dag_update",
+      agent_id: null,
+      parent_agent_id: null,
+      payload: dagPayload,
+    };
+    let liveBuffer: EventEnvelope[] = mergeLiveEvents([], [dagEvent], 2000);
+    let liveDagSnapshot = extractLatestDagSnapshot(liveBuffer);
+    expect(liveDagSnapshot?.dag_version).toBe(5);
+
+    const telemetryBatch: EventEnvelope[] = [];
+    for (let seq = 2; seq <= 2051; seq += 1) {
+      telemetryBatch.push({
+        seq,
+        ts_ms: 1735400500000 + seq * 500,
+        tick: 500 + seq * 30,
+        kind: "telemetry",
+        agent_id: null,
+        parent_agent_id: null,
+        payload: {
+          tick: 500 + seq * 30,
+          ups: 60,
+          overlay_enabled: true,
+          agents: [],
+          landmarks: [],
+          reservations: [],
+          production: {
+            items_produced_total: {},
+            items_consumed_total: {},
+            items_produced_per_min: {},
+            items_consumed_per_min: {},
+          },
+          power: {
+            network_count: 0,
+            production_watts: 0,
+            consumption_watts: 0,
+            produced_joules: 0,
+            consumed_joules: 0,
+            accumulator_joules: 0,
+            networks: [],
+          },
+          research: { current_research: null, research_progress: 0 },
+        },
+      });
+    }
+    liveBuffer = mergeLiveEvents(liveBuffer, telemetryBatch, 2000);
+    expect(liveBuffer).toHaveLength(2000);
+    expect(liveBuffer[0].seq).toBe(52); // seq 1 dag_update was evicted from rolling window
+
+    const liveTimeline = buildReplayTimeline(liveBuffer);
+    const liveReconstructed = reconstructStateAtIndex(liveTimeline, liveTimeline.events.length - 1);
+    expect(liveReconstructed.dagSnapshot).toBeNull();
+
+    // Live mode falls back to persisted liveDagSnapshot cleanly
+    const liveEffectiveDag = resolveEffectiveDagSnapshot(
+      "live",
+      liveReconstructed.dagSnapshot,
+      liveDagSnapshot,
+    );
+    expect(liveEffectiveDag?.dag_version).toBe(5);
+    expect(liveEffectiveDag?.goal).toBe("Smelt iron & copper concurrently");
+
+    // Replay mode MUST stay strictly isolated from liveDagSnapshot
+    const replayTimeline = buildReplayTimeline([telemetryBatch[0]]);
+    const replayReconstructed = reconstructStateAtIndex(replayTimeline, 0);
+    expect(replayReconstructed.dagSnapshot).toBeNull();
+    const replayEffectiveDag = resolveEffectiveDagSnapshot(
+      "replay",
+      replayReconstructed.dagSnapshot,
+      liveDagSnapshot,
+    );
+    expect(replayEffectiveDag).toBeNull();
   });
 });

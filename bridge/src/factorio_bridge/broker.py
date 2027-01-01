@@ -317,9 +317,15 @@ class RunLogger:
                         if isinstance(entry, dict) and entry.get("id"):
                             agents.add(str(entry["id"]))
             else:
-                summary = (
-                    str(env.payload.get("action") or env.payload.get("code") or env.payload.get("name") or env.kind)
-                )
+                if env.kind == "dag_update":
+                    summary = f"DAG v{env.payload.get('dag_version', '?')}"
+                else:
+                    summary = str(
+                        env.payload.get("action")
+                        or env.payload.get("code")
+                        or env.payload.get("name")
+                        or env.kind
+                    )
                 markers.append(
                     DiscreteEventMarker(
                         seq=env.seq,

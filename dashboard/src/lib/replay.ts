@@ -329,6 +329,29 @@ export function normalizeDagSnapshot(raw: unknown): DagSnapshot | null {
   };
 }
 
+export function extractLatestDagSnapshot(events: EventEnvelope[]): DagSnapshot | null {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    if (events[i].kind === "dag_update") {
+      const normalized = normalizeDagSnapshot(events[i].payload);
+      if (normalized) {
+        return normalized;
+      }
+    }
+  }
+  return null;
+}
+
+export function resolveEffectiveDagSnapshot(
+  mode: DashboardMode,
+  reconstructedDagSnapshot: DagSnapshot | null,
+  liveDagSnapshot: DagSnapshot | null,
+): DagSnapshot | null {
+  if (mode === "replay") {
+    return reconstructedDagSnapshot;
+  }
+  return reconstructedDagSnapshot ?? liveDagSnapshot;
+}
+
 export function extractTelemetrySnapshot(payload: Record<string, unknown>, fallbackTick = 0): TelemetrySnapshot {
   const rawAgents = Array.isArray(payload.agents) ? payload.agents : [];
   const agents = rawAgents.map((item, idx) =>

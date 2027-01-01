@@ -1,4 +1,5 @@
 import type {
+  DagSnapshot,
   DashboardMode,
   DirectiveRecord,
   HealthStatus,
@@ -7,7 +8,7 @@ import type {
   RunSummary,
   TelemetrySnapshot,
 } from "../types/events";
-import { canMutateLiveServer } from "./replay";
+import { canMutateLiveServer, normalizeDagSnapshot } from "./replay";
 
 export class ReplayReadOnlyError extends Error {
   constructor(action: string) {
@@ -87,6 +88,13 @@ export function fetchTelemetry(
 ): Promise<TelemetrySnapshot> {
   const suffix = fresh ? "?fresh=true" : "";
   return requestJson<TelemetrySnapshot>(`/api/telemetry${suffix}`, { method: "GET" }, fetchImpl);
+}
+
+export async function fetchDagSnapshot(
+  fetchImpl: typeof fetch = fetch,
+): Promise<DagSnapshot | null> {
+  const raw = await requestJson<unknown>("/api/dag", { method: "GET" }, fetchImpl);
+  return normalizeDagSnapshot(raw);
 }
 
 export function fetchRuns(fetchImpl: typeof fetch = fetch): Promise<RunSummary[]> {
