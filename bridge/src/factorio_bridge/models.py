@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Annotated, Any, Literal, TypeVar
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 T = TypeVar("T")
 
@@ -121,6 +121,10 @@ class PowerStats(BaseModel):
 class ResearchStats(BaseModel):
     current_research: str | None = None
     research_progress: float = 0.0
+    completed_technologies: EmptyDictAsList[str] = Field(default_factory=list)
+
+
+ResearchStatus = ResearchStats
 
 
 class ReservationArea(BaseModel):
@@ -296,6 +300,7 @@ EventKind = Literal[
     "world_event",
     "alert",
     "dag_update",
+    "llm_call",
 ]
 
 
@@ -396,3 +401,149 @@ class DirectiveRequest(BaseModel):
 class DirectiveAckRequest(BaseModel):
     status: Literal["acknowledged", "failed"] = "acknowledged"
     note: str | None = Field(default=None, max_length=500)
+
+
+class SwarmControlState(BaseModel):
+    goal: str = Field(default="", max_length=500)
+    goal_version: int = Field(default=1, ge=1)
+    preset: str = Field(default="smelting", max_length=64)
+    policy_mode: Literal["gemini", "heuristic"] = "heuristic"
+    llm_frozen: bool = False
+    auto_expand_phases: bool = True
+    budget_cap_usd: float = Field(default=5.0, ge=0.0)
+    max_rpm: int = Field(default=30, ge=1)
+    updated_ts_ms: int = 0
+
+
+class GoalUpdateRequest(BaseModel):
+    goal: str = Field(min_length=1, max_length=500)
+    preset: str | None = Field(default=None, max_length=64)
+    strategy: Literal["append", "replan_tail"] = "replan_tail"
+
+
+class SwarmControlUpdateRequest(BaseModel):
+    goal: str | None = Field(default=None, max_length=500)
+    preset: str | None = Field(default=None, max_length=64)
+    policy_mode: Literal["gemini", "heuristic"] | None = None
+    llm_frozen: bool | None = None
+    auto_expand_phases: bool | None = None
+    budget_cap_usd: float | None = Field(default=None, ge=0.0)
+    max_rpm: int | None = Field(default=None, ge=1)
+
+
+SwarmCommandKind = Literal[
+    "reset_bot",
+    "retry_node",
+    "force_replan",
+    "inject_fault",
+    "save_checkpoint",
+]
+
+
+class SwarmCommandRequest(BaseModel):
+    command: SwarmCommandKind
+    agent_id: str | None = Field(default=None, max_length=64)
+    node_id: str | None = Field(default=None, max_length=64)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class SwarmCommandAckRequest(BaseModel):
+    status: Literal["acknowledged", "failed"] = "acknowledged"
+    note: str | None = Field(default=None, max_length=500)
+
+
+class SwarmCommandRecord(BaseModel):
+    command_id: str
+    command: SwarmCommandKind
+    agent_id: str | None = None
+    node_id: str | None = None
+    note: str | None = None
+    status: Literal["pending", "acknowledged", "failed"] = "pending"
+    created_ts_ms: int
+    updated_ts_ms: int
+    ack_note: str | None = None
+
+
+class LlmCallRecord(BaseModel):
+    agent_id: str = Field(min_length=1, max_length=64)
+    role: str = Field(default="worker", max_length=32)
+    model: str = Field(default="gemini-2.5-flash", max_length=128)
+    purpose: str = Field(default="step", max_length=128)
+    latency_ms: float = Field(default=0.0, ge=0.0)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    cached_tokens: int = Field(default=0, ge=0)
+    est_cost_usd: float = Field(default=0.0, ge=0.0)
+    status: Literal["ok", "error", "rate_limited", "fallback"] = "ok"
+    digest_summary: str | None = Field(default=None, max_length=500)
+    decision: str | None = Field(default=None, max_length=500)
+    rationale: str | None = Field(default=None, max_length=500)
+    error_code: str | None = Field(default=None, max_length=64)
+    ts_ms: int = 0
+
+
+class LlmSummary(BaseModel):
+    total_calls: int = 0
+    error_calls: int = 0
+    rate_limited_calls: int = 0
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
+    total_cached_tokens: int = 0
+    total_est_cost_usd: float = 0.0
+    avg_latency_ms: float = 0.0
+    calls_last_minute: int = 0
+    by_agent: dict[str, int] = Field(default_factory=dict)
+    by_model: dict[str, int] = Field(default_factory=dict)
+    recent_calls: list[LlmCallRecord] = Field(default_factory=list)
+
+
+class CheckpointRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=48, pattern=r"^[A-Za-z0-9_-]{1,48}$")
+
+
+DrillKind = Literal["furnace_loss", "power_outage", "defense_drill"]
+
+
+class DrillRequest(BaseModel):
+    agent_id: str | None = Field(default=None, max_length=64)
+    position: Position | None = None
+
+
+class RunMetadataRequest(BaseModel):
+    goal: str | None = Field(default=None, max_length=500)
+    mode: str | None = Field(default=None, max_length=32)
+    worker_model: str | None = Field(default=None, max_length=128)
+    coordinator_model: str | None = Field(default=None, max_length=128)
+    checkpoint_name: str | None = Field(default=None, max_length=64)
+    tags: list[str] | None = None
+    notes: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("tags")
+    @classmethod
+    def _validate_tags(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if len(value) > 20:
+            raise ValueError("tags may contain at most 20 items.")
+        cleaned: list[str] = []
+        for raw in value:
+            tag = str(raw).strip()
+            if not tag:
+                raise ValueError("tags must contain non-empty strings.")
+            if len(tag) > 64:
+                raise ValueError("each tag must be at most 64 characters.")
+            cleaned.append(tag)
+        return cleaned
+
+
+class RunMetadataRecord(BaseModel):
+    run_id: str
+    started_ts_ms: int = 0
+    goal: str = ""
+    mode: str = ""
+    worker_model: str = ""
+    coordinator_model: str = ""
+    checkpoint_name: str = ""
+    tags: list[str] = Field(default_factory=list)
+    notes: str = ""
+    updated_ts_ms: int = 0

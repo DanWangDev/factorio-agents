@@ -20,11 +20,17 @@ from factorio_bridge.models import (
     AgentSummary,
     BatchRequest,
     BatchResponse,
+    CheckpointRequest,
     DirectiveAckRequest,
     DirectiveRecord,
     DirectiveRequest,
+    DrillKind,
+    DrillRequest,
     ErrorDetail,
+    GoalUpdateRequest,
     HealthStatus,
+    LlmCallRecord,
+    LlmSummary,
     OverlayRequest,
     ReservationRecord,
     ReservationRenewRequest,
@@ -32,8 +38,15 @@ from factorio_bridge.models import (
     ReservationResponse,
     RunEventsPage,
     RunIndex,
+    RunMetadataRecord,
+    RunMetadataRequest,
     RunSummary,
     SpawnAgentRequest,
+    SwarmCommandAckRequest,
+    SwarmCommandRecord,
+    SwarmCommandRequest,
+    SwarmControlState,
+    SwarmControlUpdateRequest,
     TelemetrySnapshot,
 )
 from factorio_bridge.rcon_client import PriorityRconClient, load_rcon_config, parse_env_file
@@ -122,6 +135,57 @@ def create_app(
     @app.post("/api/dag", response_model=DagSnapshot)
     async def post_dag(req: DagSnapshot) -> dict[str, Any]:
         return await active_broker.publish_dag_snapshot(req)
+
+    @app.post("/api/dag/goal")
+    async def post_dag_goal(req: GoalUpdateRequest) -> dict[str, Any]:
+        return await active_broker.update_goal(req)
+
+    @app.get("/api/swarm/control", response_model=SwarmControlState)
+    async def get_swarm_control() -> SwarmControlState:
+        return active_broker.get_swarm_control()
+
+    @app.post("/api/swarm/control", response_model=SwarmControlState)
+    async def post_swarm_control(req: SwarmControlUpdateRequest) -> SwarmControlState:
+        return await active_broker.update_swarm_control(req)
+
+    @app.get("/api/swarm/commands", response_model=list[SwarmCommandRecord])
+    async def get_swarm_commands(status: str | None = Query(default=None)) -> list[SwarmCommandRecord]:
+        return active_broker.list_swarm_commands(status=status)
+
+    @app.post("/api/swarm/commands", response_model=SwarmCommandRecord, status_code=201)
+    async def post_swarm_command(req: SwarmCommandRequest) -> SwarmCommandRecord:
+        return await active_broker.enqueue_swarm_command(req)
+
+    @app.post("/api/swarm/commands/{command_id}/ack", response_model=SwarmCommandRecord)
+    async def post_swarm_command_ack(
+        command_id: str,
+        req: SwarmCommandAckRequest | None = None,
+    ) -> SwarmCommandRecord:
+        body = req if req is not None else SwarmCommandAckRequest()
+        return await active_broker.ack_swarm_command(
+            command_id,
+            status=body.status,
+            note=body.note,
+        )
+
+    @app.post("/api/telemetry/llm", response_model=LlmCallRecord, status_code=201)
+    async def post_telemetry_llm(req: LlmCallRecord) -> LlmCallRecord:
+        return await active_broker.record_llm_call(req)
+
+    @app.get("/api/telemetry/llm/summary", response_model=LlmSummary)
+    async def get_telemetry_llm_summary(recent_limit: int = Query(default=20, ge=1, le=100)) -> LlmSummary:
+        return active_broker.get_llm_summary(recent_limit=recent_limit)
+
+    @app.post("/api/checkpoints")
+    async def post_checkpoint(req: CheckpointRequest) -> dict[str, Any]:
+        return await active_broker.save_checkpoint(req)
+
+    @app.post("/api/drills/{kind}")
+    async def post_drill(
+        kind: DrillKind,
+        req: DrillRequest | None = None,
+    ) -> dict[str, Any]:
+        return await active_broker.trigger_drill(kind, req)
 
     @app.post("/api/reset")
     async def post_reset() -> dict[str, Any]:
@@ -219,6 +283,34 @@ def create_app(
     @app.get("/api/runs", response_model=list[RunSummary])
     async def get_runs() -> list[RunSummary]:
         return active_broker.run_logger.list_runs()
+
+    @app.get("/api/runs/{run_id:path}/metadata", response_model=RunMetadataRecord)
+    async def get_run_metadata(run_id: str) -> RunMetadataRecord:
+        try:
+            return await active_broker.get_run_metadata_async(run_id)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=ErrorDetail(
+                    code="INVALID_RUN_ID",
+                    message=str(exc),
+                    hint="Use a run_id matching ^[A-Za-z0-9_-]{1,64}$.",
+                ).model_dump(),
+            ) from exc
+
+    @app.post("/api/runs/{run_id:path}/metadata", response_model=RunMetadataRecord)
+    async def post_run_metadata(run_id: str, req: RunMetadataRequest) -> RunMetadataRecord:
+        try:
+            return await active_broker.upsert_run_metadata(run_id, req)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=ErrorDetail(
+                    code="INVALID_RUN_ID",
+                    message=str(exc),
+                    hint="Use a run_id matching ^[A-Za-z0-9_-]{1,64}$.",
+                ).model_dump(),
+            ) from exc
 
     @app.get("/api/runs/{run_id:path}/index", response_model=RunIndex)
     async def get_run_index(run_id: str) -> RunIndex:

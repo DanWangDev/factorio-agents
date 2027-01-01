@@ -12,6 +12,16 @@ Base URL default: `http://127.0.0.1:8000`.
 | `GET` | `/api/telemetry?fresh=false` | Returns the latest `TelemetrySnapshot` (cached from the 2 Hz poller or polled live when `fresh=true`). |
 | `GET` | `/api/dag` | Returns the latest published `DagSnapshot` (or `null` when no Milestone DAG is active). |
 | `POST` | `/api/dag` | Validates and publishes a `DagSnapshot`, emitting `EventEnvelope(kind="dag_update")` onto `WS /ws/events`, `RunLogger`, and `EventSink`s. |
+| `POST` | `/api/dag/goal` | Updates the active swarm goal (`goal`, optional `preset`, `strategy`: `"append" \| "replan_tail"`), increments `goal_version`, and emits a `control` event (`action="goal_updated"`). |
+| `GET` | `/api/swarm/control` | Returns the live `SwarmControlState` (`goal`, `goal_version`, `preset`, `policy_mode`, `llm_frozen`, `auto_expand_phases`, `budget_cap_usd`, `max_rpm`). |
+| `POST` | `/api/swarm/control` | Partially updates `SwarmControlState` (e.g., freezing LLM calls or switching policy mode to `"heuristic"`). |
+| `GET` | `/api/swarm/commands?status=pending` | Lists queued or acknowledged `SwarmCommandRecord` operator commands. |
+| `POST` | `/api/swarm/commands` | Enqueues a swarm command (`reset_bot`, `retry_node`, `force_replan`, `inject_fault`, `save_checkpoint`). Returns `201`. |
+| `POST` | `/api/swarm/commands/{command_id}/ack` | Marks a queued swarm command `"acknowledged"` or `"failed"` with an optional `note`. |
+| `POST` | `/api/telemetry/llm` | Records an `LlmCallRecord` (tokens, latency, estimated USD cost, status, rationale) and emits `EventEnvelope(kind="llm_call")`. Returns `201`. |
+| `GET` | `/api/telemetry/llm/summary` | Returns rolling `LlmSummary` (totals, error/rate-limit counts, RPM, per-agent/model breakdown, recent calls). |
+| `POST` | `/api/checkpoints` | Triggers a Factorio `game.server_save(name)` checkpoint (`^[A-Za-z0-9_-]{1,48}$`) and records it in run metadata. |
+| `POST` | `/api/drills/{kind}` | Admin-only sandboxed crisis drill (`furnace_loss`, `power_outage`, `defense_drill`); never touches human-owned structures and is excluded from default MCP tools. |
 | `POST` | `/api/reset` | Clears in-memory directives/pause state, rotates `RunLogger` atomically to a fresh `runs/<run_id>.jsonl`, and reconciles Lua state. |
 | `GET` | `/api/agents` | Lists all active agents reconciled from authoritative Lua `storage.agents`. |
 | `POST` | `/api/agents` | Spawns an agent (`agent_id`, optional `parent_agent_id`, `role`, `color`, `starter_kit`: `"freeplay" \| "empty"`, `position`, `force`, `reflex_retreat_on_damage`: `true \| false`). Returns `201`. |
@@ -29,6 +39,8 @@ Base URL default: `http://127.0.0.1:8000`.
 | `POST` | `/api/reservations/{reservation_id}/renew` | Extends an active reservation's heartbeat TTL (`{"ttl_s": 120.0}`). |
 | `DELETE` | `/api/reservations/{reservation_id}` | Releases an active reservation and updates Factorio zone overlays. |
 | `GET` | `/api/runs` | Lists recorded `runs/*.jsonl` files with active status, byte size, and mtime. |
+| `GET` | `/api/runs/{run_id}/metadata` | Returns structured `RunMetadataRecord` (goal, mode, models, checkpoint, tags, notes) from SQLite/in-memory store. |
+| `POST` | `/api/runs/{run_id}/metadata` | Upserts `RunMetadataRequest` fields for `run_id` into SQLite `runs` table and emits a `control` event. |
 | `GET` | `/api/runs/{run_id}/index` | Returns tick range, duration, agent list, and discrete event markers for replay scrubbing (`run_id` validated against `^[A-Za-z0-9_-]{1,64}$`). |
 | `GET` | `/api/runs/{run_id}/events?after_seq=0&limit=500&stride=1` | Cursor-paged replay stream via sparse byte-offset index. `stride` downsamples `telemetry` snapshots while preserving all discrete events. |
 
@@ -48,7 +60,7 @@ Every JSONL line in `runs/<run_id>.jsonl` and every WebSocket text frame shares 
 }
 ```
 
-- **Current `kind` values:** `"telemetry"`, `"agent_action"`, `"agent_thought"`, `"control"`, `"error"`, `"map_landmark"`, `"reservation"`, `"world_event"` (bounded Factorio ring-buffer events: `entity_damaged`, `entity_died`, `reflex_retreat`, `task_failed`), `"alert"` (chunk-coalesced incidents from `AlertCoalescer`: `SECTOR_ATTACKED`, `ENTITY_LOST`, `REFLEX_RETREAT`, `TASK_FAILED`), and `"dag_update"` (reserved for Phase 2 planning/DAG updates per [ADR 0006](adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md)); consumers should ignore or render unknown kinds gracefully.
+- **Current `kind` values:** `"telemetry"`, `"agent_action"`, `"agent_thought"`, `"control"`, `"error"`, `"map_landmark"`, `"reservation"`, `"world_event"` (bounded Factorio ring-buffer events: `entity_damaged`, `entity_died`, `reflex_retreat`, `task_failed`, `research_finished`), `"alert"` (chunk-coalesced incidents from `AlertCoalescer`: `SECTOR_ATTACKED`, `ENTITY_LOST`, `REFLEX_RETREAT`, `TASK_FAILED`), `"dag_update"` (Milestone DAG updates per [ADR 0006](adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md)), and `"llm_call"` (structured Coordinator/Worker LLM token, latency, and cost telemetry); consumers should ignore or render unknown kinds gracefully.
 - **Backpressure:** Each WebSocket client has a bounded 64-frame queue and 5 s send timeout. Oldest `telemetry` frames are dropped first; slow consumers blocking discrete events are closed with code `1008`.
 - **SDK streaming:** `FactorioAgentClient.stream_events(after_seq=...)` replays missed events via `/api/runs/{run_id}/events` and seamlessly continues over `WS /ws/events` without duplicating `seq` numbers.
 
@@ -75,7 +87,7 @@ All MCP tools return compact JSON (`< 2 KB` typical) and default `agent_id` to t
 | Tool | Category | Async | Key parameters |
 | :--- | :--- | :---: | :--- |
 | `move_to` | movement | Yes | `x`, `y`, `radius=1.0`, `await_completion=true`, `timeout_s=20` |
-| `mine_nearest` | gathering | Yes | `resource` or `name` (natural entities only), `count=1`, `radius=10.0`, `await_completion=true` |
+| `mine_nearest` | gathering | Yes | `resource`, `name`, or `entity_type` (`resource\|tree\|simple-entity`; natural entities only), `count=1`, `radius=10.0`, `await_completion=true` |
 | `craft_item` | crafting | Yes | `recipe`, `count=1`, `await_completion=true` |
 | `place_entity` | building | No | `name`, `x`, `y`, `direction="north"` (`north\|east\|south\|west`) |
 | `rotate_entity` | building | No | `unit_number` or `(x, y)`, `direction` or `reverse=false` |
@@ -91,6 +103,7 @@ All MCP tools return compact JSON (`< 2 KB` typical) and default `agent_id` to t
 | `scan_resources` | inspection | No | `radius=48`, `resource=null`, `limit=10`, optional `(x, y)` |
 | `scan_entities` | inspection | No | `radius=32`, `name`, `type`, `force`, `limit=25`, `offset=0`, optional `(x, y)` |
 | `scan_hostiles` | inspection | No | `radius=48` (max `64`), `limit=20` (max `30`), optional `(x, y)` — distance-sorted enemy units, spawners, and worms |
+| `scan_water_edges` | inspection | No | `radius=48` (max `64`), `limit=8` (max `20`), optional `(x, y)` — distance-sorted valid `offshore-pump` shoreline placements with `output_position` |
 | `inspect_entity` | inspection | No | `unit_number` or `(x, y)` — returns health, status, inventories, recipe, owner, and `electric_network_id` (when connected to an electric network) |
 | `check_placement` | inspection | No | `name`, `x`, `y`, `direction="north"` |
 | `get_recipes` | inspection | No | `category`, `craftable_only=false`, `search`, `limit=20`, `offset=0` |
@@ -120,11 +133,15 @@ All REST, SDK (`FactorioApiError`), and MCP errors follow `{ "ok": false, "error
 | `AGENT_NOT_FOUND` / `AGENT_ALREADY_EXISTS` | `404` / `409` | Target `agent_id` missing or duplicate. Inspect `/api/agents` or pick a new ID. |
 | `AGENT_PAUSED` | `409` | Agent is paused by an operator; actions and `await_completion` stop immediately. |
 | `DIRECTIVE_NOT_FOUND` | `404` | Directive ID not found for agent. Read `pending_directives` from `get_agent_state`. |
+| `COMMAND_NOT_FOUND` | `404` | Swarm command ID not found. List active commands via `GET /api/swarm/commands`. |
+| `CHECKPOINT_FAILED` | `400` | `game.server_save(name)` failed in Factorio. Ensure multiplayer server mode and a writable saves directory. |
+| `SURFACE_NOT_FOUND` | `400` | No active Factorio surface (`nauvis`) is loaded for the requested admin drill. |
 | `INVALID_PARAMS` / `UNKNOWN_ACTION` | `422` / `400` | Invalid parameter types, numeric direction, or unknown action name. Follow `error.hint`. |
 | `OUT_OF_REACH` | `400` | Target exceeds reach distance (~2.7 tiles resource, ~10 tiles build/interact). Call `move_to` closer. |
 | `COLLISION` | `400` | Build tile blocked. Retry at `details.nearest_valid_position` or call `check_placement`. |
 | `MISSING_ITEM` / `INSUFFICIENT_ITEMS` / `INVENTORY_FULL` | `400` | Missing crafting/building items (`details.missing`), missing `repair-pack`, or full character inventory. |
 | `INVALID_TARGET` / `NOT_REPAIRABLE` / `NOT_DAMAGED` | `400` | Wrong entity category, non-repairable entity/character, or target already at full health. |
+| `HUMAN_OWNED_ENTITY` | `400` | Target entity was placed by a human player and is protected from bot `pick_up_entity`, `rotate_entity`, `set_recipe`, and `take_items`. |
 | `RESOURCE_NOT_FOUND` / `ENTITY_NOT_FOUND` | `400` | No matching resource or entity in range. Call `scan_resources` or `scan_entities`. |
 | `REQUIRES_FLUID` / `CANNOT_HAND_CRAFT` / `RECIPE_LOCKED` | `400` | Resource needs mining fluid or recipe cannot be hand-crafted / is locked. |
 | `PATH_BLOCKED` | `400` | `request_path` could not reach destination; pick an unobstructed waypoint. |

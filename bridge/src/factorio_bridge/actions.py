@@ -100,6 +100,10 @@ class MineNearestParams(AsyncActionParams):
         min_length=1,
         description="Optional non-resource minable entity name (e.g. tree or rock).",
     )
+    entity_type: Literal["resource", "tree", "simple-entity"] | None = Field(
+        default=None,
+        description="Optional natural entity type filter ('resource', 'tree', or 'simple-entity' for rocks).",
+    )
     count: int = Field(
         default=1,
         ge=1,
@@ -235,6 +239,13 @@ class ScanHostilesParams(ActionParams):
     y: float | None = Field(default=None, description="Optional scan center Y (defaults to agent position).")
 
 
+class ScanWaterEdgesParams(ActionParams):
+    radius: float = Field(default=48.0, gt=0.0, le=64.0, description="Scan radius in tiles (<= 64).")
+    limit: int = Field(default=8, ge=1, le=20, description="Max valid offshore-pump shoreline placements (<= 20).")
+    x: float | None = Field(default=None, description="Optional scan center X (defaults to agent position).")
+    y: float | None = Field(default=None, description="Optional scan center Y (defaults to agent position).")
+
+
 class InspectEntityParams(TargetEntityParams):
     pass
 
@@ -362,6 +373,20 @@ class ScanHostilesResult(BaseModel):
     radius: float
     total: int = 0
     hostiles: EmptyDictAsList[HostileEntity] = Field(default_factory=list)
+
+
+class WaterEdgePlacement(BaseModel):
+    position: Position
+    direction: Direction = "north"
+    distance: float
+    output_position: Position
+
+
+class ScanWaterEdgesResult(BaseModel):
+    origin: Position
+    radius: float
+    total: int = 0
+    placements: EmptyDictAsList[WaterEdgePlacement] = Field(default_factory=list)
 
 
 class RecipeItemAmount(BaseModel):
@@ -546,6 +571,13 @@ _SPECS: tuple[ActionSpec, ...] = (
         category="inspection",
         params_model=ScanHostilesParams,
         response_model=ScanHostilesResult,
+    ),
+    ActionSpec(
+        name="scan_water_edges",
+        description="Scan shoreline tiles within radius <= 64 for valid offshore-pump placements sorted by distance.",
+        category="inspection",
+        params_model=ScanWaterEdgesParams,
+        response_model=ScanWaterEdgesResult,
     ),
     ActionSpec(
         name="inspect_entity",

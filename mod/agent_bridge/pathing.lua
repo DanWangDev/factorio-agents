@@ -144,22 +144,65 @@ local function finish_walk_task(agent, status, result, err_obj)
   }
 end
 
-local function submit_path_request(agent, task_id, goal, radius, retries)
+local function has_overlapping_character(surface, char, pos)
+  local ok, chars = pcall(function()
+    return surface.find_entities_filtered({
+      position = pos,
+      radius = 0.9,
+      type = "character",
+    })
+  end)
+  if not ok or type(chars) ~= "table" then
+    return false
+  end
+  for _, other in ipairs(chars) do
+    if other and other.valid and other ~= char then
+      return true
+    end
+  end
+  return false
+end
+
+local function resolve_non_overlapping_pos(surface, char, pos)
+  if not has_overlapping_character(surface, char, pos) then
+    return pos, false
+  end
+  local ok, clear_pos = pcall(function()
+    return surface.find_non_colliding_position("character", pos, 4, 0.25)
+  end)
+  if ok and clear_pos then
+    return { x = clear_pos.x, y = clear_pos.y }, true
+  end
+  return pos, false
+end
+
+local function submit_path_request(agent, task_id, goal, radius, retries, force_clear_start)
   local char = agent.entity
   if not char or not char.valid then
     return nil
   end
   local surface = char.surface
+  local start_pos = char.position
+  local used_clear_start = false
+  if force_clear_start or has_overlapping_character(surface, char, start_pos) then
+    start_pos, used_clear_start = resolve_non_overlapping_pos(surface, char, start_pos)
+  end
+  local goal_pos = goal
+  local used_clear_goal = false
+  if has_overlapping_character(surface, char, goal_pos) then
+    goal_pos, used_clear_goal = resolve_non_overlapping_pos(surface, char, goal_pos)
+  end
+
   local req_id = surface.request_path({
     bounding_box = char.prototype.collision_box,
     collision_mask = char.prototype.collision_mask,
-    start = char.position,
-    goal = goal,
+    start = start_pos,
+    goal = goal_pos,
     force = char.force,
     radius = radius,
     pathfind_flags = {
       allow_destroy_friendly_entities = false,
-      cache = true,
+      cache = not (used_clear_start or used_clear_goal),
       no_break = false,
     },
     can_open_gates = true,
@@ -173,6 +216,8 @@ local function submit_path_request(agent, task_id, goal, radius, retries)
       goal = { x = goal.x, y = goal.y },
       radius = radius,
       retries = retries or 0,
+      used_clear_start = used_clear_start,
+      clear_start = used_clear_start and { x = start_pos.x, y = start_pos.y } or nil,
     }
   end
   return req_id
@@ -347,6 +392,12 @@ function M.on_path_finished(event)
     local waypoints = {}
     local total_len = 0
     local prev = agent.entity.position
+    if req.clear_start then
+      local cs = { x = req.clear_start.x, y = req.clear_start.y }
+      total_len = total_len + distance_2d(prev, cs)
+      waypoints[#waypoints + 1] = cs
+      prev = cs
+    end
     for _, node in ipairs(event.path) do
       if node and node.position then
         local wp = { x = node.position.x, y = node.position.y }

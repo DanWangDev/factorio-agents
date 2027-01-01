@@ -97,6 +97,7 @@ local function ensure_storage()
   storage.agents = storage.agents or {}
   storage.spectators = storage.spectators or {}
   storage.entity_owners = storage.entity_owners or {}
+  storage.human_entities = storage.human_entities or {}
   storage.tracked_poles = storage.tracked_poles or {}
   storage.landmarks = storage.landmarks or {}
   storage.path_requests = storage.path_requests or {}
@@ -726,6 +727,259 @@ local function handle_scan_hostiles(req)
   return make_ok(req.req_id, scan.scan_hostiles(agent, req.params or {}))
 end
 
+local function handle_scan_water_edges(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  return make_ok(req.req_id, scan.scan_water_edges(agent, req.params or {}))
+end
+
+local function handle_save_checkpoint(req)
+  local params = req.params or {}
+  local name = params.name
+  if type(name) ~= "string" or #name < 1 or #name > 48 or not name:match("^[A-Za-z0-9_-]+$") then
+    return make_err(
+      req.req_id,
+      "INVALID_PARAMS",
+      "Checkpoint name must match ^[A-Za-z0-9_-]{1,48}$",
+      { name = name },
+      "Provide a safe checkpoint name using letters, digits, underscores, or hyphens (1..48 chars)."
+    )
+  end
+  local ok_save, save_err = pcall(function()
+    game.server_save(name)
+  end)
+  if not ok_save then
+    return make_err(
+      req.req_id,
+      "CHECKPOINT_FAILED",
+      "game.server_save failed: " .. tostring(save_err),
+      { name = name },
+      "Ensure Factorio is running as a multiplayer server with a writable saves directory."
+    )
+  end
+  return make_ok(req.req_id, {
+    saved = true,
+    name = name,
+    tick = game.tick,
+  })
+end
+
+local function is_human_owned_entity(entity)
+  local unit_num = entity and entity.unit_number
+  return unit_num ~= nil and storage.human_entities ~= nil and storage.human_entities[unit_num] == true
+end
+
+local function find_drill_target_entity(surface, entity_name, preferred_agent_id, origin_pos)
+  local candidates = surface.find_entities_filtered({ name = entity_name, force = "player" })
+  local best_pref = nil
+  local best_owned = nil
+  local best_pref_d = math.huge
+  local best_owned_d = math.huge
+
+  for _, ent in ipairs(candidates) do
+    if ent and ent.valid and not is_human_owned_entity(ent) then
+      local owner = ent.unit_number and storage.entity_owners and storage.entity_owners[ent.unit_number] or nil
+      local is_human_label = type(owner) == "string" and owner:sub(1, 6) == "human:"
+      if owner ~= nil and not is_human_label then
+        local dx = ent.position.x - origin_pos.x
+        local dy = ent.position.y - origin_pos.y
+        local d = math.sqrt(dx * dx + dy * dy)
+        if preferred_agent_id ~= nil then
+          if owner == preferred_agent_id and d < best_pref_d then
+            best_pref_d = d
+            best_pref = ent
+          end
+        elseif d < best_owned_d then
+          best_owned_d = d
+          best_owned = ent
+        end
+      end
+    end
+  end
+  if preferred_agent_id ~= nil then
+    return best_pref
+  end
+  return best_owned
+end
+
+local function handle_trigger_drill(req)
+  local params = req.params or {}
+  local kind = params.kind
+  if kind ~= "furnace_loss" and kind ~= "power_outage" and kind ~= "defense_drill" then
+    return make_err(
+      req.req_id,
+      "INVALID_PARAMS",
+      "Unknown drill kind: " .. tostring(kind),
+      { kind = kind },
+      "Use kind in {'furnace_loss', 'power_outage', 'defense_drill'}."
+    )
+  end
+
+  local surface = game.surfaces["nauvis"] or game.surfaces[1]
+  if not surface then
+    return make_err(req.req_id, "SURFACE_NOT_FOUND", "No active surface available", {}, "Verify world is loaded.")
+  end
+
+  local preferred_agent_id = type(params.agent_id) == "string" and params.agent_id ~= "" and params.agent_id or nil
+  local origin = { x = 0, y = 0 }
+  if type(params.position) == "table" and tonumber(params.position.x) and tonumber(params.position.y) then
+    origin = { x = tonumber(params.position.x), y = tonumber(params.position.y) }
+  elseif preferred_agent_id and storage.agents[preferred_agent_id] and storage.agents[preferred_agent_id].entity and storage.agents[preferred_agent_id].entity.valid then
+    local apos = storage.agents[preferred_agent_id].entity.position
+    origin = { x = apos.x, y = apos.y }
+  end
+
+  if kind == "furnace_loss" then
+    local target = find_drill_target_entity(surface, "stone-furnace", preferred_agent_id, origin)
+    if not target then
+      return make_err(
+        req.req_id,
+        "ENTITY_NOT_FOUND",
+        "No eligible non-human stone-furnace found for furnace_loss drill",
+        { kind = kind, agent_id = preferred_agent_id },
+        "Build an agent-owned stone-furnace before triggering furnace_loss."
+      )
+    end
+    local unit_num = target.unit_number
+    local owner = unit_num and storage.entity_owners and storage.entity_owners[unit_num] or nil
+    local pos = { x = round2(target.position.x), y = round2(target.position.y) }
+    local ok_die = pcall(function()
+      target.die("enemy")
+    end)
+    if (not ok_die) or target.valid then
+      pcall(function()
+        target.destroy({ raise_destroy = true })
+      end)
+    end
+    return make_ok(req.req_id, {
+      triggered = true,
+      kind = "furnace_loss",
+      entity_name = "stone-furnace",
+      unit_number = unit_num,
+      owner_agent_id = owner,
+      position = pos,
+      tick = game.tick,
+    })
+  end
+
+  if kind == "power_outage" then
+    local pole = find_drill_target_entity(surface, "small-electric-pole", preferred_agent_id, origin)
+    if pole then
+      local unit_num = pole.unit_number
+      local owner = unit_num and storage.entity_owners and storage.entity_owners[unit_num] or nil
+      local pos = { x = round2(pole.position.x), y = round2(pole.position.y) }
+      local ok_die = pcall(function()
+        pole.die("enemy")
+      end)
+      if (not ok_die) or pole.valid then
+        pcall(function()
+          pole.destroy({ raise_destroy = true })
+        end)
+      end
+      return make_ok(req.req_id, {
+        triggered = true,
+        kind = "power_outage",
+        mode = "pole_destroyed",
+        entity_name = "small-electric-pole",
+        unit_number = unit_num,
+        owner_agent_id = owner,
+        position = pos,
+        tick = game.tick,
+      })
+    end
+
+    local boiler = find_drill_target_entity(surface, "boiler", preferred_agent_id, origin)
+    if boiler then
+      local fuel_inv = scan.get_fuel_inventory_safe(boiler)
+      local drained = 0
+      if fuel_inv and fuel_inv.valid then
+        local contents = fuel_inv.get_contents()
+        if type(contents) == "table" then
+          for k, v in pairs(contents) do
+            if type(v) == "table" and type(v.name) == "string" then
+              drained = drained + (v.count or 0)
+            elseif type(k) == "string" and type(v) == "number" then
+              drained = drained + v
+            end
+          end
+        end
+        pcall(function()
+          fuel_inv.clear()
+        end)
+      end
+      return make_ok(req.req_id, {
+        triggered = true,
+        kind = "power_outage",
+        mode = "boiler_fuel_drained",
+        entity_name = "boiler",
+        unit_number = boiler.unit_number,
+        owner_agent_id = boiler.unit_number and storage.entity_owners and storage.entity_owners[boiler.unit_number] or nil,
+        position = { x = round2(boiler.position.x), y = round2(boiler.position.y) },
+        drained_fuel = drained,
+        tick = game.tick,
+      })
+    end
+
+    return make_err(
+      req.req_id,
+      "ENTITY_NOT_FOUND",
+      "No eligible non-human small-electric-pole or boiler found for power_outage drill",
+      { kind = kind, agent_id = preferred_agent_id },
+      "Build an agent-owned power pole or boiler before triggering power_outage."
+    )
+  end
+
+  -- defense_drill: spawn 2 small-biter units ~22 tiles from origin and command attack_area
+  local offsets = {
+    { x = 22, y = 0 },
+    { x = 22, y = 3 },
+  }
+  local spawned = {}
+  for _, off in ipairs(offsets) do
+    local cand = { x = origin.x + off.x, y = origin.y + off.y }
+    local spawn_pos = surface.find_non_colliding_position("small-biter", cand, 16, 0.5) or cand
+    local ok_ent, ent = pcall(function()
+      return surface.create_entity({
+        name = "small-biter",
+        position = spawn_pos,
+        force = "enemy",
+      })
+    end)
+    if ok_ent and ent and ent.valid then
+      pcall(function()
+        local cmd_type = (defines and defines.command and defines.command.attack_area) or 2
+        local cmd = {
+          type = cmd_type,
+          destination = { x = origin.x, y = origin.y },
+          radius = 12,
+        }
+        if ent.commandable then
+          ent.commandable.set_command(cmd)
+        elseif ent.set_command then
+          ent.set_command(cmd)
+        end
+      end)
+      spawned[#spawned + 1] = {
+        unit_number = ent.unit_number,
+        name = ent.name,
+        position = { x = round2(ent.position.x), y = round2(ent.position.y) },
+      }
+    end
+  end
+
+  return make_ok(req.req_id, {
+    triggered = true,
+    kind = "defense_drill",
+    spawned_count = #spawned,
+    units = spawned,
+    destination = { x = round2(origin.x), y = round2(origin.y) },
+    tick = game.tick,
+  })
+end
+
 local function handle_inspect_entity(req)
   local agent_id = req.agent_id or (req.params and req.params.agent_id)
   local agent, err = require_agent(req.req_id, agent_id)
@@ -796,6 +1050,12 @@ end
 
 local ACTION_HANDLERS
 
+local BATCH_DISALLOWED_ACTIONS = {
+  batch = true,
+  save_checkpoint = true,
+  trigger_drill = true,
+}
+
 local function handle_batch(req)
   local params = req.params or {}
   local ops = params.ops
@@ -820,13 +1080,13 @@ local function handle_batch(req)
         "Provide { agent_id, action, params } for every batch entry."
       )
     end
-    if op.action == "batch" then
+    if BATCH_DISALLOWED_ACTIONS[op.action] then
       return make_err(
         req.req_id,
         "INVALID_PARAMS",
-        "Recursive 'batch' inside 'batch' is not allowed",
-        { index = i },
-        "Flatten operations into a single batch request (max 16 ops)."
+        "Action '" .. op.action .. "' is not allowed inside 'batch'",
+        { index = i, action = op.action },
+        "Only gameplay actions may be dispatched via batch (no recursive batch or admin RPCs)."
       )
     end
   end
@@ -919,6 +1179,7 @@ ACTION_HANDLERS = {
   scan_resources = handle_scan_resources,
   scan_entities = handle_scan_entities,
   scan_hostiles = handle_scan_hostiles,
+  scan_water_edges = handle_scan_water_edges,
   inspect_entity = handle_inspect_entity,
   check_placement = handle_check_placement,
   get_recipes = handle_get_recipes,
@@ -929,6 +1190,9 @@ ACTION_HANDLERS = {
   sync_zone_overlays = handle_sync_zone_overlays,
   -- PR-7 single-tick batched RPC
   batch = handle_batch,
+  -- PR-9 admin checkpoint & crisis drills (never exposed in default gameplay MCP tools)
+  save_checkpoint = handle_save_checkpoint,
+  trigger_drill = handle_trigger_drill,
 }
 
 local function dispatch_rpc(raw_param)
@@ -998,8 +1262,18 @@ local function handle_entity_built(event)
   if not entity or not entity.valid then
     return
   end
-  if entity.unit_number and storage.pending_build_agent_id then
-    storage.entity_owners[entity.unit_number] = storage.pending_build_agent_id
+  if entity.unit_number then
+    if storage.pending_build_agent_id then
+      storage.entity_owners[entity.unit_number] = storage.pending_build_agent_id
+    elseif event.player_index ~= nil then
+      local player = game.get_player(event.player_index)
+      local pname = (player and player.valid and player.name) or tostring(event.player_index)
+      storage.entity_owners[entity.unit_number] = "human:" .. pname
+      storage.human_entities[entity.unit_number] = true
+    elseif entity.force and entity.force.name == "player" then
+      storage.entity_owners[entity.unit_number] = "human:robot"
+      storage.human_entities[entity.unit_number] = true
+    end
   end
   if entity.type == "electric-pole" and entity.unit_number then
     storage.tracked_poles[entity.unit_number] = entity
@@ -1058,8 +1332,20 @@ local function handle_entity_damaged(event)
     return
   end
 
+  local raw_final_dmg = event.final_damage_amount
+  if raw_final_dmg == nil then
+    raw_final_dmg = event.original_damage_amount or 0
+  end
+  if raw_final_dmg <= 0 then
+    return
+  end
+
   local unit_num = entity.unit_number
   local owner_agent_id = unit_num and storage.entity_owners[unit_num] or nil
+  if type(entity.name) == "string" and entity.name:find("^crash%-site%-") and owner_agent_id == nil then
+    return
+  end
+
   local damaged_agent_id, damaged_agent = find_agent_for_entity(entity, unit_num)
 
   local cause = event.cause
@@ -1173,6 +1459,7 @@ local function handle_entity_removed(event, reason)
 
   if unit_num then
     storage.entity_owners[unit_num] = nil
+    storage.human_entities[unit_num] = nil
     storage.tracked_poles[unit_num] = nil
   end
 
@@ -1181,10 +1468,25 @@ local function handle_entity_removed(event, reason)
   end
 end
 
+local function handle_research_finished(event)
+  ensure_storage()
+  local research = event and event.research
+  local tech_name = (research and research.name) or nil
+  if type(tech_name) == "string" and tech_name ~= "" then
+    world_events.push("research_finished", {
+      technology = tech_name,
+      details = { technology = tech_name },
+    })
+  end
+end
+
 script.on_event(defines.events.on_built_entity, handle_entity_built)
 script.on_event(defines.events.on_robot_built_entity, handle_entity_built)
 script.on_event(defines.events.script_raised_built, handle_entity_built)
 script.on_event(defines.events.on_entity_damaged, handle_entity_damaged)
+if defines.events.on_research_finished then
+  script.on_event(defines.events.on_research_finished, handle_research_finished)
+end
 
 script.on_event(defines.events.on_entity_died, function(event)
   handle_entity_removed(event, "died")
