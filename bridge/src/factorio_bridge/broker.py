@@ -11,6 +11,7 @@ import pathlib
 import re
 import time
 import uuid
+from collections.abc import Sequence
 from typing import Any, Protocol
 
 from pydantic import ValidationError
@@ -23,8 +24,13 @@ from factorio_bridge.actions import (
     format_validation_error,
     validate_action_params,
 )
+from factorio_bridge.alerts import AlertCoalescer
+from factorio_bridge.event_store import EventSink
 from factorio_bridge.models import (
     AgentSummary,
+    BatchOpResult,
+    BatchRequest,
+    BatchResponse,
     DirectiveRecord,
     DiscreteEventMarker,
     ErrorDetail,
@@ -40,6 +46,7 @@ from factorio_bridge.models import (
     RunIndex,
     RunSummary,
     TelemetrySnapshot,
+    WorldEventRecord,
 )
 from factorio_bridge.rcon_client import (
     PRIORITY_ACTION,
@@ -554,6 +561,8 @@ class FactorioBroker:
         *,
         ws_manager: WsClientManager | None = None,
         reservations: ReservationManager | None = None,
+        alert_coalescer: AlertCoalescer | None = None,
+        event_sinks: Sequence[EventSink] | None = None,
         poll_interval_s: float = 0.5,
         task_poll_interval_s: float = 0.15,
     ) -> None:
@@ -561,6 +570,9 @@ class FactorioBroker:
         self.run_logger = run_logger
         self.ws_manager = ws_manager or WsClientManager()
         self.reservations = reservations if reservations is not None else ReservationManager()
+        self.alert_coalescer = alert_coalescer if alert_coalescer is not None else AlertCoalescer()
+        self._event_sinks: list[EventSink] = list(event_sinks or ())
+        self._owned_closers: list[Any] = []
         self._poll_interval_s = poll_interval_s
         self._task_poll_interval_s = task_poll_interval_s
 
@@ -573,6 +585,7 @@ class FactorioBroker:
         self._last_poll_mono: float | None = None
         self._last_ups: float = 60.0
         self._last_telemetry: TelemetrySnapshot | None = None
+        self._last_world_event_id: int = 0
         self._missed_polls: int = 0
         self._active_mods: dict[str, str] = {}
         self._factorio_version: str | None = None
@@ -583,6 +596,17 @@ class FactorioBroker:
         self._poller_task: asyncio.Task[None] | None = None
         self._stopping = False
         self._connect_lock = asyncio.Lock()
+        self._world_event_lock = asyncio.Lock()
+
+    def add_event_sink(self, sink: EventSink) -> None:
+        """Register an async EventSink notified on every emitted EventEnvelope."""
+        if sink not in self._event_sinks:
+            self._event_sinks.append(sink)
+
+    def remove_event_sink(self, sink: EventSink) -> None:
+        """Unregister a previously attached EventSink."""
+        with contextlib.suppress(ValueError):
+            self._event_sinks.remove(sink)
 
     @property
     def agents(self) -> dict[str, AgentSummary]:
@@ -615,6 +639,17 @@ class FactorioBroker:
             parent_agent_id=resolved_parent,
         )
         self.ws_manager.broadcast(envelope)
+        for sink in list(self._event_sinks):
+            try:
+                await sink.on_event(envelope)
+            except Exception:
+                logger.warning(
+                    "EventSink %r failed on seq=%s kind=%s",
+                    sink,
+                    envelope.seq,
+                    envelope.kind,
+                    exc_info=True,
+                )
         return envelope
 
     async def ensure_connected(self) -> None:
@@ -653,6 +688,10 @@ class FactorioBroker:
             self._poller_task = None
         await self.ws_manager.close_all()
         await self.rcon.close()
+        for closer in list(self._owned_closers):
+            with contextlib.suppress(Exception):
+                closer()
+        self._owned_closers.clear()
 
     def _pending_directives_for(self, agent_id: str) -> list[DirectiveRecord]:
         return [
@@ -809,11 +848,66 @@ class FactorioBroker:
         await self._sync_zone_overlays_best_effort()
         return list(hydrated.values())
 
+    async def _process_world_events(
+        self,
+        world_events: list[WorldEventRecord],
+        last_world_event_id: int,
+        fallback_tick: int,
+        *,
+        sent_after_id: int | None = None,
+    ) -> None:
+        async with self._world_event_lock:
+            server_last_id = int(last_world_event_id or 0)
+            effective_sent = (
+                self._last_world_event_id
+                if sent_after_id is None
+                else int(sent_after_id)
+            )
+            if server_last_id < effective_sent:
+                # Out-of-band Factorio server restart on a fresh save: reset cursor so 1..N are fetched next poll.
+                if self._last_world_event_id >= effective_sent:
+                    self._last_world_event_id = 0
+                return
+
+            prev_id = self._last_world_event_id
+            to_emit = [we for we in world_events if we.id > prev_id]
+            max_id = max(prev_id, server_last_id)
+            for we in to_emit:
+                if we.id > max_id:
+                    max_id = we.id
+            # Advance cursor synchronously before yielding on _emit so overlapping callers never duplicate events.
+            self._last_world_event_id = max_id
+
+            for we in to_emit:
+                payload = we.model_dump(by_alias=True, exclude_none=True)
+                we_agent = we.agent_id or we.owner_agent_id
+                we_tick = we.tick or fallback_tick
+                await self._emit(
+                    "world_event",
+                    payload,
+                    tick=we_tick,
+                    agent_id=we_agent,
+                )
+                alert = self.alert_coalescer.ingest(we)
+                if alert is not None:
+                    alert_agent = alert.get("agent_id") or alert.get("owner_agent_id") or we_agent
+                    await self._emit(
+                        "alert",
+                        alert,
+                        tick=we_tick,
+                        agent_id=str(alert_agent) if alert_agent else None,
+                    )
+
     async def poll_telemetry_once(self) -> TelemetrySnapshot | None:
         try:
             if not self.rcon.is_connected or not self._rcon_ok:
                 await self.ensure_connected()
-            resp = await self.rcon.send_rpc("get_telemetry", priority=PRIORITY_TELEMETRY)
+            after_id = self._last_world_event_id
+            resp = await self.rcon.send_rpc(
+                "get_telemetry",
+                params={"after_world_event_id": after_id},
+                priority=PRIORITY_TELEMETRY,
+            )
             if not resp.ok or not isinstance(resp.data, dict):
                 self._missed_polls += 1
                 return None
@@ -856,6 +950,13 @@ class FactorioBroker:
                         tick=landmark.tick or snap.tick,
                         agent_id=landmark.agent_id,
                     )
+
+            await self._process_world_events(
+                snap.world_events,
+                snap.last_world_event_id,
+                snap.tick,
+                sent_after_id=after_id,
+            )
 
             await self._emit("telemetry", snap.model_dump(), tick=snap.tick)
             return snap
@@ -919,7 +1020,12 @@ class FactorioBroker:
                 self._annotate_agent(agent)
             self._last_telemetry.reservations = self.reservations.list_reservations()
             return self._last_telemetry
-        resp = await self._rpc_or_raise("get_telemetry", priority=PRIORITY_TELEMETRY)
+        after_id = self._last_world_event_id
+        resp = await self._rpc_or_raise(
+            "get_telemetry",
+            params={"after_world_event_id": after_id},
+            priority=PRIORITY_TELEMETRY,
+        )
         snap = TelemetrySnapshot.model_validate(resp.data if isinstance(resp.data, dict) else {})
         snap.ups = self._last_ups
         for agent in snap.agents:
@@ -928,6 +1034,12 @@ class FactorioBroker:
         self._last_telemetry = snap
         self._last_tick = max(self._last_tick, snap.tick)
         self._overlay_enabled = snap.overlay_enabled
+        await self._process_world_events(
+            snap.world_events,
+            snap.last_world_event_id,
+            snap.tick,
+            sent_after_id=after_id,
+        )
         return snap
 
     async def spawn_agent(
@@ -940,11 +1052,13 @@ class FactorioBroker:
         starter_kit: str = "freeplay",
         position: Position | None = None,
         force: str = "player",
+        reflex_retreat_on_damage: bool = True,
     ) -> AgentSummary:
         params: dict[str, Any] = {
             "starter_kit": starter_kit,
             "force": force,
             "role": role,
+            "reflex_retreat_on_damage": reflex_retreat_on_damage,
         }
         if parent_agent_id is not None:
             params["parent_agent_id"] = parent_agent_id
@@ -1486,12 +1600,143 @@ class FactorioBroker:
             ],
         }
 
+    async def execute_batch(self, request: BatchRequest) -> BatchResponse:
+        """Validate every op against ACTION_REGISTRY and execute unpaused ops in 1 Lua tick."""
+        validated_ops: list[tuple[int, str, str, Any, dict[str, Any]]] = []
+        for idx, op in enumerate(request.ops):
+            if op.action == "batch":
+                err = ErrorDetail(
+                    code="INVALID_PARAMS",
+                    message="Recursive 'batch' inside 'batch' is not allowed",
+                    details={"index": idx, "action": op.action},
+                    hint="Flatten operations into a single batch request (max 16 ops).",
+                )
+                await self._emit("error", err.model_dump(), agent_id=op.agent_id)
+                raise BrokerError(422, err)
+            spec = ACTION_REGISTRY.get(op.action)
+            if spec is None:
+                err = ErrorDetail(
+                    code="UNKNOWN_ACTION",
+                    message=f"Unknown agent action in batch op {idx}: {op.action!r}",
+                    details={
+                        "index": idx,
+                        "action": op.action,
+                        "supported_actions": sorted(ACTION_REGISTRY.keys()),
+                    },
+                    hint="Choose a valid action from ACTION_REGISTRY.",
+                )
+                await self._emit("error", err.model_dump(), agent_id=op.agent_id)
+                raise BrokerError(400, err)
+            try:
+                _, validated = validate_action_params(op.action, op.params)
+            except ValidationError as exc:
+                err = format_validation_error(op.action, exc)
+                err.details["index"] = idx
+                await self._emit("error", err.model_dump(), agent_id=op.agent_id)
+                raise BrokerError(422, err) from exc
+
+            if isinstance(validated, AsyncActionParams):
+                lua_params = validated.model_dump(
+                    exclude={"thought", "await_completion", "timeout_s"},
+                    exclude_none=True,
+                )
+            else:
+                lua_params = validated.model_dump(exclude={"thought"}, exclude_none=True)
+            validated_ops.append((idx, op.agent_id, op.action, spec, lua_params))
+
+        results_by_index: dict[int, BatchOpResult] = {}
+        lua_dispatch: list[tuple[int, str, str, Any, dict[str, Any]]] = []
+        for entry in validated_ops:
+            idx, agent_id, action, spec, lua_params = entry
+            agent = self._agents.get(agent_id)
+            if agent is not None and agent.paused and not spec.allow_when_paused:
+                err = ErrorDetail(
+                    code="AGENT_PAUSED",
+                    message=f"Agent {agent_id!r} is currently paused",
+                    details={"agent_id": agent_id, "action": action, "index": idx},
+                    hint="Resume the agent via POST /api/agents/{id}/resume before dispatching actions.",
+                )
+                results_by_index[idx] = BatchOpResult(
+                    index=idx,
+                    agent_id=agent_id,
+                    action=action,
+                    ok=False,
+                    error=err,
+                )
+                await self._emit("error", err.model_dump(), agent_id=agent_id)
+            else:
+                lua_dispatch.append(entry)
+
+        batch_tick = self._last_tick
+        if lua_dispatch:
+            lua_ops_payload = [
+                {"agent_id": agent_id, "action": action, "params": lua_params}
+                for _, agent_id, action, _, lua_params in lua_dispatch
+            ]
+            resp = await self._rpc_or_raise(
+                "batch",
+                params={"ops": lua_ops_payload},
+                priority=PRIORITY_ACTION,
+            )
+            batch_tick = resp.tick
+            raw_data = resp.data if isinstance(resp.data, dict) else {}
+            raw_results = raw_data.get("results", [])
+            if raw_results == {}:
+                raw_results = []
+
+            for pos, (orig_idx, agent_id, action, spec, lua_params) in enumerate(lua_dispatch):
+                raw_item = raw_results[pos] if pos < len(raw_results) and isinstance(raw_results[pos], dict) else {}
+                ok = bool(raw_item.get("ok"))
+                if ok:
+                    coerced = coerce_action_response(spec, raw_item.get("data"))
+                    results_by_index[orig_idx] = BatchOpResult(
+                        index=orig_idx,
+                        agent_id=agent_id,
+                        action=action,
+                        ok=True,
+                        data=coerced,
+                    )
+                    await self._emit(
+                        "agent_action",
+                        {"action": action, "params": lua_params, "data": coerced, "batch": True},
+                        tick=batch_tick,
+                        agent_id=agent_id,
+                    )
+                else:
+                    raw_err = raw_item.get("error")
+                    if isinstance(raw_err, dict) and raw_err.get("code"):
+                        err_detail = ErrorDetail.model_validate(raw_err)
+                    else:
+                        err_detail = ErrorDetail(
+                            code="LUA_RPC_ERROR",
+                            message=f"Batch op {orig_idx} ({action}) failed",
+                            details={"index": orig_idx, "action": action},
+                        )
+                    results_by_index[orig_idx] = BatchOpResult(
+                        index=orig_idx,
+                        agent_id=agent_id,
+                        action=action,
+                        ok=False,
+                        error=err_detail,
+                    )
+                    await self._emit(
+                        "error",
+                        {"action": action, "batch": True, **err_detail.model_dump()},
+                        tick=batch_tick,
+                        agent_id=agent_id,
+                    )
+
+        ordered = [results_by_index[i] for i in range(len(request.ops))]
+        return BatchResponse(tick=batch_tick, results=ordered)
+
     async def reset(self) -> dict[str, Any]:
         """Clear in-memory directives/reservations/state, rotate RunLogger atomically, and reconcile Lua."""
         self._directives.clear()
         self._pause_events.clear()
         self._seen_landmarks.clear()
         self.reservations.clear()
+        self.alert_coalescer.clear()
+        self._last_world_event_id = 0
         self._last_telemetry = None
         self._last_poll_tick = None
         self._last_poll_mono = None

@@ -14,8 +14,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from factorio_bridge.broker import BrokerError, FactorioBroker, RunLogger
+from factorio_bridge.event_store import SqliteEventStore
 from factorio_bridge.models import (
     AgentSummary,
+    BatchRequest,
+    BatchResponse,
     DirectiveAckRequest,
     DirectiveRecord,
     DirectiveRequest,
@@ -52,7 +55,16 @@ def _build_default_broker() -> FactorioBroker:
     runs_dir = pathlib.Path(os.environ.get("FACTORIO_RUNS_DIR") or (REPO_ROOT / "runs"))
     rcon_client = PriorityRconClient(rcon_config)
     run_logger = RunLogger(runs_dir)
-    return FactorioBroker(rcon_client, run_logger)
+    broker = FactorioBroker(rcon_client, run_logger)
+    sqlite_path = os.environ.get("FACTORIO_SQLITE_PATH", "").strip()
+    if sqlite_path:
+        store = SqliteEventStore(
+            pathlib.Path(sqlite_path),
+            run_id_provider=lambda: run_logger.run_id,
+        )
+        broker.add_event_sink(store)
+        broker._owned_closers.append(store.close)
+    return broker
 
 
 def create_app(
@@ -120,7 +132,12 @@ def create_app(
             starter_kit=req.starter_kit,
             position=req.position,
             force=req.force,
+            reflex_retreat_on_damage=req.reflex_retreat_on_damage,
         )
+
+    @app.post("/api/batch", response_model=BatchResponse)
+    async def post_batch(req: BatchRequest) -> BatchResponse:
+        return await active_broker.execute_batch(req)
 
     @app.delete("/api/agents/{agent_id}")
     async def delete_agent(agent_id: str) -> dict[str, Any]:

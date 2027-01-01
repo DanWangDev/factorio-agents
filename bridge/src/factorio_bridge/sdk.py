@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any, Literal
 from urllib.parse import quote, urlparse, urlunparse
 
@@ -188,6 +188,7 @@ def _build_spawn_payload(
     starter_kit: Literal["freeplay", "empty"] = "freeplay",
     position: dict[str, float] | Position | None = None,
     force: str = "player",
+    reflex_retreat_on_damage: bool | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "agent_id": agent_id,
@@ -195,6 +196,8 @@ def _build_spawn_payload(
         "starter_kit": starter_kit,
         "force": force,
     }
+    if reflex_retreat_on_damage is not None:
+        payload["reflex_retreat_on_damage"] = reflex_retreat_on_damage
     if parent_agent_id is not None:
         payload["parent_agent_id"] = parent_agent_id
     if color is not None:
@@ -396,6 +399,24 @@ class AgentHandle:
             thought=thought,
         )
 
+    async def repair_entity(
+        self,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        amount: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.repair_entity(
+            self.agent_id,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            amount=amount,
+            thought=thought,
+        )
+
     async def insert_items(
         self,
         item: str,
@@ -540,6 +561,24 @@ class AgentHandle:
             force=force,
             limit=limit,
             offset=offset,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
+    async def scan_hostiles(
+        self,
+        *,
+        radius: float = 48.0,
+        limit: int = 20,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.scan_hostiles(
+            self.agent_id,
+            radius=radius,
+            limit=limit,
             x=x,
             y=y,
             thought=thought,
@@ -813,6 +852,7 @@ class FactorioAgentClient:
         starter_kit: Literal["freeplay", "empty"] = "freeplay",
         position: dict[str, float] | Position | None = None,
         force: str = "player",
+        reflex_retreat_on_damage: bool | None = None,
     ) -> AgentHandle:
         payload = _build_spawn_payload(
             agent_id,
@@ -822,9 +862,14 @@ class FactorioAgentClient:
             starter_kit=starter_kit,
             position=position,
             force=force,
+            reflex_retreat_on_damage=reflex_retreat_on_damage,
         )
         summary = await self._request("POST", "/api/agents", json_body=payload)
         return AgentHandle(self, agent_id, summary=summary)
+
+    async def execute_batch(self, ops: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        """Execute 1..16 agent ops in a single Factorio tick / RCON RTT."""
+        return await self._request("POST", "/api/batch", json_body={"ops": list(ops)})
 
     async def remove_agent(self, agent_id: str) -> dict[str, Any]:
         aid = _quote_segment(agent_id, name="agent_id")
@@ -978,7 +1023,7 @@ class FactorioAgentClient:
         except (OSError, WebSocketException) as exc:
             raise _broker_unreachable_error(ws_url, exc) from exc
 
-    # --- Typed wrappers for all 19 ACTION_REGISTRY actions ---
+    # --- Typed wrappers for all 23 ACTION_REGISTRY actions ---
 
     async def move_to(
         self,
@@ -1106,6 +1151,27 @@ class FactorioAgentClient:
             {"unit_number": unit_number, "x": x, "y": y, "thought": thought}
         )
         return await self.call_action(agent_id, "pick_up_entity", params)
+
+    async def repair_entity(
+        self,
+        agent_id: str,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        amount: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "unit_number": unit_number,
+                "x": x,
+                "y": y,
+                "amount": amount,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "repair_entity", params)
 
     async def insert_items(
         self,
@@ -1278,6 +1344,27 @@ class FactorioAgentClient:
             }
         )
         return await self.call_action(agent_id, "scan_entities", params)
+
+    async def scan_hostiles(
+        self,
+        agent_id: str,
+        *,
+        radius: float = 48.0,
+        limit: int = 20,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "radius": radius,
+                "limit": limit,
+                "x": x,
+                "y": y,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "scan_hostiles", params)
 
     async def inspect_entity(
         self,
@@ -1549,6 +1636,24 @@ class SyncAgentHandle:
             thought=thought,
         )
 
+    def repair_entity(
+        self,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        amount: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.repair_entity(
+            self.agent_id,
+            unit_number=unit_number,
+            x=x,
+            y=y,
+            amount=amount,
+            thought=thought,
+        )
+
     def insert_items(
         self,
         item: str,
@@ -1709,6 +1814,24 @@ class SyncAgentHandle:
         return self.client.inspect_entity(
             self.agent_id,
             unit_number=unit_number,
+            x=x,
+            y=y,
+            thought=thought,
+        )
+
+    def scan_hostiles(
+        self,
+        *,
+        radius: float = 48.0,
+        limit: int = 20,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.scan_hostiles(
+            self.agent_id,
+            radius=radius,
+            limit=limit,
             x=x,
             y=y,
             thought=thought,
@@ -1966,6 +2089,7 @@ class SyncFactorioAgentClient:
         starter_kit: Literal["freeplay", "empty"] = "freeplay",
         position: dict[str, float] | Position | None = None,
         force: str = "player",
+        reflex_retreat_on_damage: bool | None = None,
     ) -> SyncAgentHandle:
         payload = _build_spawn_payload(
             agent_id,
@@ -1975,9 +2099,14 @@ class SyncFactorioAgentClient:
             starter_kit=starter_kit,
             position=position,
             force=force,
+            reflex_retreat_on_damage=reflex_retreat_on_damage,
         )
         summary = self._request("POST", "/api/agents", json_body=payload)
         return SyncAgentHandle(self, agent_id, summary=summary)
+
+    def execute_batch(self, ops: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        """Execute 1..16 agent ops in a single Factorio tick / RCON RTT."""
+        return self._request("POST", "/api/batch", json_body={"ops": list(ops)})
 
     def remove_agent(self, agent_id: str) -> dict[str, Any]:
         aid = _quote_segment(agent_id, name="agent_id")
@@ -2073,7 +2202,7 @@ class SyncFactorioAgentClient:
             timeout_s=override_timeout,
         )
 
-    # --- Typed wrappers for all 19 ACTION_REGISTRY actions ---
+    # --- Typed wrappers for all 23 ACTION_REGISTRY actions ---
 
     def move_to(
         self,
@@ -2201,6 +2330,27 @@ class SyncFactorioAgentClient:
             {"unit_number": unit_number, "x": x, "y": y, "thought": thought}
         )
         return self.call_action(agent_id, "pick_up_entity", params)
+
+    def repair_entity(
+        self,
+        agent_id: str,
+        *,
+        unit_number: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        amount: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "unit_number": unit_number,
+                "x": x,
+                "y": y,
+                "amount": amount,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "repair_entity", params)
 
     def insert_items(
         self,
@@ -2373,6 +2523,27 @@ class SyncFactorioAgentClient:
             }
         )
         return self.call_action(agent_id, "scan_entities", params)
+
+    def scan_hostiles(
+        self,
+        agent_id: str,
+        *,
+        radius: float = 48.0,
+        limit: int = 20,
+        x: float | None = None,
+        y: float | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        params = _strip_none(
+            {
+                "radius": radius,
+                "limit": limit,
+                "x": x,
+                "y": y,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "scan_hostiles", params)
 
     def inspect_entity(
         self,

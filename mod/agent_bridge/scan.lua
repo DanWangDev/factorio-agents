@@ -6,6 +6,7 @@ local M = {}
 local MAX_SCAN_RADIUS = 64
 local MAX_RESOURCE_LIMIT = 20
 local MAX_ENTITY_LIMIT = 50
+local MAX_HOSTILE_LIMIT = 30
 local MAX_PROTOTYPE_LIMIT = 30
 local MAX_LANDMARKS = 500
 local CLUSTER_CELL_SIZE = 4
@@ -596,6 +597,12 @@ function M.inspect_entity(agent, params)
     energy = round2(en)
   end
 
+  local electric_network_id = nil
+  local ok_enet, enet = pcall(function() return target.electric_network_id end)
+  if ok_enet and type(enet) == "number" then
+    electric_network_id = enet
+  end
+
   local unit_num = target.unit_number
   return {
     unit_number = unit_num,
@@ -610,12 +617,83 @@ function M.inspect_entity(agent, params)
     max_health = target.max_health and round2(target.max_health) or nil,
     status = status_to_name(target.status),
     energy = energy,
+    electric_network_id = electric_network_id,
     recipe = recipe_name,
     crafting_progress = crafting_progress,
     mining_progress = mining_progress,
     owner_agent_id = unit_num and storage.entity_owners and storage.entity_owners[unit_num] or nil,
     inventories = inventories,
   }, nil, nil
+end
+
+local HOSTILE_ENTITY_TYPES = {
+  ["unit"] = true,
+  ["unit-spawner"] = true,
+  ["turret"] = true,
+  ["ammo-turret"] = true,
+  ["electric-turret"] = true,
+  ["fluid-turret"] = true,
+  ["spider-unit"] = true,
+}
+
+function M.scan_hostiles(agent, params)
+  local char = agent.entity
+  local surface = char.surface
+  local radius = math.min(MAX_SCAN_RADIUS, math.max(1, tonumber(params.radius) or 48))
+  local limit = math.min(MAX_HOSTILE_LIMIT, math.max(1, math.floor(tonumber(params.limit) or 20)))
+  local center = {
+    x = tonumber(params.x) or char.position.x,
+    y = tonumber(params.y) or char.position.y,
+  }
+
+  chart_bounded_area(char.force, surface, center, radius)
+
+  local raw = surface.find_entities_filtered({
+    position = center,
+    radius = radius,
+    force = "enemy",
+  })
+
+  local matched = {}
+  for _, ent in ipairs(raw) do
+    if ent and ent.valid and HOSTILE_ENTITY_TYPES[ent.type] then
+      local dist = distance_2d(center, ent.position)
+      matched[#matched + 1] = {
+        unit_number = ent.unit_number,
+        name = ent.name,
+        type = ent.type,
+        position = { x = round2(ent.position.x), y = round2(ent.position.y) },
+        distance = round2(dist),
+        health = ent.health and round2(ent.health) or nil,
+        max_health = ent.max_health and round2(ent.max_health) or nil,
+      }
+    end
+  end
+
+  table.sort(matched, function(a, b)
+    if a.distance ~= b.distance then
+      return a.distance < b.distance
+    end
+    if (a.unit_number or 0) ~= (b.unit_number or 0) then
+      return (a.unit_number or 0) < (b.unit_number or 0)
+    end
+    if a.position.x ~= b.position.x then
+      return a.position.x < b.position.x
+    end
+    return a.position.y < b.position.y
+  end)
+
+  local sliced = {}
+  for i = 1, math.min(#matched, limit) do
+    sliced[#sliced + 1] = matched[i]
+  end
+
+  return {
+    center = { x = round2(center.x), y = round2(center.y) },
+    radius = radius,
+    total = #matched,
+    hostiles = sliced,
+  }
 end
 
 function M.find_blocker_and_nearest(surface, name, pos, proto)
