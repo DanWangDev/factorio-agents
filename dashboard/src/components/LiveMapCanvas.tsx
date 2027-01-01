@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { downsampleMarkers } from "../lib/replay";
 import type {
   AgentSummary,
+  CommEventFlash,
   DashboardMode,
   DiscreteEventMarker,
   Landmark,
   Position,
+  ReservationArea,
   ReservationRecord,
   RunIndex,
 } from "../types/events";
@@ -15,10 +17,16 @@ interface LiveMapCanvasProps {
   agents: AgentSummary[];
   landmarks: Landmark[];
   reservations?: ReservationRecord[];
+  activeComms?: CommEventFlash[];
   trails: Record<string, Position[]>;
   selectedAgentId: string | null;
   onSelectAgent: (agentId: string | null) => void;
   fitSignal: number;
+  centerTarget?: { x: number; y: number; seq: number } | null;
+  liveMutationsAllowed?: boolean;
+  onMoveAgentTo?: (agentId: string, x: number, y: number) => Promise<boolean>;
+  onSendDirective?: (agentId: string, text: string, pause: boolean) => Promise<boolean>;
+  onReserveZone?: (agentId: string, label: string, area: ReservationArea) => Promise<boolean>;
   // Replay scrubber props
   replayIndex: RunIndex | null;
   replayCursorIndex: number;
@@ -74,10 +82,16 @@ export function LiveMapCanvas({
   agents,
   landmarks,
   reservations = [],
+  activeComms = [],
   trails,
   selectedAgentId,
   onSelectAgent,
   fitSignal,
+  centerTarget = null,
+  liveMutationsAllowed = false,
+  onMoveAgentTo,
+  onSendDirective,
+  onReserveZone,
   replayIndex,
   replayCursorIndex,
   replayTotalEvents,
@@ -106,6 +120,18 @@ export function LiveMapCanvas({
   const [hoverWorld, setHoverWorld] = useState<Position | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [viewportSize, setViewportSize] = useState({ width: 800, height: 420 });
+  const [contextMenu, setContextMenu] = useState<{
+    screenX: number;
+    screenY: number;
+    worldX: number;
+    worldY: number;
+  } | null>(null);
+  const [pingRing, setPingRing] = useState<{
+    x: number;
+    y: number;
+    startedAt: number;
+  } | null>(null);
+  const [pingFrame, setPingFrame] = useState(0);
   const viewportSizeRef = useRef(viewportSize);
   viewportSizeRef.current = viewportSize;
 
@@ -194,6 +220,47 @@ export function LiveMapCanvas({
       fitAll();
     }
   }, [fitSignal, fitAll]);
+
+  // Center on explicit coordinate when Roster fires "Center Map"
+  useEffect(() => {
+    if (!centerTarget) return;
+    setLockSelected(false);
+    setCamera((prev) => ({
+      ...prev,
+      cx: centerTarget.x,
+      cy: centerTarget.y,
+      scale: Math.max(prev.scale, 10),
+    }));
+  }, [centerTarget]);
+
+  // Animate amber ping ring for 1.2s after a tile command
+  useEffect(() => {
+    if (!pingRing) return;
+    let rafId = 0;
+    const step = () => {
+      if (Date.now() - pingRing.startedAt > 1200) {
+        setPingRing(null);
+        return;
+      }
+      setPingFrame((f) => f + 1);
+      rafId = window.requestAnimationFrame(step);
+    };
+    rafId = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [pingRing]);
+
+  // Close tile context menu on Escape (capture phase so App does not also clear selectedAgentId)
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setContextMenu(null);
+      }
+    };
+    window.addEventListener("keydown", onEsc, true);
+    return () => window.removeEventListener("keydown", onEsc, true);
+  }, [contextMenu]);
 
   // Follow selected agent when Lock Selected is enabled
   useEffect(() => {
@@ -516,6 +583,77 @@ export function LiveMapCanvas({
       ctx.fillText(label, boxX + 6, boxY + 12.5);
     }
 
+    // Transient 3-second inter-bot communication lines + mini speech bubbles (Live & Replay)
+    if (activeComms.length > 0) {
+      const agentById = new Map(agents.map((a) => [a.id, a]));
+      for (const comm of activeComms) {
+        const fromPos = agentById.get(comm.fromAgentId)?.position ?? comm.fromPosition;
+        const toPos = comm.toAgentId
+          ? (agentById.get(comm.toAgentId)?.position ?? comm.toPosition)
+          : null;
+        if (!fromPos) continue;
+        const fromPt = worldToScreen(fromPos.x, fromPos.y, camera);
+
+        ctx.save();
+        if (comm.commKind === "direct" && toPos) {
+          const toPt = worldToScreen(toPos.x, toPos.y, camera);
+          ctx.strokeStyle = comm.color;
+          ctx.lineWidth = 2.6;
+          ctx.globalAlpha = 0.9;
+          ctx.beginPath();
+          ctx.moveTo(fromPt.x, fromPt.y);
+          ctx.lineTo(toPt.x, toPt.y);
+          ctx.stroke();
+
+          // Directional arrowhead at midpoint
+          const mx = (fromPt.x + toPt.x) / 2;
+          const my = (fromPt.y + toPt.y) / 2;
+          const angle = Math.atan2(toPt.y - fromPt.y, toPt.x - fromPt.x);
+          ctx.fillStyle = comm.color;
+          ctx.beginPath();
+          ctx.moveTo(mx + Math.cos(angle) * 6, my + Math.sin(angle) * 6);
+          ctx.lineTo(mx + Math.cos(angle + 2.5) * 6, my + Math.sin(angle + 2.5) * 6);
+          ctx.lineTo(mx + Math.cos(angle - 2.5) * 6, my + Math.sin(angle - 2.5) * 6);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        const bubbleRaw = comm.toAgentId
+          ? `→ ${comm.toAgentId}: ${comm.message}`
+          : comm.message;
+        const bubbleText =
+          bubbleRaw.length > 38 ? `${bubbleRaw.slice(0, 35)}...` : bubbleRaw;
+        ctx.font = '600 10px "JetBrains Mono", Consolas, monospace';
+        const bw = ctx.measureText(bubbleText).width + 10;
+        const bh = 16;
+        const bx = Math.round(fromPt.x - bw / 2);
+        const by = Math.round(fromPt.y - 46);
+        ctx.globalAlpha = 0.92;
+        ctx.fillStyle = "#161920";
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeStyle = comm.color;
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(bx, by, bw, bh);
+        ctx.fillStyle = comm.color;
+        ctx.fillText(bubbleText, bx + 5, by + 11.5);
+        ctx.restore();
+      }
+    }
+
+    // Amber ping ring animation on commanded target tile
+    if (pingRing) {
+      const elapsed = Math.min(1, Math.max(0, (Date.now() - pingRing.startedAt) / 1200));
+      const pt = worldToScreen(pingRing.x, pingRing.y, camera);
+      ctx.save();
+      ctx.strokeStyle = "#E89B2D";
+      ctx.globalAlpha = Math.max(0, 1 - elapsed);
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 6 + elapsed * 24, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // Bottom-right scale indicator (tiles)
     const barTiles = camera.scale >= 12 ? 8 : camera.scale >= 4 ? 16 : 32;
     const barPx = barTiles * camera.scale;
@@ -535,9 +673,12 @@ export function LiveMapCanvas({
 
     ctx.restore();
   }, [
+    activeComms,
     agents,
     camera,
     landmarks,
+    pingFrame,
+    pingRing,
     reservations,
     screenToWorld,
     selectedAgentId,
@@ -578,7 +719,33 @@ export function LiveMapCanvas({
     };
   }, []);
 
+  const openTileContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const world = screenToWorld(sx, sy, camera);
+    setContextMenu({
+      screenX: Math.min(Math.max(8, sx), Math.max(8, viewportSize.width - 210)),
+      screenY: Math.min(Math.max(8, sy), Math.max(8, viewportSize.height - 140)),
+      worldX: Math.round(world.x * 10) / 10,
+      worldY: Math.round(world.y * 10) / 10,
+    });
+  };
+
+  const triggerPing = (x: number, y: number) => {
+    setPingRing({ x, y, startedAt: Date.now() });
+  };
+
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (e.button === 2) {
+      return;
+    }
+    if (e.shiftKey) {
+      e.preventDefault();
+      openTileContextMenu(e);
+      return;
+    }
+    setContextMenu(null);
     dragStateRef.current = {
       active: true,
       moved: false,
@@ -659,12 +826,113 @@ export function LiveMapCanvas({
           onMouseDown={handleMouseDown}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            openTileContextMenu(e);
+          }}
           onMouseLeave={() => {
             dragStateRef.current.active = false;
             setIsDragging(false);
             setHoverWorld(null);
           }}
         />
+
+        {contextMenu && (
+          <div
+            className="map-context-menu"
+            role="menu"
+            aria-label="Tile actions"
+            style={{ left: `${contextMenu.screenX}px`, top: `${contextMenu.screenY}px` }}
+          >
+            <div className="map-context-head mono">
+              Tile ({contextMenu.worldX.toFixed(1)}, {contextMenu.worldY.toFixed(1)})
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!liveMutationsAllowed || !selectedAgentId || !onMoveAgentTo}
+              title={
+                mode === "replay"
+                  ? "Disabled in Replay mode (read-only)"
+                  : !selectedAgentId
+                    ? "Select an agent first"
+                    : `Move ${selectedAgentId} here`
+              }
+              onClick={() => {
+                if (selectedAgentId && onMoveAgentTo) {
+                  triggerPing(contextMenu.worldX, contextMenu.worldY);
+                  void onMoveAgentTo(selectedAgentId, contextMenu.worldX, contextMenu.worldY);
+                }
+                setContextMenu(null);
+              }}
+            >
+              Move {selectedAgentId || "selected bot"} here
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!liveMutationsAllowed || !selectedAgentId || !onSendDirective}
+              title={
+                mode === "replay"
+                  ? "Disabled in Replay mode (read-only)"
+                  : !selectedAgentId
+                    ? "Select an agent first"
+                    : `Send directive at (${contextMenu.worldX}, ${contextMenu.worldY})`
+              }
+              onClick={() => {
+                if (selectedAgentId && onSendDirective) {
+                  triggerPing(contextMenu.worldX, contextMenu.worldY);
+                  void onSendDirective(
+                    selectedAgentId,
+                    `Operate at (${contextMenu.worldX.toFixed(1)}, ${contextMenu.worldY.toFixed(1)})`,
+                    false,
+                  );
+                }
+                setContextMenu(null);
+              }}
+            >
+              Send directive at ({contextMenu.worldX.toFixed(0)}, {contextMenu.worldY.toFixed(0)})
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!liveMutationsAllowed || !selectedAgentId || !onReserveZone}
+              title={
+                mode === "replay"
+                  ? "Disabled in Replay mode (read-only)"
+                  : !selectedAgentId
+                    ? "Select an agent first"
+                    : "Reserve a 16x16 work zone centered here"
+              }
+              onClick={() => {
+                if (selectedAgentId && onReserveZone) {
+                  triggerPing(contextMenu.worldX, contextMenu.worldY);
+                  void onReserveZone(selectedAgentId, "Console Zone", {
+                    left_top: { x: contextMenu.worldX - 8, y: contextMenu.worldY - 8 },
+                    right_bottom: { x: contextMenu.worldX + 8, y: contextMenu.worldY + 8 },
+                  });
+                }
+                setContextMenu(null);
+              }}
+            >
+              Reserve 16×16 zone here
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const coordsText = `${contextMenu.worldX.toFixed(1)}, ${contextMenu.worldY.toFixed(1)}`;
+                if (navigator.clipboard?.writeText) {
+                  void navigator.clipboard.writeText(coordsText);
+                }
+                triggerPing(contextMenu.worldX, contextMenu.worldY);
+                setContextMenu(null);
+              }}
+            >
+              Copy coords
+            </button>
+          </div>
+        )}
 
         <div className="map-overlay-toolbar">
           <div className="map-toolbar-cluster">

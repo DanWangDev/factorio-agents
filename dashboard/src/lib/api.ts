@@ -1,11 +1,21 @@
 import type {
+  AgentSummary,
   DagSnapshot,
   DashboardMode,
   DirectiveRecord,
+  DrillKind,
   HealthStatus,
+  LlmSummary,
+  Position,
+  ReservationArea,
+  ReservationRecord,
   RunEventsPage,
   RunIndex,
   RunSummary,
+  SpawnAgentPayload,
+  SwarmCommandKind,
+  SwarmControlState,
+  SwarmControlUpdatePayload,
   TelemetrySnapshot,
 } from "../types/events";
 import { canMutateLiveServer, normalizeDagSnapshot } from "./replay";
@@ -205,6 +215,205 @@ export async function toggleOverlay(
     {
       method: "POST",
       body: JSON.stringify({ enabled }),
+    },
+    fetchImpl,
+  );
+}
+
+export function fetchSwarmControl(
+  fetchImpl: typeof fetch = fetch,
+): Promise<SwarmControlState> {
+  return requestJson<SwarmControlState>("/api/swarm/control", { method: "GET" }, fetchImpl);
+}
+
+export async function updateSwarmControl(
+  patch: SwarmControlUpdatePayload,
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<SwarmControlState> {
+  assertLiveMutationAllowed(mode, "updateSwarmControl");
+  return requestJson<SwarmControlState>(
+    "/api/swarm/control",
+    {
+      method: "POST",
+      body: JSON.stringify(patch),
+    },
+    fetchImpl,
+  );
+}
+
+export async function updateGoal(
+  goal: string,
+  preset: string | undefined,
+  strategy: "append" | "replan_tail",
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ ok: boolean; goal: string; goal_version: number; control: SwarmControlState }> {
+  assertLiveMutationAllowed(mode, "updateGoal");
+  const payload: Record<string, unknown> = { goal, strategy };
+  if (preset) {
+    payload.preset = preset;
+  }
+  return requestJson(
+    "/api/dag/goal",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
+}
+
+export async function enqueueSwarmCommand(
+  command: SwarmCommandKind,
+  opts: { agent_id?: string; node_id?: string; note?: string },
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ command_id: string; command: SwarmCommandKind; status: string }> {
+  assertLiveMutationAllowed(mode, `enqueueSwarmCommand(${command})`);
+  const payload: Record<string, unknown> = { command };
+  if (opts.agent_id) payload.agent_id = opts.agent_id;
+  if (opts.node_id) payload.node_id = opts.node_id;
+  if (opts.note) payload.note = opts.note;
+  return requestJson(
+    "/api/swarm/commands",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
+}
+
+export function fetchLlmSummary(
+  recentLimit = 20,
+  fetchImpl: typeof fetch = fetch,
+): Promise<LlmSummary> {
+  return requestJson<LlmSummary>(
+    `/api/telemetry/llm/summary?recent_limit=${encodeURIComponent(String(recentLimit))}`,
+    { method: "GET" },
+    fetchImpl,
+  );
+}
+
+export async function saveCheckpoint(
+  name: string,
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ ok: boolean; name: string; saved: boolean; tick: number }> {
+  assertLiveMutationAllowed(mode, `saveCheckpoint(${name})`);
+  return requestJson(
+    "/api/checkpoints",
+    {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    },
+    fetchImpl,
+  );
+}
+
+export async function triggerDrill(
+  kind: DrillKind,
+  opts: { agent_id?: string; position?: Position },
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Record<string, unknown>> {
+  assertLiveMutationAllowed(mode, `triggerDrill(${kind})`);
+  const body: Record<string, unknown> = {};
+  if (opts.agent_id) body.agent_id = opts.agent_id;
+  if (opts.position) body.position = opts.position;
+  return requestJson(
+    `/api/drills/${encodeURIComponent(kind)}`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+    fetchImpl,
+  );
+}
+
+export async function spawnAgent(
+  payload: SpawnAgentPayload,
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<AgentSummary> {
+  assertLiveMutationAllowed(mode, `spawnAgent(${payload.agent_id})`);
+  return requestJson<AgentSummary>(
+    "/api/agents",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
+}
+
+export async function despawnAgent(
+  agentId: string,
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ agent_id: string; despawned: boolean }> {
+  assertLiveMutationAllowed(mode, `despawnAgent(${agentId})`);
+  return requestJson(
+    `/api/agents/${encodeURIComponent(agentId)}`,
+    { method: "DELETE" },
+    fetchImpl,
+  );
+}
+
+export async function cancelAgentTask(
+  agentId: string,
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Record<string, unknown>> {
+  assertLiveMutationAllowed(mode, `cancelAgentTask(${agentId})`);
+  return requestJson(
+    `/api/agents/${encodeURIComponent(agentId)}/cancel`,
+    { method: "POST" },
+    fetchImpl,
+  );
+}
+
+export async function moveAgentTo(
+  agentId: string,
+  x: number,
+  y: number,
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Record<string, unknown>> {
+  assertLiveMutationAllowed(mode, `moveAgentTo(${agentId})`);
+  return requestJson(
+    `/api/agents/${encodeURIComponent(agentId)}/actions/move_to`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        x: Math.round(x * 10) / 10,
+        y: Math.round(y * 10) / 10,
+        await_completion: false,
+        thought: `Move to (${Math.round(x)}, ${Math.round(y)})`,
+      }),
+    },
+    fetchImpl,
+  );
+}
+
+export async function createReservation(
+  payload: {
+    agent_id: string;
+    label: string;
+    area: ReservationArea;
+    strict?: boolean;
+    ttl_s?: number;
+  },
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ reservation: ReservationRecord }> {
+  assertLiveMutationAllowed(mode, `createReservation(${payload.agent_id})`);
+  return requestJson(
+    "/api/reservations",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
     },
     fetchImpl,
   );

@@ -39,7 +39,7 @@ from factorio_bridge.rcon_client import (
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 MOD_DIR = REPO_ROOT / "mod" / "agent_bridge"
 
-EXPECTED_24_ACTIONS = {
+EXPECTED_25_ACTIONS = {
     "move_to",
     "mine_nearest",
     "craft_item",
@@ -63,6 +63,7 @@ EXPECTED_24_ACTIONS = {
     "get_recipes",
     "get_technologies",
     "say",
+    "message_agent",
     "add_chart_tag",
 }
 
@@ -396,11 +397,11 @@ class _FakeActionLuaBackend:
 
 
 @pytest.mark.unit
-def test_action_registry_covers_all_24_actions_and_bounds() -> None:
-    assert set(ACTION_REGISTRY.keys()) == EXPECTED_24_ACTIONS
-    assert len(ACTION_REGISTRY) == 24
+def test_action_registry_covers_all_25_actions_and_bounds() -> None:
+    assert set(ACTION_REGISTRY.keys()) == EXPECTED_25_ACTIONS
+    assert len(ACTION_REGISTRY) == 25
 
-    # Valid minimal payloads for all 24 actions
+    # Valid minimal payloads for all 25 actions
     valid_samples: dict[str, dict[str, Any]] = {
         "move_to": {"x": 10.5, "y": -4.0},
         "mine_nearest": {"resource": "iron-ore", "count": 5},
@@ -425,6 +426,7 @@ def test_action_registry_covers_all_24_actions_and_bounds() -> None:
         "get_recipes": {},
         "get_technologies": {},
         "say": {"message": "Starting iron smelting"},
+        "message_agent": {"to_agent_id": "power-1", "message": "40 iron-plate at Depot"},
         "add_chart_tag": {"x": 12.0, "y": -6.0, "text": "Iron Zone", "icon": "iron-plate"},
     }
     for action_name, sample in valid_samples.items():

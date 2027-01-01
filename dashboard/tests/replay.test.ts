@@ -8,18 +8,33 @@ import { AgentComparison, computeTeamRollups } from "../src/components/AgentComp
 import { AgentRoster } from "../src/components/AgentRoster";
 import { ControlBar } from "../src/components/ControlBar";
 import { DagProgressView } from "../src/components/DagProgressView";
+import { LiveLogsPanel } from "../src/components/LiveLogsPanel";
 import { TelemetryCharts } from "../src/components/TelemetryCharts";
 import {
   ReplayReadOnlyError,
+  cancelAgentTask,
+  createReservation,
+  despawnAgent,
+  enqueueSwarmCommand,
   fetchDagSnapshot,
+  moveAgentTo,
   pauseAgent,
   pauseAll,
   resumeAgent,
   resumeAll,
+  saveCheckpoint,
   sendDirective,
+  spawnAgent,
   toggleOverlay,
+  triggerDrill,
+  updateGoal,
+  updateSwarmControl,
 } from "../src/lib/api";
 import {
+  ALL_LOG_KINDS,
+  DEFAULT_LOG_KINDS,
+  aggregateLlmSummary,
+  aggregateLlmSummaryAtIndex,
   buildAgentTree,
   buildReplayTimeline,
   canMutateLiveServer,
@@ -29,6 +44,7 @@ import {
   describeEvent,
   downsampleMarkers,
   extractLatestDagSnapshot,
+  filterLogEvents,
   isTypingTarget,
   mergeEventsBySeq,
   mergeLiveEvents,
@@ -1221,5 +1237,391 @@ describe("PR-5 replay engine, hierarchy, health, and isolation", () => {
       liveDagSnapshot,
     );
     expect(replayEffectiveDag).toBeNull();
+  });
+
+  it("PR-10: filters LiveLogsPanel events with telemetry OFF by default, aggregates LLM summary, and renders Live & Replay views", () => {
+    expect(DEFAULT_LOG_KINDS).toContain("comms");
+    expect(DEFAULT_LOG_KINDS).toContain("llm_call");
+    expect(DEFAULT_LOG_KINDS).not.toContain("telemetry");
+
+    const events: EventEnvelope[] = [
+      {
+        seq: 1,
+        ts_ms: 1735401000000,
+        tick: 100,
+        kind: "telemetry",
+        agent_id: null,
+        parent_agent_id: null,
+        payload: { tick: 100 },
+      },
+      {
+        seq: 2,
+        ts_ms: 1735401001000,
+        tick: 130,
+        kind: "comms",
+        agent_id: "iron-1",
+        parent_agent_id: "coord-1",
+        payload: {
+          comm_kind: "direct",
+          from_agent_id: "iron-1",
+          to_agent_id: "power-1",
+          message: "40 iron-plate at Depot",
+          from_position: { x: 10, y: 0 },
+          to_position: { x: 0, y: 20 },
+        },
+      },
+      {
+        seq: 3,
+        ts_ms: 1735401002000,
+        tick: 160,
+        kind: "llm_call",
+        agent_id: "coord-1",
+        parent_agent_id: null,
+        payload: {
+          agent_id: "coord-1",
+          role: "coordinator",
+          model: "gemini-2.5-flash",
+          purpose: "replan",
+          latency_ms: 320,
+          input_tokens: 500,
+          output_tokens: 120,
+          cached_tokens: 100,
+          est_cost_usd: 0.00015,
+          status: "ok",
+          digest_summary: "Iron ready",
+          decision: "Spawn power-1",
+          rationale: "Plates stocked in Depot",
+          ts_ms: 1735401002000,
+        },
+      },
+      {
+        seq: 4,
+        ts_ms: 1735401003000,
+        tick: 190,
+        kind: "llm_call",
+        agent_id: "iron-1",
+        parent_agent_id: "coord-1",
+        payload: {
+          agent_id: "iron-1",
+          role: "worker",
+          model: "gemini-2.5-flash",
+          purpose: "step",
+          latency_ms: 180,
+          input_tokens: 200,
+          output_tokens: 40,
+          cached_tokens: 0,
+          est_cost_usd: 0.00005,
+          status: "rate_limited",
+          error_code: "429",
+          ts_ms: 1735401003000,
+        },
+      },
+      {
+        seq: 5,
+        ts_ms: 1735401004000,
+        tick: 220,
+        kind: "error",
+        agent_id: "power-1",
+        parent_agent_id: "coord-1",
+        payload: { code: "OUT_OF_REACH", message: "Boiler out of reach" },
+      },
+    ];
+
+    // Default filter excludes telemetry
+    const defaultFiltered = filterLogEvents(events, {
+      agentFilter: "all",
+      selectedAgentId: null,
+      enabledKinds: new Set(DEFAULT_LOG_KINDS),
+      severity: "all",
+      search: "",
+    });
+    expect(defaultFiltered.map((e) => e.seq)).toEqual([2, 3, 4, 5]);
+
+    // Filtering by recipient power-1 matches both direct comm (to_agent_id) and error
+    const powerFiltered = filterLogEvents(events, {
+      agentFilter: "selected",
+      selectedAgentId: "power-1",
+      enabledKinds: new Set(DEFAULT_LOG_KINDS),
+      severity: "all",
+      search: "",
+    });
+    expect(powerFiltered.map((e) => e.seq)).toEqual([2, 5]);
+
+    // Severity filter isolates error vs warn
+    const onlyWarn = filterLogEvents(events, {
+      agentFilter: "all",
+      selectedAgentId: null,
+      enabledKinds: new Set(DEFAULT_LOG_KINDS),
+      severity: "warn",
+      search: "",
+    });
+    expect(onlyWarn.map((e) => e.seq)).toEqual([4]);
+
+    // Search filter matches payload text
+    const searchDepot = filterLogEvents(events, {
+      agentFilter: "all",
+      selectedAgentId: null,
+      enabledKinds: new Set(DEFAULT_LOG_KINDS),
+      severity: "all",
+      search: "depot",
+    });
+    expect(searchDepot.map((e) => e.seq)).toEqual([2, 3]);
+
+    // LLM summary aggregation
+    const summary = aggregateLlmSummary(events);
+    expect(summary.total_calls).toBe(2);
+    expect(summary.rate_limited_calls).toBe(1);
+    expect(summary.total_input_tokens).toBe(700);
+    expect(summary.total_output_tokens).toBe(160);
+    expect(summary.avg_latency_ms).toBe(250);
+    expect(summary.total_est_cost_usd).toBeCloseTo(0.0002, 6);
+
+    // SSR rendering in Replay mode displays LLM summary + Jump #seq buttons + comms summary
+    const replayLogsHtml = renderToStaticMarkup(
+      createElement(LiveLogsPanel, {
+        mode: "replay",
+        events,
+        agents: [normalizeAgentSummary({ id: "coord-1" }), normalizeAgentSummary({ id: "iron-1" })],
+        selectedAgentId: "iron-1",
+        onSelectAgent: () => {},
+        onSeekSeq: () => {},
+      }),
+    );
+    expect(replayLogsHtml).toContain("40 iron-plate at Depot");
+    expect(replayLogsHtml).toContain("Jump #2");
+    expect(replayLogsHtml).toContain("LLM Calls");
+  });
+
+  it("PR-10: reconstructs 3s comm-line flashes in Replay mode and expires them cleanly past 180 ticks", () => {
+    const events: EventEnvelope[] = [
+      {
+        seq: 1,
+        ts_ms: 1735402000000,
+        tick: 1000,
+        kind: "comms",
+        agent_id: "coord-1",
+        parent_agent_id: null,
+        payload: {
+          comm_kind: "direct",
+          from_agent_id: "coord-1",
+          to_agent_id: "iron-1",
+          message: "Expand iron smelting",
+          from_position: { x: 0, y: 0 },
+          to_position: { x: 12, y: -4 },
+        },
+      },
+      {
+        seq: 2,
+        ts_ms: 1735402001500,
+        tick: 1090,
+        kind: "telemetry",
+        agent_id: null,
+        parent_agent_id: null,
+        payload: { tick: 1090, ups: 60, overlay_enabled: true, agents: [] },
+      },
+      {
+        seq: 3,
+        ts_ms: 1735402006000,
+        tick: 1250,
+        kind: "telemetry",
+        agent_id: null,
+        parent_agent_id: null,
+        payload: { tick: 1250, ups: 60, overlay_enabled: true, agents: [] },
+      },
+    ];
+
+    const timeline = buildReplayTimeline(events);
+
+    // At tick 1090 (90 ticks later), comm-line flash is active
+    const duringFlash = reconstructStateAtIndex(timeline, 1);
+    expect(duringFlash.activeComms).toHaveLength(1);
+    expect(duringFlash.activeComms[0].commKind).toBe("direct");
+    expect(duringFlash.activeComms[0].fromAgentId).toBe("coord-1");
+    expect(duringFlash.activeComms[0].toAgentId).toBe("iron-1");
+    expect(duringFlash.activeComms[0].toPosition).toEqual({ x: 12, y: -4 });
+
+    // At tick 1250 (250 ticks / 6s later), comm-line flash has expired
+    const afterFlash = reconstructStateAtIndex(timeline, 2);
+    expect(afterFlash.activeComms).toHaveLength(0);
+  });
+
+  it("PR-10: enforces ReplayReadOnlyError on every new console mutation API", async () => {
+    const mockFetch = vi.fn();
+    const f = mockFetch as unknown as typeof fetch;
+
+    await expect(updateGoal("New goal", "steam_power", "replan_tail", "replay", f)).rejects.toThrow(
+      ReplayReadOnlyError,
+    );
+    await expect(updateSwarmControl({ llm_frozen: true }, "replay", f)).rejects.toThrow(
+      ReplayReadOnlyError,
+    );
+    await expect(enqueueSwarmCommand("force_replan", {}, "replay", f)).rejects.toThrow(
+      ReplayReadOnlyError,
+    );
+    await expect(saveCheckpoint("ckpt-1", "replay", f)).rejects.toThrow(ReplayReadOnlyError);
+    await expect(triggerDrill("furnace_loss", {}, "replay", f)).rejects.toThrow(ReplayReadOnlyError);
+    await expect(spawnAgent({ agent_id: "bot-9" }, "replay", f)).rejects.toThrow(ReplayReadOnlyError);
+    await expect(despawnAgent("bot-9", "replay", f)).rejects.toThrow(ReplayReadOnlyError);
+    await expect(cancelAgentTask("bot-9", "replay", f)).rejects.toThrow(ReplayReadOnlyError);
+    await expect(moveAgentTo("bot-9", 4, 5, "replay", f)).rejects.toThrow(ReplayReadOnlyError);
+    await expect(
+      createReservation(
+        {
+          agent_id: "bot-9",
+          label: "Zone",
+          area: { left_top: { x: 0, y: 0 }, right_bottom: { x: 16, y: 16 } },
+        },
+        "replay",
+        f,
+      ),
+    ).rejects.toThrow(ReplayReadOnlyError);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("PR-10 review: aggregates Replay LlmSummary via timeline.llmCallIndices up to cursor in O(K)", () => {
+    const events: EventEnvelope[] = [];
+    const baseTs = 1735403000000;
+    for (let seq = 1; seq <= 10_000; seq += 1) {
+      if (seq === 500 || seq === 2500 || seq === 7500 || seq === 9990) {
+        events.push({
+          seq,
+          ts_ms: baseTs + seq * 100,
+          tick: seq * 10,
+          kind: "llm_call",
+          agent_id: seq === 2500 ? "iron-1" : "coord-1",
+          parent_agent_id: null,
+          payload: {
+            agent_id: seq === 2500 ? "iron-1" : "coord-1",
+            role: seq === 2500 ? "worker" : "coordinator",
+            model: "gemini-2.5-flash",
+            purpose: "step",
+            latency_ms: seq === 500 ? 200 : seq === 2500 ? 400 : 300,
+            input_tokens: 100,
+            output_tokens: 25,
+            cached_tokens: 10,
+            est_cost_usd: 0.0001,
+            status: seq === 7500 ? "error" : "ok",
+            decision: `decision-${seq}`,
+            ts_ms: baseTs + seq * 100,
+          },
+        });
+      } else {
+        events.push({
+          seq,
+          ts_ms: baseTs + seq * 100,
+          tick: seq * 10,
+          kind: "telemetry",
+          agent_id: null,
+          parent_agent_id: null,
+          payload: { tick: seq * 10, ups: 60, overlay_enabled: true, agents: [] },
+        });
+      }
+    }
+
+    const timeline = buildReplayTimeline(events);
+    expect(timeline.llmCallIndices).toEqual([499, 2499, 7499, 9989]);
+
+    // Cursor before first llm_call -> 0 calls
+    const beforeFirst = aggregateLlmSummaryAtIndex(timeline, 100, 30);
+    expect(beforeFirst.total_calls).toBe(0);
+    expect(beforeFirst.avg_latency_ms).toBe(0);
+
+    // Cursor between seq 2500 and seq 7500 -> exactly first 2 calls
+    const mid = aggregateLlmSummaryAtIndex(timeline, 5000, 30);
+    const midExpected = aggregateLlmSummary(events.slice(0, 5001), 30);
+    expect(mid).toEqual(midExpected);
+    expect(mid.total_calls).toBe(2);
+    expect(mid.avg_latency_ms).toBe(300);
+    expect(mid.total_input_tokens).toBe(200);
+    expect(mid.error_calls).toBe(0);
+
+    // Cursor at end -> all 4 calls, fast O(K) aggregation
+    const t0 = performance.now();
+    const end = aggregateLlmSummaryAtIndex(timeline, 9999, 30);
+    const elapsedMs = performance.now() - t0;
+    expect(end.total_calls).toBe(4);
+    expect(end.error_calls).toBe(1);
+    expect(end.total_output_tokens).toBe(100);
+    expect(elapsedMs).toBeLessThan(20);
+  });
+
+  it("PR-10 review: filterLogEvents search with telemetry enabled over 10,000 events stays under 50 ms", () => {
+    const events: EventEnvelope[] = [];
+    const baseTs = 1735404000000;
+    for (let seq = 1; seq <= 10_000; seq += 1) {
+      if (seq === 4242) {
+        events.push({
+          seq,
+          ts_ms: baseTs + seq * 100,
+          tick: seq * 30,
+          kind: "comms",
+          agent_id: "iron-1",
+          parent_agent_id: "coord-1",
+          payload: {
+            comm_kind: "direct",
+            from_agent_id: "iron-1",
+            to_agent_id: "power-1",
+            message: "Deliver 40 plates to BoilerDepot",
+          },
+        });
+      } else {
+        events.push({
+          seq,
+          ts_ms: baseTs + seq * 100,
+          tick: seq * 30,
+          kind: "telemetry",
+          agent_id: null,
+          parent_agent_id: null,
+          payload: {
+            tick: seq * 30,
+            ups: 60,
+            overlay_enabled: true,
+            agents: [
+              {
+                id: "eng-1",
+                position: { x: seq * 0.1, y: -seq * 0.1 },
+                inventory: { "iron-plate": seq, "copper-plate": seq, coal: 50 },
+                thought_summary: "Smelting plates at BoilerDepot",
+              },
+            ],
+            production: {
+              items_produced_total: { "iron-plate": seq, "copper-plate": seq },
+              items_consumed_total: { "iron-ore": seq },
+              items_produced_per_min: { "iron-plate": 45 },
+              items_consumed_per_min: { "iron-ore": 45 },
+            },
+          },
+        });
+      }
+    }
+
+    const allKinds = new Set<string>(ALL_LOG_KINDS);
+
+    // Search for payload text: matches non-telemetry comms event, skips telemetry JSON.stringify
+    const t0 = performance.now();
+    const matched = filterLogEvents(events, {
+      agentFilter: "all",
+      selectedAgentId: null,
+      enabledKinds: allKinds,
+      severity: "all",
+      search: "boilerdepot",
+    });
+    const elapsedMs = performance.now() - t0;
+
+    expect(matched.map((e) => e.seq)).toEqual([4242]);
+    expect(elapsedMs).toBeLessThan(50);
+
+    // Lightweight telemetry fields (tick / kind) still match quickly
+    const t1 = performance.now();
+    const tickMatch = filterLogEvents(events, {
+      agentFilter: "all",
+      selectedAgentId: null,
+      enabledKinds: allKinds,
+      severity: "all",
+      search: "300000",
+    });
+    const elapsedTickMs = performance.now() - t1;
+    expect(tickMatch.map((e) => e.seq)).toEqual([10_000]);
+    expect(elapsedTickMs).toBeLessThan(50);
   });
 });

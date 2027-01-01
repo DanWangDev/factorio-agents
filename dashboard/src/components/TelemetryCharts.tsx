@@ -1,18 +1,25 @@
-import { forwardRef, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { OKABE_ITO_PALETTE } from "../types/events";
 import type {
   AgentActivityMetrics,
   AgentSummary,
   AgentTreeNode,
+  AnalyticsTab,
   DagSnapshot,
+  DashboardMode,
+  DrillKind,
+  EventEnvelope,
+  LlmSummary,
   PowerStats,
   ProductionSample,
   ReservationRecord,
+  SwarmControlState,
+  SwarmControlUpdatePayload,
 } from "../types/events";
 import { AgentComparison } from "./AgentComparison";
 import { DagProgressView } from "./DagProgressView";
+import { LiveLogsPanel } from "./LiveLogsPanel";
 
-type AnalyticsTab = "telemetry" | "comparison" | "dag";
 type RateMetric = "produced" | "consumed";
 type TimeWindow = "1m" | "5m" | "15m" | "all";
 
@@ -22,6 +29,7 @@ interface RankedTelemetryItem {
 }
 
 interface TelemetryChartsProps {
+  mode?: DashboardMode;
   series: ProductionSample[];
   power: PowerStats | null;
   agents: AgentSummary[];
@@ -29,6 +37,19 @@ interface TelemetryChartsProps {
   reservations?: ReservationRecord[];
   activityByAgent?: Record<string, AgentActivityMetrics>;
   dagSnapshot?: DagSnapshot | null;
+  events?: EventEnvelope[];
+  llmSummary?: LlmSummary | null;
+  swarmControl?: SwarmControlState | null;
+  liveMutationsAllowed?: boolean;
+  onUpdateGoal?: (goal: string, preset?: string) => Promise<boolean>;
+  onUpdateSwarmControl?: (patch: SwarmControlUpdatePayload) => Promise<boolean>;
+  onForceReplan?: () => Promise<boolean>;
+  onSaveCheckpoint?: (name: string) => Promise<boolean>;
+  onTriggerDrill?: (kind: DrillKind) => Promise<boolean>;
+  onSeekSeq?: (seq: number) => void;
+  logSearchRef?: React.RefObject<HTMLInputElement | null>;
+  activeTab?: AnalyticsTab;
+  onTabChange?: (tab: AnalyticsTab) => void;
   selectedAgentId: string | null;
   onSelectAgent: (agentId: string) => void;
   initialHiddenItems?: Record<string, boolean>;
@@ -56,24 +77,42 @@ function formatJoules(joules: number): string {
   return `${Math.round(joules)} J`;
 }
 
-export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps>(
-  function TelemetryCharts(
-    {
-      series,
-      power,
-      agents,
-      agentTree = [],
-      reservations = [],
-      activityByAgent = {},
-      dagSnapshot = null,
-      selectedAgentId,
-      onSelectAgent,
-      initialHiddenItems,
-      initialTab = "telemetry",
-    },
-    filterInputRef,
-  ) {
-    const [activeTab, setActiveTab] = useState<AnalyticsTab>(initialTab);
+export function TelemetryCharts({
+  mode = "live",
+  series,
+  power,
+  agents,
+  agentTree = [],
+  reservations = [],
+  activityByAgent = {},
+  dagSnapshot = null,
+  events = [],
+  llmSummary = null,
+  swarmControl = null,
+  liveMutationsAllowed = false,
+  onUpdateGoal,
+  onUpdateSwarmControl,
+  onForceReplan,
+  onSaveCheckpoint,
+  onTriggerDrill,
+  onSeekSeq,
+  logSearchRef,
+  activeTab: controlledTab,
+  onTabChange,
+  selectedAgentId,
+  onSelectAgent,
+  initialHiddenItems,
+  initialTab = "telemetry",
+}: TelemetryChartsProps) {
+    const [uncontrolledTab, setUncontrolledTab] = useState<AnalyticsTab>(initialTab);
+    const activeTab = controlledTab ?? uncontrolledTab;
+    const setActiveTab = (next: AnalyticsTab) => {
+      if (onTabChange) {
+        onTabChange(next);
+      } else {
+        setUncontrolledTab(next);
+      }
+    };
     const [metric, setMetric] = useState<RateMetric>("produced");
     const [timeWindow, setTimeWindow] = useState<TimeWindow>("5m");
     const [itemFilter, setItemFilter] = useState("");
@@ -205,6 +244,15 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
               Milestone DAG
               {dagSnapshot ? ` (v${dagSnapshot.dag_version})` : ""}
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "logs"}
+              className={`dock-tab-btn${activeTab === "logs" ? " is-active" : ""}`}
+              onClick={() => setActiveTab("logs")}
+            >
+              Live Logs
+            </button>
           </div>
           <span className="panel-subtitle mono">
             {series.length} sample{series.length === 1 ? "" : "s"}
@@ -237,10 +285,9 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
 
                 <div className="control-group" style={{ gap: "6px" }}>
                   <input
-                    ref={filterInputRef}
                     type="search"
                     className="filter-input"
-                    placeholder="Filter items (hotkey: /)"
+                    placeholder="Filter items..."
                     aria-label="Filter items in telemetry chart"
                     value={itemFilter}
                     onChange={(e) => setItemFilter(e.target.value)}
@@ -415,14 +462,32 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
             selectedAgentId={selectedAgentId}
             onSelectAgent={onSelectAgent}
           />
-        ) : (
+        ) : activeTab === "dag" ? (
           <DagProgressView
+            mode={mode}
             dagSnapshot={dagSnapshot}
             selectedAgentId={selectedAgentId}
             onSelectAgent={onSelectAgent}
+            swarmControl={swarmControl}
+            liveMutationsAllowed={liveMutationsAllowed}
+            onUpdateGoal={onUpdateGoal}
+            onUpdateSwarmControl={onUpdateSwarmControl}
+            onForceReplan={onForceReplan}
+            onSaveCheckpoint={onSaveCheckpoint}
+            onTriggerDrill={onTriggerDrill}
+          />
+        ) : (
+          <LiveLogsPanel
+            mode={mode}
+            events={events}
+            agents={agents}
+            selectedAgentId={selectedAgentId}
+            llmSummary={llmSummary}
+            onSelectAgent={onSelectAgent}
+            onSeekSeq={onSeekSeq}
+            searchInputRef={logSearchRef}
           />
         )}
       </section>
     );
-  },
-);
+}

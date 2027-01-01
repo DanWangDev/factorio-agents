@@ -1,15 +1,20 @@
-import { useState } from "react";
-import { describeEvent } from "../lib/replay";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { describeEvent, flattenAgentTree } from "../lib/replay";
+import { OKABE_ITO_PALETTE } from "../types/events";
 import type {
   AgentDirectiveSummary,
+  AgentSummary,
   AgentTreeNode,
   DashboardMode,
   EventEnvelope,
+  Position,
+  SpawnAgentPayload,
 } from "../types/events";
 
 interface AgentRosterProps {
   mode: DashboardMode;
   agentTree: AgentTreeNode[];
+  currentTick?: number;
   selectedAgentId: string | null;
   onSelectAgent: (agentId: string) => void;
   recentEventsByAgent: Record<string, EventEnvelope[]>;
@@ -19,7 +24,21 @@ interface AgentRosterProps {
   onPauseAgent: (agentId: string) => Promise<boolean>;
   onResumeAgent: (agentId: string) => Promise<boolean>;
   onSendDirective: (agentId: string, text: string, pause: boolean) => Promise<boolean>;
+  onSpawnAgent?: (payload: SpawnAgentPayload) => Promise<boolean>;
+  onDespawnAgent?: (agentId: string) => Promise<boolean>;
+  onCancelAgentTask?: (agentId: string) => Promise<boolean>;
+  onCenterOnPosition?: (pos: Position) => void;
 }
+
+const QUICK_DIRECTIVES: readonly { label: string; text: string }[] = [
+  { label: "Mine Coal", text: "Mine coal nearby and refuel furnaces" },
+  { label: "Return Origin", text: "Return to origin (0, 0) and await orders" },
+  { label: "Hold Position", text: "Hold current position and stay alert" },
+  { label: "Repair Nearby", text: "Scan and repair any damaged nearby structures" },
+];
+
+const STUCK_THRESHOLD_MS = 20_000;
+const INVENTORY_SLOT_CAP = 80;
 
 function eventKindClass(kind: string): string {
   switch (kind) {
@@ -38,9 +57,20 @@ function eventKindClass(kind: string): string {
   }
 }
 
+function computeInventorySlots(inventory: Record<string, number>): number {
+  let slots = 0;
+  for (const count of Object.values(inventory)) {
+    if (count > 0) {
+      slots += Math.ceil(count / 50);
+    }
+  }
+  return slots;
+}
+
 export function AgentRoster({
   mode,
   agentTree,
+  currentTick = 0,
   selectedAgentId,
   onSelectAgent,
   recentEventsByAgent,
@@ -50,11 +80,90 @@ export function AgentRoster({
   onPauseAgent,
   onResumeAgent,
   onSendDirective,
+  onSpawnAgent,
+  onDespawnAgent,
+  onCancelAgentTask,
+  onCenterOnPosition,
 }: AgentRosterProps) {
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [collapsedBranches, setCollapsedBranches] = useState<Record<string, boolean>>({});
   const [draftDirectives, setDraftDirectives] = useState<Record<string, string>>({});
   const [busyAgentId, setBusyAgentId] = useState<string | null>(null);
+  const [confirmDespawnId, setConfirmDespawnId] = useState<string | null>(null);
+
+  // + Spawn inline form state
+  const [spawnOpen, setSpawnOpen] = useState(false);
+  const [spawnId, setSpawnId] = useState("");
+  const [spawnParent, setSpawnParent] = useState("");
+  const [spawnRole, setSpawnRole] = useState("engineer");
+  const [spawnKit, setSpawnKit] = useState<"freeplay" | "empty">("freeplay");
+  const [spawnColor, setSpawnColor] = useState<string>(OKABE_ITO_PALETTE[0]);
+  const [spawning, setSpawning] = useState(false);
+
+  // Client-side STUCK detection (busy with unchanged position/task > 20s)
+  const stuckTrackRef = useRef<Record<string, { sig: string; sinceMs: number }>>({});
+  const [stuckAgents, setStuckAgents] = useState<Record<string, boolean>>({});
+
+  const flatAgents = useMemo<AgentSummary[]>(() => flattenAgentTree(agentTree), [agentTree]);
+  const flatAgentsRef = useRef<AgentSummary[]>(flatAgents);
+  flatAgentsRef.current = flatAgents;
+
+  useEffect(() => {
+    if (mode !== "live") {
+      stuckTrackRef.current = {};
+      setStuckAgents((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
+
+    const updateStuck = () => {
+      const now = Date.now();
+      const nextStuck: Record<string, boolean> = {};
+      const activeIds = new Set<string>();
+      for (const agent of flatAgentsRef.current) {
+        activeIds.add(agent.id);
+        const taskKind = agent.active_task?.kind || "idle";
+        const isBusy = !agent.paused && taskKind !== "idle";
+        if (!isBusy) {
+          delete stuckTrackRef.current[agent.id];
+          continue;
+        }
+        const sig = `${agent.position.x.toFixed(1)},${agent.position.y.toFixed(1)}|${taskKind}|${agent.active_task?.task_id ?? ""}|${agent.active_task?.progress ?? ""}`;
+        const prev = stuckTrackRef.current[agent.id];
+        if (!prev || prev.sig !== sig) {
+          stuckTrackRef.current[agent.id] = { sig, sinceMs: now };
+        } else if (now - prev.sinceMs > STUCK_THRESHOLD_MS) {
+          nextStuck[agent.id] = true;
+        }
+      }
+      for (const id of Object.keys(stuckTrackRef.current)) {
+        if (!activeIds.has(id)) {
+          delete stuckTrackRef.current[id];
+        }
+      }
+      setStuckAgents((prev) => {
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(nextStuck);
+        if (
+          prevKeys.length === nextKeys.length &&
+          nextKeys.every((id) => prev[id] === nextStuck[id])
+        ) {
+          return prev;
+        }
+        return nextStuck;
+      });
+    };
+
+    updateStuck();
+    const timer = window.setInterval(updateStuck, 2000);
+    return () => window.clearInterval(timer);
+  }, [mode]);
+
+  // Auto-reset 2-click despawn confirmation after 4s
+  useEffect(() => {
+    if (!confirmDespawnId) return;
+    const timer = window.setTimeout(() => setConfirmDespawnId(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmDespawnId]);
 
   const isReplay = mode === "replay";
   const disabledTip = isReplay
@@ -91,6 +200,42 @@ export function AgentRoster({
     }
   };
 
+  const handleSpawnSubmit = async () => {
+    const cleanedId = spawnId.trim();
+    if (!cleanedId || !onSpawnAgent) return;
+    setSpawning(true);
+    try {
+      const ok = await onSpawnAgent({
+        agent_id: cleanedId,
+        parent_agent_id: spawnParent.trim() || null,
+        role: spawnRole.trim() || "engineer",
+        starter_kit: spawnKit,
+        color: spawnColor,
+      });
+      if (ok) {
+        setSpawnId("");
+        setSpawnOpen(false);
+      }
+    } finally {
+      setSpawning(false);
+    }
+  };
+
+  const handleDespawnClick = async (agentId: string) => {
+    if (!onDespawnAgent) return;
+    if (confirmDespawnId !== agentId) {
+      setConfirmDespawnId(agentId);
+      return;
+    }
+    setConfirmDespawnId(null);
+    setBusyAgentId(agentId);
+    try {
+      await onDespawnAgent(agentId);
+    } finally {
+      setBusyAgentId(null);
+    }
+  };
+
   const renderNode = (node: AgentTreeNode) => {
     const { agent, children, subagentCount } = node;
     const isSelected = selectedAgentId === agent.id;
@@ -121,6 +266,20 @@ export function AgentRoster({
 
     const draft = draftDirectives[agent.id] ?? "";
     const isBusy = busyAgentId === agent.id;
+    const isStuck = mode === "live" && Boolean(stuckAgents[agent.id]);
+    const isActiveTask = !agent.paused && (agent.active_task?.kind || "idle") !== "idle";
+    const taskProgress =
+      typeof agent.active_task?.progress === "number"
+        ? Math.max(0, Math.min(100, agent.active_task.progress * 100))
+        : null;
+    const etaTicks =
+      typeof agent.active_task?.eta_tick === "number" && currentTick > 0
+        ? Math.max(0, agent.active_task.eta_tick - currentTick)
+        : null;
+    const etaSeconds = etaTicks !== null ? Math.ceil(etaTicks / 60) : null;
+    const usedSlots = computeInventorySlots(agent.inventory);
+    const slotPct = Math.min(100, (usedSlots / INVENTORY_SLOT_CAP) * 100);
+    const isConfirmDespawn = confirmDespawnId === agent.id;
 
     return (
       <div key={agent.id} className="agent-tree-branch" data-agent-id={agent.id}>
@@ -160,6 +319,14 @@ export function AgentRoster({
             </div>
 
             <div className="control-group" style={{ gap: "4px" }}>
+              {isStuck && (
+                <span
+                  className="badge badge-stuck"
+                  title="Position and task progress unchanged for >20s while active"
+                >
+                  STUCK
+                </span>
+              )}
               <span className={stateBadgeClass}>{taskKind}</span>
               <button
                 type="button"
@@ -194,6 +361,22 @@ export function AgentRoster({
             </span>
           </div>
 
+          {/* Active task progress bar + ETA countdown */}
+          {isActiveTask && (taskProgress !== null || etaSeconds !== null) && (
+            <div className="task-progress-wrap mono" aria-label="Active task progress">
+              <div className="task-progress-track">
+                <div
+                  className="task-progress-fill"
+                  style={{ width: `${taskProgress ?? 35}%` }}
+                />
+              </div>
+              <span className="task-eta-text">
+                {taskProgress !== null ? `${Math.round(taskProgress)}%` : taskKind}
+                {etaSeconds !== null ? ` · ETA ${etaSeconds}s` : ""}
+              </span>
+            </div>
+          )}
+
           {/* L2: 2-line latest thought + directive status pill */}
           <div className="agent-l2" onClick={() => toggleCard(agent.id)} style={{ cursor: "pointer" }}>
             <p className="agent-thought" title={thought}>
@@ -218,6 +401,52 @@ export function AgentRoster({
           {/* L3: Coords, inventory, crafting queue, last 10 events, per-agent directive */}
           {isExpanded && (
             <div className="agent-l3">
+              <div className="agent-l3-actions">
+                {onCenterOnPosition && (
+                  <button
+                    type="button"
+                    onClick={() => onCenterOnPosition(agent.position)}
+                    title={`Center map on ${agent.id}`}
+                  >
+                    Center Map
+                  </button>
+                )}
+                {onCancelAgentTask && (
+                  <button
+                    type="button"
+                    className="btn-info"
+                    disabled={!liveMutationsAllowed || isBusy || !isActiveTask}
+                    title={disabledTip || `Cancel active task for ${agent.id}`}
+                    onClick={async () => {
+                      setBusyAgentId(agent.id);
+                      try {
+                        await onCancelAgentTask(agent.id);
+                      } finally {
+                        setBusyAgentId(null);
+                      }
+                    }}
+                  >
+                    Cancel Task
+                  </button>
+                )}
+                {onDespawnAgent && (
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    disabled={!liveMutationsAllowed || isBusy}
+                    title={
+                      disabledTip ||
+                      (isConfirmDespawn
+                        ? `Click again to permanently despawn ${agent.id}`
+                        : `Despawn ${agent.id} (2-click confirm)`)
+                    }
+                    onClick={() => void handleDespawnClick(agent.id)}
+                  >
+                    {isConfirmDespawn ? "Confirm Despawn?" : "Despawn"}
+                  </button>
+                )}
+              </div>
+
               <div className="agent-meta-grid mono">
                 <div className="meta-cell">
                   <div className="meta-cell-label">Coords</div>
@@ -234,8 +463,27 @@ export function AgentRoster({
               </div>
 
               <div>
-                <div className="meta-cell-label" style={{ marginBottom: "4px" }}>
-                  Top Inventory ({topInventory.length})
+                <div
+                  className="meta-cell-label mono"
+                  style={{
+                    marginBottom: "4px",
+                    display: "flex",
+                    justifyContent: "space-between",
+                  }}
+                >
+                  <span>Top Inventory ({topInventory.length})</span>
+                  <span>
+                    Slots ~{usedSlots}/{INVENTORY_SLOT_CAP}
+                  </span>
+                </div>
+                <div
+                  className="inv-load-track"
+                  aria-label={`Inventory slot load ${usedSlots} of ${INVENTORY_SLOT_CAP}`}
+                >
+                  <div
+                    className={`inv-load-fill${slotPct >= 85 ? " is-high" : ""}`}
+                    style={{ width: `${slotPct}%` }}
+                  />
                 </div>
                 {topInventory.length === 0 ? (
                   <div className="panel-subtitle">Inventory empty</div>
@@ -296,6 +544,27 @@ export function AgentRoster({
                 <label className="meta-cell-label" htmlFor={`dir-${agent.id}`}>
                   Operator Directive
                 </label>
+                <div className="quick-directive-chips" role="group" aria-label="Quick directives">
+                  {QUICK_DIRECTIVES.map((qd) => (
+                    <button
+                      key={qd.label}
+                      type="button"
+                      className="preset-chip"
+                      disabled={!liveMutationsAllowed || isBusy}
+                      title={disabledTip || qd.text}
+                      onClick={async () => {
+                        setBusyAgentId(agent.id);
+                        try {
+                          await onSendDirective(agent.id, qd.text, false);
+                        } finally {
+                          setBusyAgentId(null);
+                        }
+                      }}
+                    >
+                      {qd.label}
+                    </button>
+                  ))}
+                </div>
                 <textarea
                   id={`dir-${agent.id}`}
                   className="directive-textarea"
@@ -346,11 +615,101 @@ export function AgentRoster({
   return (
     <aside className="workspace-right" aria-label="Agent Roster">
       <div className="panel-header">
-        <h2 className="panel-title">Agent Roster</h2>
-        <span className="panel-subtitle mono">
-          {totalCount} active {isReplay ? "(replay)" : ""}
-        </span>
+        <div className="control-group" style={{ gap: "6px" }}>
+          <h2 className="panel-title">Agent Roster</h2>
+          <span className="panel-subtitle mono">
+            {totalCount} active {isReplay ? "(replay)" : ""}
+          </span>
+        </div>
+        {onSpawnAgent && (
+          <button
+            type="button"
+            className={spawnOpen ? "btn-active" : "btn-accent"}
+            disabled={!liveMutationsAllowed}
+            title={disabledTip || "Spawn a new Factorio agent"}
+            onClick={() => setSpawnOpen((v) => !v)}
+          >
+            {spawnOpen ? "Close" : "+ Spawn"}
+          </button>
+        )}
       </div>
+
+      {spawnOpen && onSpawnAgent && (
+        <div className="spawn-inline-form" aria-label="Spawn Agent Form">
+          <div className="spawn-form-grid">
+            <input
+              type="text"
+              className="filter-input mono"
+              placeholder="agent_id (e.g. bot-1)"
+              aria-label="New agent ID"
+              value={spawnId}
+              disabled={!liveMutationsAllowed || spawning}
+              onChange={(e) => setSpawnId(e.target.value)}
+            />
+            <input
+              type="text"
+              className="filter-input mono"
+              placeholder="role (engineer)"
+              aria-label="New agent role"
+              value={spawnRole}
+              disabled={!liveMutationsAllowed || spawning}
+              onChange={(e) => setSpawnRole(e.target.value)}
+            />
+            <select
+              className="logs-select mono"
+              aria-label="Parent agent"
+              value={spawnParent}
+              disabled={!liveMutationsAllowed || spawning}
+              onChange={(e) => setSpawnParent(e.target.value)}
+            >
+              <option value="">No parent (root)</option>
+              {flatAgents.map((a) => (
+                <option key={a.id} value={a.id}>
+                  Parent: {a.id}
+                </option>
+              ))}
+            </select>
+            <select
+              className="logs-select mono"
+              aria-label="Starter kit"
+              value={spawnKit}
+              disabled={!liveMutationsAllowed || spawning}
+              onChange={(e) => setSpawnKit(e.target.value as "freeplay" | "empty")}
+            >
+              <option value="freeplay">Kit: freeplay</option>
+              <option value="empty">Kit: empty</option>
+            </select>
+          </div>
+          <div className="spawn-form-footer">
+            <div className="color-swatches" role="group" aria-label="Agent color preset">
+              {OKABE_ITO_PALETTE.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  className={`color-swatch-btn${spawnColor === hex ? " is-selected" : ""}`}
+                  style={{ backgroundColor: hex }}
+                  aria-label={`Select color ${hex}`}
+                  aria-pressed={spawnColor === hex}
+                  disabled={!liveMutationsAllowed || spawning}
+                  onClick={() => setSpawnColor(hex)}
+                />
+              ))}
+            </div>
+            <button
+              type="button"
+              className="btn-accent"
+              disabled={
+                !liveMutationsAllowed ||
+                spawning ||
+                !/^[A-Za-z0-9_-]{1,64}$/.test(spawnId.trim())
+              }
+              onClick={() => void handleSpawnSubmit()}
+            >
+              {spawning ? "Spawning..." : "Spawn Bot"}
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="roster-list">
         {agentTree.length === 0 ? (

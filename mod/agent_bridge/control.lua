@@ -104,6 +104,8 @@ local function ensure_storage()
   storage.path_retries = storage.path_retries or {}
   storage.zone_overlays = storage.zone_overlays or {}
   storage.active_zones = storage.active_zones or {}
+  storage.speech_bubbles = storage.speech_bubbles or {}
+  storage.comm_lines = storage.comm_lines or {}
   world_events.ensure_storage()
   if storage.next_task_seq == nil then
     storage.next_task_seq = 0
@@ -480,6 +482,9 @@ local function handle_set_overlay_enabled(req)
     return make_err(req.req_id, "INVALID_PARAMS", "enabled must be a boolean", {}, "Pass { enabled: true | false }.")
   end
   storage.overlay_enabled = params.enabled
+  if not storage.overlay_enabled then
+    overlay.clear_comms_overlays()
+  end
   overlay.sync_all_overlays()
   overlay.redraw_zone_overlays()
   overlay.refresh_all_guis()
@@ -1033,6 +1038,15 @@ local function handle_say(req)
   return wrap_action_result(req.req_id, data, act_err)
 end
 
+local function handle_message_agent(req)
+  local agent, err = require_unpaused_agent(req)
+  if err then
+    return err
+  end
+  local data, act_err = coordination.message_agent(agent, req.params or {})
+  return wrap_action_result(req.req_id, data, act_err)
+end
+
 local function handle_add_chart_tag(req)
   local agent, err = require_unpaused_agent(req)
   if err then
@@ -1050,10 +1064,32 @@ end
 
 local ACTION_HANDLERS
 
-local BATCH_DISALLOWED_ACTIONS = {
-  batch = true,
-  save_checkpoint = true,
-  trigger_drill = true,
+local BATCH_ALLOWED_ACTIONS = {
+  move_to = true,
+  mine_nearest = true,
+  craft_item = true,
+  place_entity = true,
+  rotate_entity = true,
+  pick_up_entity = true,
+  repair_entity = true,
+  insert_items = true,
+  take_items = true,
+  set_recipe = true,
+  set_research = true,
+  cancel_task = true,
+  get_task_status = true,
+  wait_ticks = true,
+  scan_resources = true,
+  scan_entities = true,
+  scan_hostiles = true,
+  scan_water_edges = true,
+  inspect_entity = true,
+  check_placement = true,
+  get_recipes = true,
+  get_technologies = true,
+  say = true,
+  message_agent = true,
+  add_chart_tag = true,
 }
 
 local function handle_batch(req)
@@ -1080,13 +1116,13 @@ local function handle_batch(req)
         "Provide { agent_id, action, params } for every batch entry."
       )
     end
-    if BATCH_DISALLOWED_ACTIONS[op.action] then
+    if not BATCH_ALLOWED_ACTIONS[op.action] then
       return make_err(
         req.req_id,
         "INVALID_PARAMS",
         "Action '" .. op.action .. "' is not allowed inside 'batch'",
         { index = i, action = op.action },
-        "Only gameplay actions may be dispatched via batch (no recursive batch or admin RPCs)."
+        "Only gameplay actions may be dispatched via batch (no control/admin RPCs or recursive batch)."
       )
     end
   end
@@ -1184,8 +1220,9 @@ ACTION_HANDLERS = {
   check_placement = handle_check_placement,
   get_recipes = handle_get_recipes,
   get_technologies = handle_get_technologies,
-  -- PR-6 multi-agent coordination & zone reservation overlays
+  -- PR-6 / PR-10 multi-agent coordination, inter-bot comms & zone reservation overlays
   say = handle_say,
+  message_agent = handle_message_agent,
   add_chart_tag = handle_add_chart_tag,
   sync_zone_overlays = handle_sync_zone_overlays,
   -- PR-7 single-tick batched RPC
@@ -1242,6 +1279,7 @@ script.on_init(function()
   storage.poles_seeded = true
   ensure_storage()
   seed_existing_poles()
+  overlay.clear_comms_overlays()
   overlay.sync_all_overlays()
   overlay.redraw_zone_overlays()
   overlay.refresh_all_guis()
@@ -1251,6 +1289,7 @@ script.on_configuration_changed(function()
   storage.poles_seeded = true
   ensure_storage()
   seed_existing_poles()
+  overlay.clear_comms_overlays()
   overlay.sync_all_overlays()
   overlay.redraw_zone_overlays()
   overlay.refresh_all_guis()
@@ -1523,6 +1562,7 @@ script.on_event(defines.events.on_tick, function(event)
   local tick = event.tick
   pathing.on_tick(tick)
   actions.on_tick(tick)
+  overlay.cleanup_expired_comms(tick)
 
   if (tick % 6) == 0 then
     overlay.update_pip_cameras()

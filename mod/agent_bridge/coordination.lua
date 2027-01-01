@@ -6,6 +6,7 @@ local overlay = require("overlay")
 local M = {}
 
 local MAX_MESSAGE_CHARS = 200
+local MAX_DIRECT_MESSAGE_CHARS = 160
 local MAX_TAG_TEXT_CHARS = 80
 
 local function round2(value)
@@ -66,10 +67,94 @@ function M.say(agent, params)
   if game and game.print then
     game.print(formatted, { color = color })
   end
+  overlay.show_speech_bubble(agent, message, "broadcast")
 
-  return {
+  local pos = agent.entity and agent.entity.valid and agent.entity.position or nil
+  local out = {
     spoken = true,
     message = message,
+    tick = game.tick,
+  }
+  if pos then
+    out.position = { x = round2(pos.x), y = round2(pos.y) }
+  end
+  return out, nil
+end
+
+function M.message_agent(agent, params)
+  if type(params) ~= "table" or type(params.to_agent_id) ~= "string" or type(params.message) ~= "string" then
+    return nil, {
+      code = "INVALID_PARAMS",
+      message = "message_agent requires string to_agent_id and message parameters",
+      details = {},
+      hint = "Provide { to_agent_id = '...', message = '...' } (1 to 160 characters).",
+    }
+  end
+
+  local to_agent_id = params.to_agent_id:gsub("^%s+", ""):gsub("%s+$", "")
+  if to_agent_id == "" then
+    return nil, {
+      code = "INVALID_PARAMS",
+      message = "to_agent_id must not be blank",
+      details = {},
+      hint = "Provide a valid recipient agent_id.",
+    }
+  end
+
+  if to_agent_id == agent.agent_id then
+    return nil, {
+      code = "INVALID_PARAMS",
+      message = "Agents cannot send a direct message to themselves",
+      details = { agent_id = agent.agent_id, to_agent_id = to_agent_id },
+      hint = "Choose another active agent_id or use say for a broadcast message.",
+    }
+  end
+
+  local cleaned = tostring(params.message):gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+  if cleaned == "" then
+    return nil, {
+      code = "INVALID_PARAMS",
+      message = "message_agent message must not be blank",
+      details = {},
+      hint = "Provide a non-empty message string (1 to 160 characters).",
+    }
+  end
+  if #cleaned > MAX_DIRECT_MESSAGE_CHARS then
+    return nil, {
+      code = "INVALID_PARAMS",
+      message = "message_agent message exceeds maximum length of " .. tostring(MAX_DIRECT_MESSAGE_CHARS) .. " characters",
+      details = { length = #cleaned, max_length = MAX_DIRECT_MESSAGE_CHARS },
+      hint = "Shorten the message to <= 160 characters.",
+    }
+  end
+
+  local recipient = storage.agents and storage.agents[to_agent_id]
+  if not recipient or not recipient.entity or not recipient.entity.valid then
+    return nil, {
+      code = "AGENT_NOT_FOUND",
+      message = "Recipient agent '" .. tostring(to_agent_id) .. "' does not exist",
+      details = { to_agent_id = to_agent_id },
+      hint = "Check active agents via list_agents before sending a direct message.",
+    }
+  end
+
+  local color = overlay.hex_to_color(agent.color)
+  local formatted = "[" .. tostring(agent.agent_id) .. " -> " .. to_agent_id .. "] " .. cleaned
+  if game and game.print then
+    game.print(formatted, { color = color })
+  end
+  overlay.show_speech_bubble(agent, "-> " .. to_agent_id .. ": " .. cleaned, "direct")
+  overlay.show_comm_line(agent, recipient)
+
+  local from_pos = agent.entity.position
+  local to_pos = recipient.entity.position
+  return {
+    sent = true,
+    from_agent_id = agent.agent_id,
+    to_agent_id = to_agent_id,
+    message = cleaned,
+    from_position = { x = round2(from_pos.x), y = round2(from_pos.y) },
+    to_position = { x = round2(to_pos.x), y = round2(to_pos.y) },
     tick = game.tick,
   }, nil
 end

@@ -31,6 +31,7 @@ Base URL default: `http://127.0.0.1:8000`.
 | `POST` | `/api/batch` | Validates 1–16 gameplay ops (`{"ops": [{"agent_id", "action", "params"}, ...]}`) against `ACTION_REGISTRY` (rejecting admin/internal RPCs and nested `batch`), skips paused agents per-op, and executes all remaining ops in a single Lua tick (1 RCON RTT). |
 | `POST` | `/api/agents/{agent_id}/pause` | Lua-first pause (`set_agent_paused(true)` then commits broker pause state and interrupts active `await_completion` waiters). |
 | `POST` | `/api/agents/{agent_id}/resume` | Lua-first resume (`set_agent_paused(false)` then clears broker pause state). |
+| `POST` | `/api/agents/{agent_id}/cancel` | Convenience endpoint cancelling the agent's active walking, mining, crafting, or waiting task (`cancel_task`). |
 | `POST` | `/api/agents/{agent_id}/directive` | Appends an operator directive (`text`, optional `pause: true` for atomic Send & Pause) in `"queued"` state. |
 | `POST` | `/api/agents/{agent_id}/directives/{directive_id}/ack` | Marks a directive `"acknowledged"` or `"failed"` with an optional `note`. |
 | `POST` | `/api/overlay` | Idempotently toggles world-space `LuaRendering` overlays (`{"enabled": true \| false}`), including zone reservation boxes. |
@@ -60,7 +61,7 @@ Every JSONL line in `runs/<run_id>.jsonl` and every WebSocket text frame shares 
 }
 ```
 
-- **Current `kind` values:** `"telemetry"`, `"agent_action"`, `"agent_thought"`, `"control"`, `"error"`, `"map_landmark"`, `"reservation"`, `"world_event"` (bounded Factorio ring-buffer events: `entity_damaged`, `entity_died`, `reflex_retreat`, `task_failed`, `research_finished`), `"alert"` (chunk-coalesced incidents from `AlertCoalescer`: `SECTOR_ATTACKED`, `ENTITY_LOST`, `REFLEX_RETREAT`, `TASK_FAILED`), `"dag_update"` (Milestone DAG updates per [ADR 0006](adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md)), and `"llm_call"` (structured Coordinator/Worker LLM token, latency, and cost telemetry); consumers should ignore or render unknown kinds gracefully.
+- **Current `kind` values:** `"telemetry"`, `"agent_action"`, `"agent_thought"`, `"control"`, `"error"`, `"map_landmark"`, `"reservation"`, `"world_event"` (bounded Factorio ring-buffer events: `entity_damaged`, `entity_died`, `reflex_retreat`, `task_failed`, `research_finished`), `"alert"` (chunk-coalesced incidents from `AlertCoalescer`: `SECTOR_ATTACKED`, `ENTITY_LOST`, `REFLEX_RETREAT`, `TASK_FAILED`), `"dag_update"` (Milestone DAG updates per [ADR 0006](adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md)), `"llm_call"` (structured Coordinator/Worker LLM token, latency, and cost telemetry), and `"comms"` (inter-bot `say` broadcasts and `message_agent` direct messages with sender/recipient coordinates); consumers should ignore or render unknown kinds gracefully.
 - **Backpressure:** Each WebSocket client has a bounded 64-frame queue and 5 s send timeout. Oldest `telemetry` frames are dropped first; slow consumers blocking discrete events are closed with code `1008`.
 - **SDK streaming:** `FactorioAgentClient.stream_events(after_seq=...)` replays missed events via `/api/runs/{run_id}/events` and seamlessly continues over `WS /ws/events` without duplicating `seq` numbers.
 
@@ -108,7 +109,8 @@ All MCP tools return compact JSON (`< 2 KB` typical) and default `agent_id` to t
 | `check_placement` | inspection | No | `name`, `x`, `y`, `direction="north"` |
 | `get_recipes` | inspection | No | `category`, `craftable_only=false`, `search`, `limit=20`, `offset=0` |
 | `get_technologies` | inspection | No | `researchable_only=true`, `search`, `limit=20`, `offset=0` |
-| `say` | coordination | No | `message` (`<= 200` chars; broadcasts color-coded chat via `game.print`) |
+| `say` | coordination | No | `message` (`<= 200` chars; broadcasts color-coded chat via `game.print`, renders a 5.5 s speech bubble, and emits a `"comms"` event) |
+| `message_agent` | coordination | No | `to_agent_id`, `message` (`<= 160` chars; sends direct inter-bot chat, renders a 5.5 s speech bubble + 3 s sender-colored comm line, and emits a `"comms"` event) |
 | `add_chart_tag` | coordination | No | `x`, `y`, `text` (`<= 80` chars), optional `icon` (valid item, fluid, or virtual signal) |
 
 ### Admin / operator tools (`--expose-admin-tools` only)

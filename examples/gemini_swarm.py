@@ -76,6 +76,7 @@ ADVISORY_WORKER_TOOLS: frozenset[str] = frozenset(
         "wait_ticks",
         "acknowledge_directive",
         "say",
+        "message_agent",
     }
 )
 
@@ -175,6 +176,28 @@ async def _emit_llm_telemetry_safe(client: Any, record: dict[str, Any]) -> None:
         return
     with contextlib.suppress(Exception):
         await client.record_llm_call(record)
+
+
+async def _safe_message_agent(
+    client: Any,
+    from_agent_id: str,
+    to_agent_id: str,
+    message: str,
+    *,
+    thought: str | None = None,
+) -> None:
+    if client is None or not hasattr(client, "message_agent") or from_agent_id == to_agent_id:
+        return
+    clean = " ".join(str(message).split())[:160]
+    if not clean:
+        return
+    with contextlib.suppress(Exception):
+        await client.message_agent(
+            from_agent_id,
+            to_agent_id,
+            clean,
+            thought=thought,
+        )
 
 
 async def craft_tree(
@@ -1536,6 +1559,7 @@ class SwarmRuntimeState:
     iron_agent_id: str = "iron-1"
     copper_agent_id: str = "copper-1"
     spawned_specialists: set[str] = field(default_factory=set)
+    dispatched_comms: set[tuple[str, str]] = field(default_factory=set)
     reservations: dict[str, str] = field(default_factory=dict)
     active_alerts: list[dict[str, Any]] = field(default_factory=list)
     seen_alert_keys: set[tuple[Any, ...]] = field(default_factory=set)
@@ -2564,6 +2588,15 @@ class GeminiSwarmRunner:
                                 f"DAG v{record.dag_version} patch: {record.summary}",
                                 thought=_clip_thought(f"Patched DAG v{record.dag_version}"),
                             )
+                        for degraded_node in snap.nodes:
+                            if degraded_node.status == "DEGRADED" and degraded_node.assigned_agent_id:
+                                await _safe_message_agent(
+                                    client,
+                                    "coord-1",
+                                    degraded_node.assigned_agent_id,
+                                    f"Fault alert: {degraded_node.id} degraded — rebuild immediately!",
+                                    thought="Fault rebuild alert",
+                                )
                         snap = self.reconciler.reconcile(
                             tel,
                             electric_network_connectivity=connectivity,
@@ -2573,6 +2606,26 @@ class GeminiSwarmRunner:
                 tel = await client.get_telemetry(fresh=True)
 
             self.reconciler.assign_workers(tel.get("agents", []), tel.get("reservations", []))
+            active_agent_ids = {
+                str(a.get("id")) for a in (tel.get("agents") or []) if isinstance(a, Mapping) and a.get("id")
+            }
+            for node in self.reconciler.nodes.values():
+                assigned = node.assigned_agent_id
+                if (
+                    assigned
+                    and assigned != "coord-1"
+                    and assigned in active_agent_ids
+                    and node.status in ("READY", "RUNNING", "DEGRADED")
+                    and (assigned, node.id) not in self.state.dispatched_comms
+                ):
+                    self.state.dispatched_comms.add((assigned, node.id))
+                    await _safe_message_agent(
+                        client,
+                        "coord-1",
+                        assigned,
+                        f"Assigned {node.id}: {node.title or node.zone}",
+                        thought=_clip_thought(f"Dispatch {assigned}: {node.id}"),
+                    )
             await self._publish_dag(client, force=force_publish)
             return tel
 
@@ -2763,6 +2816,7 @@ class GeminiSwarmRunner:
                 timeout_s=30.0,
                 thought="Hauling to Shared Depot",
             )
+            deposited_parts: list[str] = []
             for item, qty in to_deposit:
                 with contextlib.suppress(FactorioApiError):
                     await bot.insert_items(
@@ -2772,6 +2826,16 @@ class GeminiSwarmRunner:
                         inventory="chest",
                         thought=_clip_thought(f"Deposited {qty}x {item}"),
                     )
+                    deposited_parts.append(f"{qty} {item}")
+            if deposited_parts:
+                recipient = "power-1" if "power-1" in self.state.spawned_specialists else "coord-1"
+                await _safe_message_agent(
+                    client,
+                    agent_id,
+                    recipient,
+                    f"Deposited {', '.join(deposited_parts)} at Shared Depot",
+                    thought="Depot handoff sent",
+                )
         self.state.depot_stocked.add(plate_name)
 
     async def _withdraw_plates_for_specialist(
@@ -3443,6 +3507,13 @@ class GeminiSwarmRunner:
         await bot.say(
             f"Steam power plumbed ({len(pipe_units)} pipes, boiler={boiler_status})! Grid #{self.state.electric_connectivity.get('steam_engine')} connected.",
             thought="Steam power connected!",
+        )
+        await _safe_message_agent(
+            client,
+            agent_id,
+            "coord-1",
+            f"Steam power online! Grid #{self.state.electric_connectivity.get('steam_engine')} ready for labs.",
+            thought="Reported power online",
         )
         await self._reconcile_and_escalate(client, fresh=True, force_publish=True)
 

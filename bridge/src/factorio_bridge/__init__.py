@@ -33,8 +33,10 @@ from factorio_bridge.models import (
 )
 from factorio_bridge.sdk import (
     AgentHandle,
+    AsyncFactorioClient,
     FactorioAgentClient,
     FactorioApiError,
+    FactorioClient,
     SyncAgentHandle,
     SyncFactorioAgentClient,
 )
@@ -42,6 +44,7 @@ from factorio_bridge.sdk import (
 __all__ = [
     "AgentHandle",
     "AlertCoalescer",
+    "AsyncFactorioClient",
     "CheckpointRequest",
     "DagPatch",
     "DagPatchError",
@@ -54,6 +57,7 @@ __all__ = [
     "EventSink",
     "FactorioAgentClient",
     "FactorioApiError",
+    "FactorioClient",
     "GoalUpdateRequest",
     "InvariantRule",
     "LlmCallRecord",

@@ -24,5 +24,12 @@ Items deferred during `/autoplan` review (CEO, Design, DX, and Eng phases). Each
 
 See [ADR 0006](docs/adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md) for the locked three-tier control-frequency boundary.
 
-- **PR-7: World interrupts, batch RPC, and 60 Hz reflexes.** Additive `EventEnvelope.kind = "world_event"` push events, non-blocking `batch` RPC for `2`–`15 Hz` fast-loop policies, and in-Lua survival reflexes.
-- **PR-8: Pluggable controller benchmark, DB sink, and evaluator.** Standardized milestone scoring harness, optional SQLite/DuckDB analytics sink over `runs/*.jsonl`, and side-by-side comparison of scripted, fast-loop, and strategic LLM/committee controllers.
+- **PR-7: World interrupts, batch RPC, and 60 Hz reflexes.** *(Completed)* Additive `EventEnvelope.kind = "world_event"` push events, non-blocking `batch` RPC for `2`–`15 Hz` fast-loop policies, and in-Lua survival reflexes.
+- **PR-8 – PR-10: Milestone DAG, long-horizon control plane, inter-bot comms, and browser ops console.** *(Completed)* Deterministic `MilestoneDagReconciler`, live swarm control plane, `message_agent` speech bubbles & 3s comm lines, Tab 4 Live Logs + LLM Decision Inspector, and interactive console controls.
+
+## Phase 3 future items
+
+- **Multi-save checkpoint browser & rollback UI.** Surface saved server checkpoints (`GET /api/checkpoints`) in the dashboard so operators can inspect, compare, and load historical saves without touching the CLI.
+- **Green Science, belt logistics, and automated turret defense ladder.** Extend `examples/gemini_swarm.py` with belt-routed assembling lines, `logistic-science-pack` automation, and active perimeter ammo replenishment for non-peaceful worlds.
+- **Cross-run benchmark & replay diff viewer.** Side-by-side SQLite run comparison comparing time-to-milestone, LLM USD spend, token efficiency, and fault-recovery latency across models and prompt revisions.
+- **Browser-side Playwright visual regression suite in CI.** Add automated headless Chromium screenshot and interaction checks for the 3-region console, Mission Popover, Live Logs, and Replay scrubber.

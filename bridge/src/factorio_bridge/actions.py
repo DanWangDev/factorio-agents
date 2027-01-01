@@ -289,6 +289,30 @@ class SayParams(ActionParams):
     )
 
 
+class MessageAgentParams(ActionParams):
+    to_agent_id: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]+$",
+        description="Target agent_id to message directly (letters, digits, _, -).",
+    )
+    message: str = Field(
+        min_length=1,
+        max_length=160,
+        description="Direct inter-bot message displayed as a speech bubble and 3s comm line (<= 160 chars).",
+    )
+
+
+class MessageAgentResult(BaseModel):
+    sent: bool = True
+    from_agent_id: str
+    to_agent_id: str
+    message: str
+    from_position: Position = Field(default_factory=Position)
+    to_position: Position = Field(default_factory=Position)
+    tick: int = 0
+
+
 class AddChartTagParams(ActionParams):
     x: float = Field(description="World X coordinate for the map chart tag.")
     y: float = Field(description="World Y coordinate for the map chart tag.")
@@ -610,6 +634,13 @@ _SPECS: tuple[ActionSpec, ...] = (
         description="Broadcast a color-coded in-game chat message from this agent (<= 200 chars).",
         category="coordination",
         params_model=SayParams,
+    ),
+    ActionSpec(
+        name="message_agent",
+        description="Send a direct message to another agent with an in-game speech bubble and 3s comm line (<= 160 chars).",
+        category="coordination",
+        params_model=MessageAgentParams,
+        response_model=MessageAgentResult,
     ),
     ActionSpec(
         name="add_chart_tag",

@@ -301,6 +301,7 @@ EventKind = Literal[
     "alert",
     "dag_update",
     "llm_call",
+    "comms",
 ]
 
 
@@ -410,7 +411,7 @@ class SwarmControlState(BaseModel):
     policy_mode: Literal["gemini", "heuristic"] = "heuristic"
     llm_frozen: bool = False
     auto_expand_phases: bool = True
-    budget_cap_usd: float = Field(default=5.0, ge=0.0)
+    budget_cap_usd: float = Field(default=5.0, ge=0.0, allow_inf_nan=False)
     max_rpm: int = Field(default=30, ge=1)
     updated_ts_ms: int = 0
 
@@ -427,7 +428,7 @@ class SwarmControlUpdateRequest(BaseModel):
     policy_mode: Literal["gemini", "heuristic"] | None = None
     llm_frozen: bool | None = None
     auto_expand_phases: bool | None = None
-    budget_cap_usd: float | None = Field(default=None, ge=0.0)
+    budget_cap_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     max_rpm: int | None = Field(default=None, ge=1)
 
 
@@ -469,11 +470,11 @@ class LlmCallRecord(BaseModel):
     role: str = Field(default="worker", max_length=32)
     model: str = Field(default="gemini-2.5-flash", max_length=128)
     purpose: str = Field(default="step", max_length=128)
-    latency_ms: float = Field(default=0.0, ge=0.0)
+    latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
     cached_tokens: int = Field(default=0, ge=0)
-    est_cost_usd: float = Field(default=0.0, ge=0.0)
+    est_cost_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     status: Literal["ok", "error", "rate_limited", "fallback"] = "ok"
     digest_summary: str | None = Field(default=None, max_length=500)
     decision: str | None = Field(default=None, max_length=500)

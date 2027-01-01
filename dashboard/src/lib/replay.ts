@@ -4,6 +4,7 @@ import type {
   AgentSummary,
   AgentTreeNode,
   AnomalyItem,
+  CommEventFlash,
   ConnectionHealthInfo,
   ConnectionHealthState,
   DagPatchRecord,
@@ -13,6 +14,9 @@ import type {
   DiscreteEventMarker,
   EventEnvelope,
   HealthStatus,
+  LlmCallRecord,
+  LlmSummary,
+  LogFilterOptions,
   MilestoneNode,
   MilestoneStatus,
   Position,
@@ -25,6 +29,27 @@ import { resolveAgentColor } from "../types/events";
 
 export const MAX_TRAIL_STEPS = 60;
 export const MAX_AGENT_RECENT_EVENTS = 10;
+export const COMM_FLASH_WINDOW_TICKS = 180;
+export const COMM_FLASH_WINDOW_MS = 3500;
+
+export const ALL_LOG_KINDS = [
+  "comms",
+  "llm_call",
+  "agent_action",
+  "error",
+  "world_event",
+  "alert",
+  "dag_update",
+  "control",
+  "reservation",
+  "agent_thought",
+  "map_landmark",
+  "telemetry",
+] as const;
+
+export const DEFAULT_LOG_KINDS: readonly string[] = ALL_LOG_KINDS.filter(
+  (kind) => kind !== "telemetry",
+);
 
 export interface ParsedJsonlResult {
   events: EventEnvelope[];
@@ -35,6 +60,8 @@ export interface ReplayTimeline {
   events: EventEnvelope[];
   telemetryIndices: number[];
   dagIndices: number[];
+  commsIndices: number[];
+  llmCallIndices: number[];
   discreteIndices: number[];
   markers: DiscreteEventMarker[];
   productionSamples: ProductionSample[];
@@ -51,6 +78,8 @@ export interface ReconstructedState {
   agentTree: AgentTreeNode[];
   trails: Record<string, Position[]>;
   reservations: ReservationRecord[];
+  activeComms: CommEventFlash[];
+  eventsUpToCursor: EventEnvelope[];
   activityByAgent: Record<string, AgentActivityMetrics>;
   series: ProductionSample[];
   markers: DiscreteEventMarker[];
@@ -459,6 +488,21 @@ export function describeEvent(event: EventEnvelope): string {
       const entity = typeof payload.entity_name === "string" ? payload.entity_name : "";
       return entity ? `${itype}: ${entity}` : itype;
     }
+    case "comms": {
+      const toId = typeof payload.to_agent_id === "string" ? payload.to_agent_id : null;
+      const msg = typeof payload.message === "string" ? payload.message : "";
+      return toId ? `→ ${toId}: ${msg}` : msg || "broadcast";
+    }
+    case "llm_call": {
+      const model = typeof payload.model === "string" ? payload.model : "llm";
+      const role = typeof payload.role === "string" ? payload.role : "worker";
+      const status = typeof payload.status === "string" ? payload.status : "ok";
+      const latency =
+        typeof payload.latency_ms === "number" ? `${Math.round(payload.latency_ms)}ms` : "";
+      const decision = typeof payload.decision === "string" ? payload.decision : "";
+      const prefix = `[${role}/${model}${latency ? ` ${latency}` : ""}${status !== "ok" ? ` ${status}` : ""}]`;
+      return decision ? `${prefix} ${decision}` : prefix;
+    }
     case "telemetry":
       return `telemetry @ tick ${event.tick}`;
     default: {
@@ -666,6 +710,8 @@ export function buildReplayTimeline(rawEvents: EventEnvelope[]): ReplayTimeline 
   const events = ensureSortedBySeq(rawEvents);
   const telemetryIndices: number[] = [];
   const dagIndices: number[] = [];
+  const commsIndices: number[] = [];
+  const llmCallIndices: number[] = [];
   const discreteIndices: number[] = [];
   const markers: DiscreteEventMarker[] = [];
   const productionSamples: ProductionSample[] = [];
@@ -693,6 +739,10 @@ export function buildReplayTimeline(rawEvents: EventEnvelope[]): ReplayTimeline 
     } else {
       if (ev.kind === "dag_update") {
         dagIndices.push(i);
+      } else if (ev.kind === "comms") {
+        commsIndices.push(i);
+      } else if (ev.kind === "llm_call") {
+        llmCallIndices.push(i);
       }
       discreteIndices.push(i);
       markers.push({
@@ -710,6 +760,8 @@ export function buildReplayTimeline(rawEvents: EventEnvelope[]): ReplayTimeline 
     events,
     telemetryIndices,
     dagIndices,
+    commsIndices,
+    llmCallIndices,
     discreteIndices,
     markers,
     productionSamples,
@@ -826,6 +878,8 @@ export function reconstructStateAtIndex(
       agentTree: [],
       trails: {},
       reservations: [],
+      activeComms: [],
+      eventsUpToCursor: [],
       activityByAgent: {},
       series: [],
       markers: timeline.markers,
@@ -1031,6 +1085,8 @@ export function reconstructStateAtIndex(
       ev.kind !== "map_landmark" &&
       ev.kind !== "reservation" &&
       ev.kind !== "dag_update" &&
+      ev.kind !== "comms" &&
+      ev.kind !== "llm_call" &&
       anomalies.length < 6
     ) {
       anomalies.push({
@@ -1070,17 +1126,29 @@ export function reconstructStateAtIndex(
   }
 
   const agentTree = snapshot ? buildAgentTree(snapshot.agents) : [];
+  const currentTick = snapshot ? Math.max(snapshot.tick, cursorEvent.tick) : cursorEvent.tick;
+  const activeComms = extractActiveComms(
+    timeline,
+    clampedIdx,
+    snapshot,
+    currentTick,
+    cursorEvent.ts_ms,
+  );
+  const eventsUpToCursor =
+    clampedIdx === total - 1 ? timeline.events : timeline.events.slice(0, clampedIdx + 1);
 
   return {
     cursorIndex: clampedIdx,
     currentSeq: cursorEvent.seq,
-    currentTick: snapshot ? Math.max(snapshot.tick, cursorEvent.tick) : cursorEvent.tick,
+    currentTick,
     currentTsMs: cursorEvent.ts_ms,
     snapshot,
     dagSnapshot,
     agentTree,
     trails,
     reservations,
+    activeComms,
+    eventsUpToCursor,
     activityByAgent,
     series,
     markers: timeline.markers,
@@ -1090,6 +1158,279 @@ export function reconstructStateAtIndex(
     directivesByAgent,
     latestThoughtByAgent,
   };
+}
+
+function parsePosition(raw: unknown): Position | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const p = raw as Record<string, unknown>;
+  if (typeof p.x === "number" && typeof p.y === "number") {
+    return { x: p.x, y: p.y };
+  }
+  return null;
+}
+
+export function extractActiveComms(
+  timeline: ReplayTimeline,
+  clampedIdx: number,
+  snapshot: TelemetrySnapshot | null,
+  currentTick: number,
+  currentTsMs: number,
+): CommEventFlash[] {
+  if (timeline.commsIndices.length === 0) {
+    return [];
+  }
+  const lastPos = findLastLe(timeline.commsIndices, clampedIdx);
+  if (lastPos < 0) {
+    return [];
+  }
+
+  const agentMap = new Map<string, AgentSummary>();
+  if (snapshot) {
+    for (const a of snapshot.agents) {
+      agentMap.set(a.id, a);
+    }
+  }
+
+  const flashes: CommEventFlash[] = [];
+  for (let i = lastPos; i >= 0 && flashes.length < 16; i -= 1) {
+    const ev = timeline.events[timeline.commsIndices[i]];
+    const tickDelta = currentTick - ev.tick;
+    const msDelta = currentTsMs - ev.ts_ms;
+    const withinTick = ev.tick > 0 && currentTick >= ev.tick && tickDelta <= COMM_FLASH_WINDOW_TICKS;
+    const withinMs = ev.ts_ms > 0 && currentTsMs >= ev.ts_ms && msDelta <= COMM_FLASH_WINDOW_MS;
+    if (!withinTick && !withinMs) {
+      if (tickDelta > COMM_FLASH_WINDOW_TICKS && msDelta > COMM_FLASH_WINDOW_MS) {
+        break;
+      }
+      continue;
+    }
+
+    const payload = ev.payload ?? {};
+    const fromAgentId =
+      typeof payload.from_agent_id === "string"
+        ? payload.from_agent_id
+        : ev.agent_id || "agent";
+    const toAgentId =
+      typeof payload.to_agent_id === "string" && payload.to_agent_id.length > 0
+        ? payload.to_agent_id
+        : null;
+    const commKind: "direct" | "broadcast" =
+      payload.comm_kind === "direct" || toAgentId !== null ? "direct" : "broadcast";
+    const message = typeof payload.message === "string" ? payload.message : "";
+    const sender = agentMap.get(fromAgentId);
+    const recipient = toAgentId ? agentMap.get(toAgentId) : undefined;
+    const fromPosition = parsePosition(payload.from_position) ?? sender?.position ?? null;
+    const toPosition = parsePosition(payload.to_position) ?? recipient?.position ?? null;
+    const color = sender?.color ?? resolveAgentColor({ id: fromAgentId });
+
+    flashes.push({
+      id: `comm-${ev.seq}`,
+      seq: ev.seq,
+      tick: ev.tick,
+      ts_ms: ev.ts_ms,
+      commKind,
+      fromAgentId,
+      toAgentId,
+      message,
+      fromPosition,
+      toPosition,
+      color,
+    });
+  }
+
+  return flashes.reverse();
+}
+
+export function classifyEventSeverity(event: EventEnvelope): "error" | "warn" | "info" {
+  if (event.kind === "error") {
+    return "error";
+  }
+  if (event.kind === "llm_call") {
+    const status = typeof event.payload.status === "string" ? event.payload.status : "ok";
+    if (status === "error") return "error";
+    if (status === "rate_limited" || status === "fallback") return "warn";
+    return "info";
+  }
+  if (event.kind === "alert") {
+    const sev = typeof event.payload.severity === "string" ? event.payload.severity : "";
+    return sev === "critical" || sev === "error" ? "error" : "warn";
+  }
+  if (event.kind === "world_event") {
+    const sub = typeof event.payload.subtype === "string" ? event.payload.subtype : "";
+    if (sub === "entity_died" || sub === "task_failed") return "error";
+    if (sub === "entity_damaged" || sub === "reflex_retreat") return "warn";
+  }
+  return "info";
+}
+
+export function filterLogEvents(
+  events: EventEnvelope[],
+  options: LogFilterOptions,
+): EventEnvelope[] {
+  const query = options.search.trim().toLowerCase();
+  const targetAgent =
+    options.agentFilter === "all"
+      ? null
+      : options.agentFilter === "selected"
+        ? options.selectedAgentId
+        : options.agentFilter;
+
+  const out: EventEnvelope[] = [];
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i];
+    if (!options.enabledKinds.has(ev.kind)) {
+      continue;
+    }
+    if (targetAgent !== null) {
+      const toId = typeof ev.payload.to_agent_id === "string" ? ev.payload.to_agent_id : null;
+      if (ev.agent_id !== targetAgent && toId !== targetAgent) {
+        continue;
+      }
+    }
+    if (options.severity !== "all" && classifyEventSeverity(ev) !== options.severity) {
+      continue;
+    }
+    if (query.length > 0) {
+      const summary = describeEvent(ev).toLowerCase();
+      const hayAgent = (ev.agent_id || "").toLowerCase();
+      const hayKind = ev.kind.toLowerCase();
+      const matchedLight =
+        summary.includes(query) ||
+        hayAgent.includes(query) ||
+        hayKind.includes(query) ||
+        String(ev.tick).includes(query);
+      if (!matchedLight) {
+        // Avoid expensive per-event JSON.stringify on high-frequency telemetry frames
+        if (ev.kind === "telemetry") {
+          continue;
+        }
+        if (!JSON.stringify(ev.payload).toLowerCase().includes(query)) {
+          continue;
+        }
+      }
+    }
+    out.push(ev);
+  }
+  return out;
+}
+
+function computeLlmSummary(
+  events: EventEnvelope[],
+  indices: number[] | null,
+  endExclusive: number,
+  recentLimit = 20,
+): LlmSummary {
+  let totalCalls = 0;
+  let errorCalls = 0;
+  let rateLimitedCalls = 0;
+  let totalInput = 0;
+  let totalOutput = 0;
+  let totalCached = 0;
+  let totalCost = 0;
+  let latencySum = 0;
+  const byAgent: Record<string, number> = {};
+  const byModel: Record<string, number> = {};
+  const calls: LlmCallRecord[] = [];
+  let latestTs = 0;
+
+  for (let i = 0; i < endExclusive; i += 1) {
+    const ev = indices ? events[indices[i]] : events[i];
+    if (!ev || ev.kind !== "llm_call") continue;
+    const p = ev.payload ?? {};
+    const statusRaw = typeof p.status === "string" ? p.status : "ok";
+    const status: LlmCallRecord["status"] =
+      statusRaw === "error" || statusRaw === "rate_limited" || statusRaw === "fallback"
+        ? statusRaw
+        : "ok";
+    const agentId = typeof p.agent_id === "string" ? p.agent_id : ev.agent_id || "agent";
+    const model = typeof p.model === "string" ? p.model : "unknown";
+    const latencyMs = typeof p.latency_ms === "number" ? p.latency_ms : 0;
+    const inTok = typeof p.input_tokens === "number" ? p.input_tokens : 0;
+    const outTok = typeof p.output_tokens === "number" ? p.output_tokens : 0;
+    const cachedTok = typeof p.cached_tokens === "number" ? p.cached_tokens : 0;
+    const estCost = typeof p.est_cost_usd === "number" ? p.est_cost_usd : 0;
+    const tsMs = typeof p.ts_ms === "number" && p.ts_ms > 0 ? p.ts_ms : ev.ts_ms;
+    if (tsMs > latestTs) latestTs = tsMs;
+
+    totalCalls += 1;
+    if (status === "error") errorCalls += 1;
+    if (status === "rate_limited") rateLimitedCalls += 1;
+    totalInput += inTok;
+    totalOutput += outTok;
+    totalCached += cachedTok;
+    totalCost += estCost;
+    latencySum += latencyMs;
+    byAgent[agentId] = (byAgent[agentId] ?? 0) + 1;
+    byModel[model] = (byModel[model] ?? 0) + 1;
+
+    calls.push({
+      agent_id: agentId,
+      role: typeof p.role === "string" ? p.role : "worker",
+      model,
+      purpose: typeof p.purpose === "string" ? p.purpose : "step",
+      latency_ms: latencyMs,
+      input_tokens: inTok,
+      output_tokens: outTok,
+      cached_tokens: cachedTok,
+      est_cost_usd: estCost,
+      status,
+      digest_summary: typeof p.digest_summary === "string" ? p.digest_summary : null,
+      decision: typeof p.decision === "string" ? p.decision : null,
+      rationale: typeof p.rationale === "string" ? p.rationale : null,
+      error_code: typeof p.error_code === "string" ? p.error_code : null,
+      ts_ms: tsMs,
+    });
+  }
+
+  const cutoff = latestTs - 60_000;
+  const callsLastMin = calls.filter((c) => c.ts_ms >= cutoff).length;
+  const recent = calls.slice(-Math.max(1, recentLimit)).reverse();
+
+  return {
+    total_calls: totalCalls,
+    error_calls: errorCalls,
+    rate_limited_calls: rateLimitedCalls,
+    total_input_tokens: totalInput,
+    total_output_tokens: totalOutput,
+    total_cached_tokens: totalCached,
+    total_est_cost_usd: Math.round(totalCost * 1_000_000) / 1_000_000,
+    avg_latency_ms: totalCalls > 0 ? Math.round((latencySum / totalCalls) * 100) / 100 : 0,
+    calls_last_minute: callsLastMin,
+    by_agent: byAgent,
+    by_model: byModel,
+    recent_calls: recent,
+  };
+}
+
+export function aggregateLlmSummary(
+  events: EventEnvelope[],
+  recentLimit = 20,
+): LlmSummary {
+  return computeLlmSummary(events, null, events.length, recentLimit);
+}
+
+export function aggregateLlmSummaryAtIndex(
+  timeline: ReplayTimeline,
+  cursorIndex: number,
+  recentLimit = 20,
+): LlmSummary {
+  if (
+    timeline.llmCallIndices.length === 0 ||
+    timeline.events.length === 0 ||
+    cursorIndex < 0
+  ) {
+    return computeLlmSummary(timeline.events, timeline.llmCallIndices, 0, recentLimit);
+  }
+  const clampedIdx = Math.min(timeline.events.length - 1, cursorIndex);
+  const lastLlmPos = findLastLe(timeline.llmCallIndices, clampedIdx);
+  return computeLlmSummary(
+    timeline.events,
+    timeline.llmCallIndices,
+    lastLlmPos + 1,
+    recentLimit,
+  );
 }
 
 export function reconstructStateAtSeq(

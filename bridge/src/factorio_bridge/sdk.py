@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any, Literal
 from urllib.parse import quote, urlparse, urlunparse
@@ -22,6 +23,7 @@ from factorio_bridge.dag import DagSnapshot
 from factorio_bridge.models import Position, ReservationArea
 
 DEFAULT_BROKER_URL = "http://127.0.0.1:8000"
+SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 BROKER_UNREACHABLE_HINT = (
     "Start the stack with python scripts/dev.py up and ensure the FastAPI broker is running."
 )
@@ -164,6 +166,19 @@ def _quote_segment(value: str, *, name: str = "path segment") -> str:
             hint=f"Provide a valid {name}.",
         )
     return quote(value, safe="")
+
+
+def _validate_identifier(value: str, *, name: str = "agent_id") -> str:
+    """Validate an identifier against SAFE_IDENTIFIER_RE (`^[A-Za-z0-9_-]{1,64}$`)."""
+    if not isinstance(value, str) or not SAFE_IDENTIFIER_RE.fullmatch(value):
+        raise FactorioApiError(
+            status_code=400,
+            code="INVALID_PARAMS",
+            message=f"Invalid {name}: must match ^[A-Za-z0-9_-]{{1,64}}$.",
+            details={"field": name, "value": str(value)[:80]},
+            hint=f"Use 1-64 ASCII letters, digits, underscores, or hyphens for {name}.",
+        )
+    return value
 
 
 def _strip_none(mapping: dict[str, Any]) -> dict[str, Any]:
@@ -685,6 +700,20 @@ class AgentHandle:
     ) -> dict[str, Any]:
         return await self.client.say(self.agent_id, message, thought=thought)
 
+    async def message_agent(
+        self,
+        to_agent_id: str,
+        message: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.message_agent(
+            self.agent_id,
+            to_agent_id,
+            message,
+            thought=thought,
+        )
+
     async def add_chart_tag(
         self,
         x: float,
@@ -1190,7 +1219,7 @@ class FactorioAgentClient:
         except (OSError, WebSocketException) as exc:
             raise _broker_unreachable_error(ws_url, exc) from exc
 
-    # --- Typed wrappers for all 24 ACTION_REGISTRY actions ---
+    # --- Typed wrappers for all 25 ACTION_REGISTRY actions ---
 
     async def move_to(
         self,
@@ -1644,6 +1673,27 @@ class FactorioAgentClient:
     ) -> dict[str, Any]:
         params = _strip_none({"message": message, "thought": thought})
         return await self.call_action(agent_id, "say", params)
+
+    async def message_agent(
+        self,
+        agent_id: str,
+        to_agent_id: str,
+        message: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        valid_from = _validate_identifier(agent_id, name="agent_id")
+        valid_to = _validate_identifier(to_agent_id, name="to_agent_id")
+        _quote_segment(valid_from, name="agent_id")
+        _quote_segment(valid_to, name="to_agent_id")
+        params = _strip_none(
+            {
+                "to_agent_id": valid_to,
+                "message": message,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(valid_from, "message_agent", params)
 
     async def add_chart_tag(
         self,
@@ -2111,6 +2161,20 @@ class SyncAgentHandle:
     ) -> dict[str, Any]:
         return self.client.say(self.agent_id, message, thought=thought)
 
+    def message_agent(
+        self,
+        to_agent_id: str,
+        message: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.message_agent(
+            self.agent_id,
+            to_agent_id,
+            message,
+            thought=thought,
+        )
+
     def add_chart_tag(
         self,
         x: float,
@@ -2558,7 +2622,7 @@ class SyncFactorioAgentClient:
             timeout_s=override_timeout,
         )
 
-    # --- Typed wrappers for all 24 ACTION_REGISTRY actions ---
+    # --- Typed wrappers for all 25 ACTION_REGISTRY actions ---
 
     def move_to(
         self,
@@ -3013,6 +3077,27 @@ class SyncFactorioAgentClient:
         params = _strip_none({"message": message, "thought": thought})
         return self.call_action(agent_id, "say", params)
 
+    def message_agent(
+        self,
+        agent_id: str,
+        to_agent_id: str,
+        message: str,
+        *,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        valid_from = _validate_identifier(agent_id, name="agent_id")
+        valid_to = _validate_identifier(to_agent_id, name="to_agent_id")
+        _quote_segment(valid_from, name="agent_id")
+        _quote_segment(valid_to, name="to_agent_id")
+        params = _strip_none(
+            {
+                "to_agent_id": valid_to,
+                "message": message,
+                "thought": thought,
+            }
+        )
+        return self.call_action(valid_from, "message_agent", params)
+
     def add_chart_tag(
         self,
         agent_id: str,
@@ -3025,3 +3110,7 @@ class SyncFactorioAgentClient:
     ) -> dict[str, Any]:
         params = _strip_none({"x": x, "y": y, "text": text, "icon": icon, "thought": thought})
         return self.call_action(agent_id, "add_chart_tag", params)
+
+
+AsyncFactorioClient = FactorioAgentClient
+FactorioClient = SyncFactorioAgentClient
