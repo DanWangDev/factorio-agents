@@ -1166,7 +1166,26 @@ function M.scan_buildable_area(agent, params)
             is_blocker = true
           elseif etype == "resource" and avoid_resources then
             is_blocker = true
-          elseif etype ~= "character" and etype ~= "particle" and etype ~= "smoke" and etype ~= "corpse" and etype ~= "item-entity" and etype ~= "simple-entity" then
+          elseif etype == "simple-entity" then
+            local ok_proto, proto = pcall(function() return ent.prototype end)
+            local box = nil
+            if ok_proto and proto ~= nil then
+              local ok_cb, cb = pcall(function() return proto.collision_box end)
+              if ok_cb and type(cb) == "table" then
+                box = cb
+              end
+            else
+              local ok_bb, raw_bb = pcall(function() return ent.bounding_box end)
+              if ok_bb and type(raw_bb) == "table" then
+                box = raw_bb
+              end
+            end
+            if box and box.left_top and box.right_bottom
+              and (box.right_bottom.x > box.left_top.x)
+              and (box.right_bottom.y > box.left_top.y) then
+              is_blocker = true
+            end
+          elseif etype ~= "character" and etype ~= "particle" and etype ~= "smoke" and etype ~= "corpse" and etype ~= "item-entity" then
             local fname = ent.force and ent.force.name or "neutral"
             if fname == "player" or fname == "enemy" then
               is_blocker = true

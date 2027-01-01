@@ -19,6 +19,7 @@ from factorio_bridge.broker import (
     BrokerError,
     FactorioBroker,
     RunLogger,
+    _default_compose_runner,
     build_world_wipe_compose_args,
     redact_secrets,
     resolve_gemini_api_key,
@@ -188,6 +189,10 @@ def test_lifecycle_request_validation_and_mcp_exclusion() -> None:
     with pytest.raises(ValidationError):
         SwarmLaunchRequest(preset="invalid_preset")  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
+        SwarmLaunchRequest(preset="green_science")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        ResetAndRunMacroRequest(preset="green_science")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
         SwarmLaunchRequest(mode="turbo")  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         SwarmLaunchRequest(model="gemini; rm -rf /")
@@ -196,9 +201,41 @@ def test_lifecycle_request_validation_and_mcp_exclusion() -> None:
     with pytest.raises(ValidationError):
         SwarmLaunchRequest(budget_cap_usd=math.nan)
 
-    req_ok = ResetAndRunMacroRequest(seed=1337, preset="green_science", mode="gemini", duration_s=540.0)
+    # SSRF prevention: reject non-loopback, non-http, credentials, query/fragment, and bad ports
+    for bad_url in (
+        "http://169.254.169.254:80",
+        "https://evil.example",
+        "https://127.0.0.1:8000",
+        "http://user:pass@127.0.0.1:8000",
+        "http://127.0.0.1:8000?token=leak",
+        "http://127.0.0.1:8000#frag",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:70000",
+        "http://127.0.0.1:8000/api",
+    ):
+        with pytest.raises(ValidationError):
+            SwarmLaunchRequest(broker_url=bad_url)
+        with pytest.raises(ValidationError):
+            ResetAndRunMacroRequest(broker_url=bad_url)
+
+    for good_url in (
+        "http://127.0.0.1:8000",
+        "http://localhost:8123",
+        "http://[::1]:8000",
+    ):
+        assert SwarmLaunchRequest(broker_url=good_url).broker_url == good_url
+        assert ResetAndRunMacroRequest(broker_url=good_url).broker_url == good_url
+
+    # Goal control character / NUL rejection
+    for bad_goal in ("build\x00red", "build\nred", "build\x1bred"):
+        with pytest.raises(ValidationError):
+            SwarmLaunchRequest(goal=bad_goal)
+        with pytest.raises(ValidationError):
+            ResetAndRunMacroRequest(goal=bad_goal)
+
+    req_ok = ResetAndRunMacroRequest(seed=1337, preset="automation", mode="gemini", duration_s=540.0)
     assert req_ok.seed == 1337
-    assert req_ok.preset == "green_science"
+    assert req_ok.preset == "automation"
 
     # Wipe compose argv passes override via -e env var and constant sh -c string (zero shell interpolation)
     wipe_args = build_world_wipe_compose_args(seed=998877, peaceful_mode=True)
@@ -268,12 +305,17 @@ async def test_rcon_maintenance_mode_pauses_poller_and_recovers_on_docker_failur
     assert broker._missed_polls == 0
     assert broker.get_health().map_seed == 424242
 
-    # Failing compose during reset_factorio_world must ALWAYS release _maintenance_mode & _lifecycle_busy
+    # Failing compose during reset_factorio_world must ALWAYS release _maintenance_mode & _lifecycle_busy,
+    # clear stale _map_seed, and replace WORLD_RESET_IN_PROGRESS with WORLD_RESET_FAILED in /api/health
     with pytest.raises(BrokerError) as fail_exc:
         await broker.reset_factorio_world(WorldResetRequest(seed=777, timeout_s=15.0))
     assert fail_exc.value.error.code == "WORLD_RESET_FAILED"
     assert broker._maintenance_mode is False
     assert broker._lifecycle_busy is False
+    post_fail_health = broker.get_health()
+    assert post_fail_health.map_seed is None
+    assert post_fail_health.rcon_error is not None
+    assert post_fail_health.rcon_error.code == "WORLD_RESET_FAILED"
     assert [c[0] for c in compose_calls] == ["stop", "run", "up"]
 
     await broker.stop()
@@ -316,12 +358,12 @@ async def test_swarm_launch_stop_conflict_and_windows_gemini_key_redaction(tmp_p
     )
     await broker.start(start_poller=False)
 
-    # Launch swarm
+    # Launch swarm with leading-dash goal to verify safe `--goal=...` argv encoding
     status = await broker.launch_swarm(
         SwarmLaunchRequest(
             mode="gemini",
-            preset="green_science",
-            goal="Automate Red and Green Science",
+            preset="automation",
+            goal="-build red",
             duration_s=540.0,
             budget_cap_usd=3.5,
             max_rpm=20,
@@ -334,8 +376,10 @@ async def test_swarm_launch_stop_conflict_and_windows_gemini_key_redaction(tmp_p
     assert status.gemini_key_available is True
     assert len(spawned_calls) == 1
     argv, child_env, _ = spawned_calls[0]
-    assert "--preset" in argv and "green_science" in argv
+    assert "--preset" in argv and "automation" in argv
     assert "--duration" in argv and "540.0" in argv
+    assert "--goal=-build red" in argv
+    assert "--goal" not in argv
     assert child_env["GEMINI_API_KEY"] == secret_key
 
     # Concurrent launch must return 409 SWARM_ALREADY_RUNNING
@@ -479,3 +523,77 @@ def test_http_unknown_macro_returns_404(tmp_path: pathlib.Path) -> None:
         resp = client.get("/api/macros/macro-does-not-exist")
         assert resp.status_code == 404
         assert resp.json()["error"]["code"] == "MACRO_NOT_FOUND"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_default_compose_runner_kills_on_timeout(tmp_path: pathlib.Path) -> None:
+    class _HangingProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.killed = False
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            if not self.killed:
+                await asyncio.sleep(5.0)
+            return (b"", b"")
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+    hanging = _HangingProc()
+
+    async def _fake_exec(*_args: Any, **_kwargs: Any) -> Any:
+        return hanging
+
+    with patch("asyncio.create_subprocess_exec", side_effect=_fake_exec):
+        rc, _out, err = await _default_compose_runner(["ps"], tmp_path, timeout_s=0.05)
+
+    assert rc == 124
+    assert hanging.killed is True
+    assert "timed out" in err
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_gemini_swarm_poll_control_plane_handles_stop_swarm() -> None:
+    import importlib.util
+    import sys
+
+    swarm_path = pathlib.Path(__file__).resolve().parents[2] / "examples" / "gemini_swarm.py"
+    mod_name = "gemini_swarm_pr11_test"
+    spec = importlib.util.spec_from_file_location(mod_name, swarm_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(mod_name, None)
+
+    runner = mod.GeminiSwarmRunner(mode="heuristic", preset="smelting", duration=30.0)
+    acks: list[tuple[str, str, str | None]] = []
+
+    class _FakeSwarmClient:
+        async def get_swarm_control(self) -> dict[str, Any]:
+            return {"goal": runner.goal, "goal_version": 1, "policy_mode": "heuristic", "llm_frozen": False}
+
+        async def list_swarm_commands(self, status: str = "pending") -> list[dict[str, Any]]:
+            del status
+            return [{"command_id": "cmd-stop-1", "command": "stop_swarm", "note": "Operator stop"}]
+
+        async def ack_swarm_command(
+            self,
+            command_id: str,
+            *,
+            status: str = "acknowledged",
+            note: str | None = None,
+        ) -> dict[str, Any]:
+            acks.append((command_id, status, note))
+            return {"ok": True}
+
+    assert runner._stop_event.is_set() is False
+    await runner._poll_control_plane(_FakeSwarmClient())
+    assert runner._stop_event.is_set() is True
+    assert acks == [("cmd-stop-1", "acknowledged", "Stopping swarm gracefully")]

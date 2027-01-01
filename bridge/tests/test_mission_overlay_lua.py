@@ -266,6 +266,17 @@ def _create_pr11_lupa_harness() -> Any:
           position = {{ x = -2.5, y = -2.5 }},
           bounding_box = {{ left_top = {{ x = -3, y = -3 }}, right_bottom = {{ x = -2, y = -2 }} }},
         }}
+        _G._entities[#_G._entities + 1] = {{
+          valid = true,
+          name = "big-rock",
+          type = "simple-entity",
+          force = {{ name = "neutral" }},
+          position = {{ x = 6.5, y = -6.5 }},
+          prototype = {{
+            collision_box = {{ left_top = {{ x = -1.0, y = -1.0 }}, right_bottom = {{ x = 1.0, y = 1.0 }} }},
+          }},
+          bounding_box = {{ left_top = {{ x = 5.5, y = -7.5 }}, right_bottom = {{ x = 7.5, y = -5.5 }} }},
+        }}
 
         local function is_water(tx, ty)
           return _G._water_tiles[tostring(tx) .. ":" .. tostring(ty)] ~= nil
@@ -504,6 +515,7 @@ def test_lua_mission_overlay_gui_toggle_chip_and_batch_rejection() -> None:
     assert "Automate Red and Green Science" in card["agent_bridge_mission_goal"].caption
     assert "DEGRADED" in card["agent_bridge_blocker_banner"].caption
     assert "stone-furnace destroyed" in card["agent_bridge_blocker_banner"].caption
+    assert card["agent_bridge_mission_nodes"]["agent_bridge_mission_node_1"].style.maximal_width == 288
 
     # check_overlays reports mission overlay metadata
     ov = _call_rpc(lua, "check_overlays")["data"]
@@ -543,6 +555,7 @@ def test_lua_script_craft_unlocks_craft_item_research_trigger_respecting_prereqs
         lua.globals().game.tick = t
         on_tick(lua.table_from({"tick": t}))
     assert lua.globals()._is_red_science_researched() is True
+    assert lua.eval('storage.script_craft_triggers["player"]["automation-science-pack"]') is None
 
 
 @pytest.mark.unit
@@ -590,6 +603,8 @@ def test_lua_scan_buildable_area_perimeter_tiles_water_inland_and_map_seed() -> 
         assert rb["x"] <= -11 or lt["x"] >= -10
         # Cannot cover cliff at (-2.5, -2.5)
         assert rb["x"] <= -3 or lt["x"] >= -2 or rb["y"] <= -3 or lt["y"] >= -2
+        # Cannot cover neutral boulder (big-rock) spanning [5..8, -8..-5]
+        assert rb["x"] <= 5 or lt["x"] >= 8 or rb["y"] <= -8 or lt["y"] >= -5
         # Cannot overlap iron-ore [10..15, 10..15]
         assert rb["x"] <= 10 or lt["x"] >= 15 or rb["y"] <= 10 or lt["y"] >= 15
         assert isinstance(parcel["tree_count"], int)

@@ -5,7 +5,7 @@ Computes 5 guaranteed pairwise-disjoint districts with >= 2-tile clearance margi
 2. `iron`    (off-ore iron smelting row: drills on patch edge, furnaces strictly off ore)
 3. `copper`  (off-ore copper smelting row: drills on patch edge, furnaces strictly off ore)
 4. `power`   (coastal steam power strip preferring perpendicular inland orientation)
-5. `science` (16x14 science & assembly district + planned power pole trunk with hops <= 6.8)
+5. `science` (18x14 science & assembly district + planned power pole trunk with hops <= 6.8)
 """
 
 from __future__ import annotations
@@ -155,7 +155,7 @@ class PowerPlan(BaseModel):
 
 
 class SciencePlan(BaseModel):
-    """16x14 science & assembly district with verified electric pole coverage."""
+    """18x14 science & assembly district with verified electric pole coverage."""
 
     area: ParcelArea
     center: Position
@@ -318,8 +318,8 @@ class BaseLayoutPlanner:
             y=round(pump_pos.y + iy * 10.0 + py_v * 2.0, 2),
         )
         primary_pole = Position(
-            x=round(pump_pos.x + ix * 4.0, 2),
-            y=round(pump_pos.y + iy * 4.0, 2),
+            x=round(pump_pos.x + ix * 8.0, 2),
+            y=round(pump_pos.y + iy * 8.0, 2),
         )
 
         # Compute exact bounding box enclosing pump, pipe, pole, boiler (2x3), and 2x engines (5x3).
@@ -630,32 +630,35 @@ class BaseLayoutPlanner:
             y=round((depot_center.y + power_center.y) / 2.0, 2),
         )
         area = self._find_disjoint_box(
-            width=16.0,
+            width=18.0,
             height=14.0,
             target=midpoint,
             parcels=parcels,
             existing_areas=existing_areas,
             all_ores=all_ores,
         )
-        lx = area.left_top.x
-        ly = area.left_top.y
+        lx = float(math.ceil(area.left_top.x))
+        ly = float(math.ceil(area.left_top.y))
 
-        # 4 Lab slots (3x3) on row y = ly + 2.5
-        lab_xs = (lx + 2.5, lx + 6.0, lx + 9.5, lx + 13.0)
-        labs = [Position(x=round(x, 2), y=round(ly + 2.5, 2)) for x in lab_xs]
+        # 4 Lab slots (3x3) on uniform 4.0-tile pitch with exact .5 tile centers (y = ly + 1.5)
+        lab_xs = (lx + 2.5, lx + 6.5, lx + 10.5, lx + 14.5)
+        labs = [Position(x=round(x, 2), y=round(ly + 1.5, 2)) for x in lab_xs]
 
-        # 8 Assembler slots (3x3) across 2 rows (y = ly + 7.5 and y = ly + 11.5)
+        # 8 Assembler slots (3x3) on exact .5 tile centers across 2 rows (y = ly + 6.5 and y = ly + 10.5)
         assemblers = [
-            Position(x=round(x, 2), y=round(ly + 7.5, 2)) for x in lab_xs
+            Position(x=round(x, 2), y=round(ly + 6.5, 2)) for x in lab_xs
         ] + [
-            Position(x=round(x, 2), y=round(ly + 11.5, 2)) for x in lab_xs
+            Position(x=round(x, 2), y=round(ly + 10.5, 2)) for x in lab_xs
         ]
 
-        # 4 Local small-electric-poles (wire hops <= 6.5 <= 6.8; supply reach covers every lab & assembler)
-        pole_a1 = Position(x=round(lx + 4.5, 2), y=round(ly + 5.0, 2))
-        pole_a2 = Position(x=round(lx + 11.0, 2), y=round(ly + 5.0, 2))
-        pole_b1 = Position(x=round(lx + 4.5, 2), y=round(ly + 9.5, 2))
-        pole_b2 = Position(x=round(lx + 11.0, 2), y=round(ly + 9.5, 2))
+        # 6 Local small-electric-poles (3 columns x 2 rows) on exact .5 centers;
+        # all adjacent hops = 4.0 <= 6.8 and 5x5 supply strictly covers every lab & assembler.
+        pole_a1 = Position(x=round(lx + 4.5, 2), y=round(ly + 4.5, 2))
+        pole_a2 = Position(x=round(lx + 8.5, 2), y=round(ly + 4.5, 2))
+        pole_a3 = Position(x=round(lx + 12.5, 2), y=round(ly + 4.5, 2))
+        pole_b1 = Position(x=round(lx + 4.5, 2), y=round(ly + 8.5, 2))
+        pole_b2 = Position(x=round(lx + 8.5, 2), y=round(ly + 8.5, 2))
+        pole_b3 = Position(x=round(lx + 12.5, 2), y=round(ly + 8.5, 2))
 
         return SciencePlan(
             area=area,
@@ -663,7 +666,7 @@ class BaseLayoutPlanner:
             lab_positions=labs,
             assembler_positions=assemblers,
             science_pole_pos=pole_a1,
-            local_poles=[pole_a1, pole_a2, pole_b1, pole_b2],
+            local_poles=[pole_a1, pole_a2, pole_a3, pole_b1, pole_b2, pole_b3],
         )
 
     def plan(
@@ -752,7 +755,7 @@ class BaseLayoutPlanner:
         )
         placed_areas.append(depot_plan.area)
 
-        # 5. Science & Assembly (16x14 near midpoint of depot and power, off-ore & disjoint)
+        # 5. Science & Assembly (18x14 near midpoint of depot and power, off-ore & disjoint)
         science_plan = self._plan_science(
             depot_plan.center,
             power_plan.center,

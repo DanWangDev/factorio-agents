@@ -21,7 +21,7 @@ if [ -f "$OVERRIDE_FILE" ]; then
     EFFECTIVE_SEED="$(sed -n 's/.*"seed"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$OVERRIDE_FILE" | head -n 1)"
   fi
   if [ -z "$EFFECTIVE_PEACEFUL" ]; then
-    EFFECTIVE_PEACEFUL="$(sed -n 's/.*"peaceful_mode"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p' "$OVERRIDE_FILE" | head -n 1)"
+    EFFECTIVE_PEACEFUL="$(sed -En 's/.*"peaceful_mode"[[:space:]]*:[[:space:]]*(true|false).*/\1/p' "$OVERRIDE_FILE" | head -n 1)"
   fi
 fi
 
@@ -38,7 +38,7 @@ fi
 if [ -n "$EFFECTIVE_PEACEFUL" ]; then
   case "$EFFECTIVE_PEACEFUL" in
     true|false)
-      sed "s/\"peaceful_mode\"[[:space:]]*:[[:space:]]*\(true\|false\)/\"peaceful_mode\": $EFFECTIVE_PEACEFUL/" /factorio/config/map-gen-settings.json > /factorio/config/map-gen-settings.json.tmp
+      sed -E "s/\"peaceful_mode\"[[:space:]]*:[[:space:]]*(true|false)/\"peaceful_mode\": $EFFECTIVE_PEACEFUL/" /factorio/config/map-gen-settings.json > /factorio/config/map-gen-settings.json.tmp
       mv /factorio/config/map-gen-settings.json.tmp /factorio/config/map-gen-settings.json
       ;;
     *)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import pathlib
 import struct
 import threading
@@ -454,6 +455,15 @@ def test_action_registry_covers_all_26_actions_and_bounds() -> None:
         validate_action_params("inspect_entity", {})
     with pytest.raises(ValidationError):
         validate_action_params("move_to", {"x": 1, "y": 2, "unknown_flag": True})
+
+    # scan_buildable_area accepts optional x/y and rejects non-finite coordinates
+    _, sba_xy = validate_action_params("scan_buildable_area", {"x": 12.5, "y": -4.0, "width": 6, "height": 6})
+    assert getattr(sba_xy, "x") == 12.5
+    assert getattr(sba_xy, "y") == -4.0
+    with pytest.raises(ValidationError):
+        validate_action_params("scan_buildable_area", {"x": math.nan, "y": 0.0})
+    with pytest.raises(ValidationError):
+        validate_action_params("scan_buildable_area", {"x": 0.0, "y": math.inf})
 
 
 @pytest.mark.unit

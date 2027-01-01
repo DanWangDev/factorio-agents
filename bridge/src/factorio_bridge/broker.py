@@ -194,9 +194,14 @@ ComposeRunnerFn = Callable[[Sequence[str], pathlib.Path], Awaitable[tuple[int, s
 SwarmSpawnerFn = Callable[[Sequence[str], dict[str, str], pathlib.Path], Awaitable[Any]]
 
 
+DEFAULT_COMPOSE_TIMEOUT_S = 120.0
+
+
 async def _default_compose_runner(
     args: Sequence[str],
     cwd: pathlib.Path,
+    *,
+    timeout_s: float = DEFAULT_COMPOSE_TIMEOUT_S,
 ) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         "docker",
@@ -206,7 +211,14 @@ async def _default_compose_runner(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    out_b, err_b = await proc.communicate()
+    try:
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+        with contextlib.suppress(TimeoutError, Exception):
+            await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        return (124, "", f"docker compose timed out after {timeout_s:.1f}s")
     return (
         int(proc.returncode or 0),
         out_b.decode("utf-8", errors="replace"),
@@ -2594,6 +2606,8 @@ class FactorioBroker:
         """Close RCON and pause telemetry polling without incrementing missed_polls."""
         self._maintenance_mode = True
         self._maintenance_reason = reason
+        if reason == "world_reset":
+            self._map_seed = None
         self._rcon_ok = False
         self._rcon_error = ErrorDetail(
             code="WORLD_RESET_IN_PROGRESS",
@@ -2705,9 +2719,18 @@ class FactorioBroker:
             wipe_args = build_world_wipe_compose_args(seed=seed, peaceful_mode=peaceful_mode)
             await self._run_compose_checked(wipe_args)
             await self._run_compose_checked(["up", "-d", "factorio"])
-        except BaseException:
+        except BaseException as exc:
             self._maintenance_mode = False
             self._maintenance_reason = ""
+            if isinstance(exc, BrokerError):
+                self._rcon_error = exc.error
+            else:
+                self._rcon_error = ErrorDetail(
+                    code="WORLD_RESET_FAILED",
+                    message=self._redact(f"World reset aborted: {exc}")[:400],
+                    details={"reason": "world_reset"},
+                    hint="Verify Docker Desktop is running and retry world reset.",
+                )
             raise
         reconnect = await self.exit_maintenance_and_reconnect(timeout_s=timeout_s)
         if self._map_seed is None and seed is not None:
@@ -2870,7 +2893,7 @@ class FactorioBroker:
             str(req.duration_s),
         ]
         if req.goal:
-            argv.extend(["--goal", req.goal])
+            argv.append(f"--goal={req.goal}")
         if req.inject_fault:
             argv.append("--inject-fault")
         if req.skip_cleanup:

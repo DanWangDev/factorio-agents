@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from typing import Annotated, Any, Literal, TypeVar
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
@@ -567,8 +568,47 @@ SwarmPreset = Literal[
     "steam_power",
     "red_science",
     "automation",
-    "green_science",
 ]
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _validate_loopback_broker_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not value or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError("broker_url must not contain whitespace or control characters.")
+    if "?" in value or "#" in value:
+        raise ValueError("broker_url must not contain query parameters or fragments.")
+    parts = urlsplit(value)
+    if parts.scheme != "http":
+        raise ValueError("broker_url must use the http:// scheme.")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError("broker_url must not contain credentials.")
+    if parts.query or parts.fragment:
+        raise ValueError("broker_url must not contain query parameters or fragments.")
+    if parts.path not in ("", "/"):
+        raise ValueError("broker_url must not include a non-root path.")
+    if parts.hostname not in _LOOPBACK_HOSTS:
+        raise ValueError("broker_url host must be a loopback host (127.0.0.1, localhost, or ::1).")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("broker_url port must be an integer between 1 and 65535.") from exc
+    if port is None:
+        if parts.netloc.endswith(":"):
+            raise ValueError("broker_url port must be an integer between 1 and 65535.")
+    elif not (1 <= port <= 65535):
+        raise ValueError("broker_url port must be between 1 and 65535.")
+    return value
+
+
+def _validate_goal_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError("goal must not contain NUL or ASCII control characters.")
+    return value
 SwarmMode = Literal["auto", "gemini", "heuristic"]
 SwarmRunnerStateKind = Literal[
     "idle",
@@ -623,6 +663,16 @@ class SwarmLaunchRequest(BaseModel):
     budget_cap_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     max_rpm: int | None = Field(default=None, ge=1, le=1000)
     broker_url: str | None = Field(default=None, max_length=256)
+
+    @field_validator("broker_url")
+    @classmethod
+    def _check_broker_url(cls, value: str | None) -> str | None:
+        return _validate_loopback_broker_url(value)
+
+    @field_validator("goal")
+    @classmethod
+    def _check_goal(cls, value: str | None) -> str | None:
+        return _validate_goal_text(value)
 
 
 class SwarmStopRequest(BaseModel):
@@ -694,3 +744,13 @@ class ResetAndRunMacroRequest(BaseModel):
     llm_frozen: bool = False
     auto_expand_phases: bool = True
     broker_url: str | None = Field(default=None, max_length=256)
+
+    @field_validator("broker_url")
+    @classmethod
+    def _check_broker_url(cls, value: str | None) -> str | None:
+        return _validate_loopback_broker_url(value)
+
+    @field_validator("goal")
+    @classmethod
+    def _check_goal(cls, value: str | None) -> str | None:
+        return _validate_goal_text(value)

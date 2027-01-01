@@ -1048,6 +1048,7 @@ local function render_mission_card(frame)
         caption = line,
       })
       n_lbl.style.font_color = STATUS_COLORS[n.status] or MUTED_COLOR
+      n_lbl.style.maximal_width = 288
     end
   end
 end

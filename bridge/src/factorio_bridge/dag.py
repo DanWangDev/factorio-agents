@@ -90,7 +90,6 @@ class InvariantRule(BaseModel):
     item: str | None = None
     min_value: float = 0.0
     agent_id: str | None = None
-    entity_names: list[str] | None = None
     zone: str | None = None
     anchor_key: str | None = None
     source_key: str | None = None
@@ -741,6 +740,7 @@ class MilestoneDagReconciler:
         active_alerts: Sequence[Mapping[str, Any]],
         electric_network_connectivity: Mapping[str, int | None] | None,
         zone_hostiles: Mapping[str, int] | None,
+        owned_entity_counts: Mapping[str, int] | None = None,
     ) -> tuple[bool, bool, str]:
         """Return (is_healthy, is_fast_alert_trigger, summary_or_reason)."""
         matching_alerts = [
@@ -763,6 +763,7 @@ class MilestoneDagReconciler:
                     active_alerts=active_alerts,
                     electric_network_connectivity=electric_network_connectivity,
                     zone_hostiles=zone_hostiles,
+                    owned_entity_counts=owned_entity_counts,
                 )
                 if not healthy:
                     return False, fast, msg
@@ -815,6 +816,21 @@ class MilestoneDagReconciler:
             return True, False, conn_msg
 
         if inv.kind == "owned_entities":
+            if inv.entity_names:
+                wanted = set(inv.entity_names)
+                if owned_entity_counts is not None:
+                    actual = sum(int(owned_entity_counts.get(name, 0)) for name in wanted)
+                else:
+                    actual = sum(
+                        1
+                        for lm in telemetry.landmarks
+                        if lm.kind == "entity_placed"
+                        and lm.name in wanted
+                        and (not inv.agent_id or lm.agent_id == inv.agent_id)
+                    )
+                ok = actual >= inv.min_value
+                names_lbl = ",".join(inv.entity_names)
+                return ok, False, f"owned_entities({names_lbl})={actual}/{int(inv.min_value)}"
             if inv.agent_id:
                 agent = next((a for a in telemetry.agents if a.id == inv.agent_id), None)
                 actual = agent.owned_entities if agent is not None else 0
@@ -891,6 +907,7 @@ class MilestoneDagReconciler:
                     active_alerts=filtered_alerts,
                     electric_network_connectivity=electric_network_connectivity,
                     zone_hostiles=zone_hostiles,
+                    owned_entity_counts=owned_entity_counts,
                 )
             node.invariant_summary = inv_summary
 

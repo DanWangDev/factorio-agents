@@ -253,6 +253,8 @@ class ScanBuildableAreaParams(ActionParams):
     avoid_resources: bool = Field(default=True, description="Exclude rectangles overlapping resource tiles.")
     max_results: int = Field(default=6, ge=1, le=12, description="Max sorted buildable parcels to return (<= 12).")
     origin: Position | None = Field(default=None, description="Optional scan center {x, y} (defaults to agent position).")
+    x: float | None = Field(default=None, allow_inf_nan=False, description="Optional scan center X (defaults to agent position).")
+    y: float | None = Field(default=None, allow_inf_nan=False, description="Optional scan center Y (defaults to agent position).")
 
 
 class InspectEntityParams(TargetEntityParams):

@@ -618,6 +618,7 @@ local function advance_script_craft_triggers(char, produced)
               pcall(function()
                 tech.researched = true
               end)
+              force_progress[tname] = nil
             end
           end
         end

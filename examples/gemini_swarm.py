@@ -2394,6 +2394,9 @@ class GeminiSwarmRunner:
                     if hasattr(client, "save_checkpoint"):
                         await client.save_checkpoint(safe_name)
                     ack_note = f"Saved checkpoint {safe_name}"
+                elif ctype == "stop_swarm":
+                    self._stop_event.set()
+                    ack_note = "Stopping swarm gracefully"
                 else:
                     ack_status = "failed"
                     ack_note = f"Missing target or unsupported command {ctype}"
@@ -3895,6 +3898,8 @@ class GeminiSwarmRunner:
                             logger.warning("WS listener exited with error: %r", ws_exc)
 
                     await self._poll_control_plane(client)
+                    if self._stop_event.is_set():
+                        break
                     await self._refresh_electric_connectivity(client)
                     tel = await self._reconcile_and_escalate(client, fresh=False)
 

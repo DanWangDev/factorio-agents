@@ -18,6 +18,7 @@ from factorio_bridge.actions import (
 from factorio_bridge.dag import (
     DagSnapshot,
     DoneRule,
+    InvariantRule,
     MilestoneDagReconciler,
     MilestoneNode,
     RuntimeBlocker,
@@ -144,20 +145,61 @@ def test_base_layout_planner_invariants_across_10_maps(case_name: str, cfg: dict
     ports = _boiler_water_ports(plan.power.boiler_pos.x, plan.power.boiler_pos.y, plan.power.boiler_dir)
     assert pipe_tile in ports, f"Pipe {pipe_tile} did not align with Factorio 2.1 boiler water ports {ports}"
 
+    # 3b. primary_pole lies inside power.area AND its 5x5 supply box strictly overlaps BOTH steam engines
+    pole = plan.power.primary_pole_pos
+    assert (
+        plan.power.area.left_top.x <= pole.x - 0.5 + 1e-6
+        and pole.x + 0.5 <= plan.power.area.right_bottom.x + 1e-6
+        and plan.power.area.left_top.y <= pole.y - 0.5 + 1e-6
+        and pole.y + 0.5 <= plan.power.area.right_bottom.y + 1e-6
+    ), f"primary_pole {pole} not enclosed by power.area {plan.power.area}"
+    eng_half_x = 2.5 if plan.power.inland_dir in ("east", "west") else 1.5
+    eng_half_y = 1.5 if plan.power.inland_dir in ("east", "west") else 2.5
+    for eng_pos in plan.power.steam_engine_positions:
+        assert abs(eng_pos.x - pole.x) < SMALL_POLE_SUPPLY_HALF + eng_half_x, (
+            f"Steam engine {eng_pos} X footprint does not overlap primary_pole {pole} 5x5 supply"
+        )
+        assert abs(eng_pos.y - pole.y) < SMALL_POLE_SUPPLY_HALF + eng_half_y, (
+            f"Steam engine {eng_pos} Y footprint does not overlap primary_pole {pole} 5x5 supply"
+        )
+
     # 4. Every consecutive pole in pole_trunk has Euclidean hop <= 7.0 (strictly under 7.5 wire limit)
     assert len(plan.pole_trunk) >= 2
     for prev, nxt in zip(plan.pole_trunk, plan.pole_trunk[1:], strict=False):
         hop = math.hypot(nxt.x - prev.x, nxt.y - prev.y)
         assert hop <= 7.0, f"Power trunk hop {hop:.2f} exceeds 7.0-tile safety margin!"
 
-    # 5. Every lab & assembler (3x3 footprint) overlaps at least one local pole's 5x5 supply area
+    # 4b. Full pole graph (trunk + local science poles) is a single connected component under <= 7.0 reach
+    visited = {0}
+    queue = [0]
+    while queue:
+        cur = queue.pop(0)
+        p_cur = plan.all_poles[cur]
+        for idx, p_other in enumerate(plan.all_poles):
+            if idx not in visited and math.hypot(p_other.x - p_cur.x, p_other.y - p_cur.y) <= 7.0:
+                visited.add(idx)
+                queue.append(idx)
+    assert len(visited) == len(plan.all_poles), "Not all poles in plan.all_poles form a connected electric graph!"
+
+    # 5. Every lab & assembler (3x3 footprint) sits on exact .5 centers with 4.0 pitch,
+    # lies inside science.area, and strictly overlaps at least one local pole's 5x5 supply area
     assert len(plan.science.lab_positions) == 4
     assert len(plan.science.assembler_positions) == 8
+    lab_xs = [p.x for p in plan.science.lab_positions]
+    assert all(abs((b - a) - 4.0) < 1e-6 for a, b in zip(lab_xs, lab_xs[1:], strict=False))
     for ent_pos in [*plan.science.lab_positions, *plan.science.assembler_positions]:
+        assert abs((ent_pos.x % 1.0) - 0.5) < 1e-6, f"Non-.5 X center: {ent_pos}"
+        assert abs((ent_pos.y % 1.0) - 0.5) < 1e-6, f"Non-.5 Y center: {ent_pos}"
+        assert (
+            plan.science.area.left_top.x <= ent_pos.x - 1.5 + 1e-6
+            and ent_pos.x + 1.5 <= plan.science.area.right_bottom.x + 1e-6
+            and plan.science.area.left_top.y <= ent_pos.y - 1.5 + 1e-6
+            and ent_pos.y + 1.5 <= plan.science.area.right_bottom.y + 1e-6
+        ), f"Science entity {ent_pos} extends outside science.area {plan.science.area}"
         covered = any(
-            abs(ent_pos.x - pole.x) <= SMALL_POLE_SUPPLY_HALF + 1.5
-            and abs(ent_pos.y - pole.y) <= SMALL_POLE_SUPPLY_HALF + 1.5
-            for pole in plan.science.local_poles
+            abs(ent_pos.x - lp.x) < SMALL_POLE_SUPPLY_HALF + 1.5
+            and abs(ent_pos.y - lp.y) < SMALL_POLE_SUPPLY_HALF + 1.5
+            for lp in plan.science.local_poles
         )
         assert covered, f"Science entity at {ent_pos} not covered by any local pole!"
 
@@ -210,3 +252,54 @@ def test_dag_done_rule_entity_names_and_runtime_blocker_serialization() -> None:
     assert snap.nodes[0].blocker is not None
     assert snap.nodes[0].blocker.code == "PATH_NOT_FOUND"
     assert snap.nodes[0].blocker.retry_count == 3
+
+
+@pytest.mark.unit
+def test_dag_invariant_rule_owned_entities_respects_entity_names_and_all_of() -> None:
+    power_node = MilestoneNode(
+        id="M3_power",
+        title="Steam Power",
+        status="DONE",
+        done_rule=DoneRule(kind="owned_entities", entity_names=["boiler", "steam-engine"], min_value=2),
+        invariant_rule=InvariantRule(
+            kind="owned_entities",
+            entity_names=["boiler", "steam-engine"],
+            min_value=2,
+            degrade_after_s=0.0,
+        ),
+    )
+    nested_node = MilestoneNode(
+        id="M3_power_all_of",
+        title="Steam Power Nested",
+        status="DONE",
+        done_rule=DoneRule(kind="owned_entities", entity_names=["boiler", "steam-engine"], min_value=2),
+        invariant_rule=InvariantRule(
+            kind="all_of",
+            degrade_after_s=0.0,
+            sub_rules=[
+                InvariantRule(
+                    kind="owned_entities",
+                    entity_names=["boiler", "steam-engine"],
+                    min_value=2,
+                )
+            ],
+        ),
+    )
+    reconciler = MilestoneDagReconciler(goal="Steam Power", nodes=[power_node, nested_node])
+
+    # Healthy when boiler + steam-engine >= 2
+    reconciler.reconcile(
+        {"tick": 200, "agents": [{"id": "power-1", "owned_entities": 12}]},
+        owned_entity_counts={"stone-furnace": 10, "boiler": 1, "steam-engine": 1},
+    )
+    assert reconciler.nodes["M3_power"].status == "DONE"
+    assert reconciler.nodes["M3_power_all_of"].status == "DONE"
+
+    # Must DEGRADE when boiler + steam-engine drops to 1 even though unrelated stone-furnace count is 10!
+    reconciler.reconcile(
+        {"tick": 260, "agents": [{"id": "power-1", "owned_entities": 11}]},
+        owned_entity_counts={"stone-furnace": 10, "boiler": 1, "steam-engine": 0},
+    )
+    assert reconciler.nodes["M3_power"].status == "DEGRADED"
+    assert "boiler,steam-engine" in (reconciler.nodes["M3_power"].degraded_reason or "")
+    assert reconciler.nodes["M3_power_all_of"].status == "DEGRADED"
