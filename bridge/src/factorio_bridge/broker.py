@@ -831,7 +831,7 @@ class FactorioBroker:
         self._active_secrets: list[str] = []
 
         self._macros: dict[str, MacroStatus] = {}
-        self._macro_order: collections.deque[str] = collections.deque(maxlen=50)
+        self._macro_order: collections.deque[str] = collections.deque()
         self._active_macro_id: str | None = None
         self._macro_task: asyncio.Task[None] | None = None
         self._last_mission_overlay_digest: str | None = None
@@ -2885,10 +2885,8 @@ class FactorioBroker:
             req.mode,
             "--preset",
             req.preset,
-            "--model",
-            req.model,
-            "--coordinator-model",
-            req.coordinator_model,
+            f"--model={req.model}",
+            f"--coordinator-model={req.coordinator_model}",
             "--duration",
             str(req.duration_s),
         ]
@@ -2978,7 +2976,7 @@ class FactorioBroker:
         async with self._acquire_lifecycle("swarm_launch"):
             return await self._launch_swarm_unlocked(req)
 
-    async def _terminate_swarm_process(self, *, timeout_s: float) -> None:
+    async def _terminate_swarm_process(self, *, timeout_s: float, command_grace_s: float = 0.0) -> None:
         proc = self._swarm_proc
         if proc is None or getattr(proc, "returncode", None) is not None:
             return
@@ -2987,7 +2985,20 @@ class FactorioBroker:
             update={"runner_state": "stopping", "updated_ts_ms": now_ms()}
         )
 
-        # Graceful signal first
+        # Allow the swarm runner a brief window to poll and honor `stop_swarm` cleanly before signaling.
+        remaining_timeout = float(timeout_s)
+        if command_grace_s > 0.0:
+            grace = min(float(command_grace_s), remaining_timeout)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=grace)
+                if self._swarm_watch_task is not None and not self._swarm_watch_task.done():
+                    with contextlib.suppress(TimeoutError, asyncio.CancelledError, Exception):
+                        await asyncio.wait_for(self._swarm_watch_task, timeout=2.0)
+                return
+            except TimeoutError:
+                remaining_timeout = max(0.25, remaining_timeout - grace)
+
+        # Graceful signal next
         if sys.platform == "win32" and hasattr(signal, "CTRL_BREAK_EVENT"):
             try:
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
@@ -2999,7 +3010,7 @@ class FactorioBroker:
                 proc.terminate()
 
         try:
-            await asyncio.wait_for(proc.wait(), timeout=timeout_s)
+            await asyncio.wait_for(proc.wait(), timeout=remaining_timeout)
         except TimeoutError:
             pid = getattr(proc, "pid", None)
             if sys.platform == "win32" and pid:
@@ -3054,7 +3065,11 @@ class FactorioBroker:
             await self.enqueue_swarm_command(
                 SwarmCommandRequest(command="stop_swarm", note="Operator requested swarm stop")
             )
-            await self._terminate_swarm_process(timeout_s=req.timeout_s)
+            command_grace_s = min(2.5, max(0.05, req.timeout_s * 0.4))
+            await self._terminate_swarm_process(
+                timeout_s=req.timeout_s,
+                command_grace_s=command_grace_s,
+            )
             if self._swarm_proc is not None:
                 rc = getattr(self._swarm_proc, "returncode", None)
                 if rc is not None:

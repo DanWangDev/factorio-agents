@@ -597,3 +597,93 @@ async def test_gemini_swarm_poll_control_plane_handles_stop_swarm() -> None:
     await runner._poll_control_plane(_FakeSwarmClient())
     assert runner._stop_event.is_set() is True
     assert acks == [("cmd-stop-1", "acknowledged", "Stopping swarm gracefully")]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_mcp_scan_buildable_area_serializes_nested_position_origin(tmp_path: pathlib.Path) -> None:
+    rcon = _FakeMaintenanceRcon(map_seed=424242)
+    rcon.agents["scout-1"] = {"id": "scout-1", "position": {"x": 0.0, "y": 0.0}, "role": "scout"}
+    broker = FactorioBroker(rcon, RunLogger(tmp_path / "runs"))  # type: ignore[arg-type]
+    app = create_app(broker, start_poller=False)
+    await broker.start(start_poller=False)
+
+    orig_send_rpc = rcon.send_rpc
+
+    async def _scan_rpc(
+        action: str,
+        *,
+        agent_id: str | None = None,
+        params: dict[str, Any] | None = None,
+        priority: int = 1,
+    ) -> RpcResponse:
+        if action == "scan_buildable_area":
+            rcon.rpcs.append((action, dict(params or {})))
+            return RpcResponse(
+                ok=True,
+                request_id="req-scan",
+                tick=120,
+                data={
+                    "origin": (params or {}).get("origin") or {"x": 0.0, "y": 0.0},
+                    "radius": 32,
+                    "width": 8,
+                    "height": 8,
+                    "avoid_resources": True,
+                    "total_candidates": 1,
+                    "candidates": [],
+                },
+            )
+        return await orig_send_rpc(action, agent_id=agent_id, params=params, priority=priority)
+
+    rcon.send_rpc = _scan_rpc  # type: ignore[method-assign]
+
+    mcp = create_mcp_server(
+        broker_url="http://testserver",
+        default_agent_id="scout-1",
+        transport=httpx.ASGITransport(app=app),
+    )
+    res = await mcp.call_tool(
+        "scan_buildable_area",
+        {"origin": {"x": 10.0, "y": 20.0}, "width": 6, "height": 6},
+    )
+    text_block = res[0][0].text if isinstance(res, tuple) else res[0].text
+    parsed = json.loads(text_block)
+    assert parsed["ok"] is True
+    assert parsed["data"]["origin"] == {"x": 10.0, "y": 20.0}
+    await broker.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_stop_swarm_honors_command_grace_window_and_rejects_leading_hyphen_model(
+    tmp_path: pathlib.Path,
+) -> None:
+    with pytest.raises(ValidationError):
+        SwarmLaunchRequest(model="-h")
+    with pytest.raises(ValidationError):
+        ResetAndRunMacroRequest(coordinator_model="--help")
+
+    rcon = _FakeMaintenanceRcon(map_seed=424242)
+    run_logger = RunLogger(tmp_path / "runs")
+    proc = _FakeProcess(pid=7070, exit_on_signal=False)
+
+    async def spawner(argv: list[str], env: dict[str, str], cwd: pathlib.Path) -> Any:
+        del argv, env, cwd
+        return proc
+
+    broker = FactorioBroker(rcon, run_logger, swarm_spawner=spawner)  # type: ignore[arg-type]
+    await broker.start(start_poller=False)
+    await broker.launch_swarm(SwarmLaunchRequest(mode="heuristic", preset="smelting"))
+
+    async def _graceful_exit() -> None:
+        await asyncio.sleep(0.05)
+        proc.finish(0)
+
+    asyncio.create_task(_graceful_exit())
+    stopped = await broker.stop_swarm(SwarmStopRequest(timeout_s=2.0, cleanup_agents=False))
+    assert stopped.state == "completed"
+    # Process exited cleanly during command grace window without needing OS signal or kill
+    assert proc.signals_received == []
+    assert proc.terminated is False
+    assert proc.killed is False
+    await broker.stop()

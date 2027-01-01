@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from factorio_bridge.models import (
     EmptyDictAsList,
@@ -255,6 +256,13 @@ class ScanBuildableAreaParams(ActionParams):
     origin: Position | None = Field(default=None, description="Optional scan center {x, y} (defaults to agent position).")
     x: float | None = Field(default=None, allow_inf_nan=False, description="Optional scan center X (defaults to agent position).")
     y: float | None = Field(default=None, allow_inf_nan=False, description="Optional scan center Y (defaults to agent position).")
+
+    @field_validator("origin")
+    @classmethod
+    def _validate_origin_finite(cls, value: Position | None) -> Position | None:
+        if value is not None and not (math.isfinite(value.x) and math.isfinite(value.y)):
+            raise ValueError("origin coordinates must be finite numbers.")
+        return value
 
 
 class InspectEntityParams(TargetEntityParams):

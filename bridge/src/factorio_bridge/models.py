@@ -649,13 +649,13 @@ class SwarmLaunchRequest(BaseModel):
         default="gemini-2.5-flash",
         min_length=1,
         max_length=128,
-        pattern=r"^[A-Za-z0-9._:/-]{1,128}$",
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$",
     )
     coordinator_model: str = Field(
         default="gemini-2.5-flash",
         min_length=1,
         max_length=128,
-        pattern=r"^[A-Za-z0-9._:/-]{1,128}$",
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$",
     )
     duration_s: float = Field(default=180.0, ge=0.0, le=86400.0, allow_inf_nan=False)
     inject_fault: bool = False
@@ -728,13 +728,13 @@ class ResetAndRunMacroRequest(BaseModel):
         default="gemini-2.5-flash",
         min_length=1,
         max_length=128,
-        pattern=r"^[A-Za-z0-9._:/-]{1,128}$",
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$",
     )
     coordinator_model: str = Field(
         default="gemini-2.5-flash",
         min_length=1,
         max_length=128,
-        pattern=r"^[A-Za-z0-9._:/-]{1,128}$",
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$",
     )
     duration_s: float = Field(default=180.0, ge=0.0, le=86400.0, allow_inf_nan=False)
     inject_fault: bool = False

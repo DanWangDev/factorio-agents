@@ -8,7 +8,7 @@ Base URL default: `http://127.0.0.1:8000`.
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Reports `bridge_ok`, `rcon_ok`, `rcon_error`, `factorio_version`, `active_mods`, `run_id`, `tick`, `missed_polls`, `overlay_enabled`, and `map_seed`. |
+| `GET` | `/api/health` | Reports `bridge_ok`, `rcon_ok`, `rcon_error`, `factorio_version`, `active_mods`, `run_id`, `tick`, `missed_polls`, `overlay_enabled`, `maintenance_mode`, and `map_seed`. |
 | `GET` | `/api/telemetry?fresh=false` | Returns the latest `TelemetrySnapshot` (cached from the 2 Hz poller or polled live when `fresh=true`, including `map_seed`). |
 | `GET` | `/api/dag` | Returns the latest published `DagSnapshot` (including `preset`, `mode`, `map_seed`, `runner_state`, and optional per-node `blocker`, or `null` when inactive). |
 | `POST` | `/api/dag` | Validates and publishes a `DagSnapshot`, emitting `EventEnvelope(kind="dag_update")` onto `WS /ws/events`, `RunLogger`, and `EventSink`s, and syncing the in-game `sync_mission_overlay` HUD. |

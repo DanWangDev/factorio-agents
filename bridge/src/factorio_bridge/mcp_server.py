@@ -19,7 +19,7 @@ from typing import Annotated, Any, Literal
 
 import httpx
 from mcp.server.fastmcp import FastMCP
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from factorio_bridge.actions import ACTION_REGISTRY, ActionSpec
 from factorio_bridge.sdk import (
@@ -486,7 +486,11 @@ def _make_action_tool_handler(
         explicit_agent_id = kwargs.pop("agent_id", None)
         try:
             target_agent = session.resolve_agent_id(explicit_agent_id)
-            cleaned = {k: v for k, v in kwargs.items() if v is not None}
+            cleaned = {
+                k: (v.model_dump(mode="json") if isinstance(v, BaseModel) else v)
+                for k, v in kwargs.items()
+                if v is not None
+            }
             raw_thought = cleaned.get("thought")
             if not isinstance(raw_thought, str) or not raw_thought.strip():
                 cleaned["thought"] = generate_default_thought(spec.name, cleaned)

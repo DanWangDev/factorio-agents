@@ -177,7 +177,7 @@ async def run_verification(env_path: pathlib.Path) -> dict[str, Any]:
                     # 3. Publish DAG with DEGRADED node -> verify sync_mission_overlay in Lua HUD
                     dag_snap = DagSnapshot(
                         goal="PR-11 Live Mission HUD Verification",
-                        preset="green_science",
+                        preset="automation",
                         mode="heuristic",
                         map_seed=map_seed,
                         runner_state="running",
