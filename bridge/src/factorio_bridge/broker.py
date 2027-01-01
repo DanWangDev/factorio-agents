@@ -631,6 +631,7 @@ class FactorioBroker:
         self._stopping = False
         self._connect_lock = asyncio.Lock()
         self._world_event_lock = asyncio.Lock()
+        self._run_metadata_lock = asyncio.Lock()
 
     def add_event_sink(self, sink: EventSink) -> None:
         """Register an async EventSink notified on every emitted EventEnvelope."""
@@ -1335,47 +1336,59 @@ class FactorioBroker:
             return existing.model_copy(deep=True)
         return RunMetadataRecord(run_id=validated)
 
+    async def get_run_metadata_async(self, run_id: str) -> RunMetadataRecord:
+        validated = validate_run_id(run_id)
+        for store in self._sqlite_stores():
+            row = await asyncio.to_thread(store.get_run_metadata, validated)
+            if row is not None:
+                return RunMetadataRecord.model_validate(row)
+        existing = self._run_metadata.get(validated)
+        if existing is not None:
+            return existing.model_copy(deep=True)
+        return RunMetadataRecord(run_id=validated)
+
     async def upsert_run_metadata(
         self,
         run_id: str,
         req: RunMetadataRequest,
     ) -> RunMetadataRecord:
         validated = validate_run_id(run_id)
-        ts = now_ms()
-        current = self.get_run_metadata(validated)
         updates = req.model_dump(exclude_none=True)
-        started_ts = current.started_ts_ms if current.started_ts_ms > 0 else ts
-        merged = current.model_copy(
-            update={
-                **updates,
-                "started_ts_ms": started_ts,
-                "updated_ts_ms": ts,
-            }
-        )
-        self._run_metadata[validated] = merged
-        for store in self._sqlite_stores():
-            await asyncio.to_thread(
-                store.upsert_run_metadata,
-                validated,
-                started_ts_ms=merged.started_ts_ms,
-                goal=merged.goal,
-                mode=merged.mode,
-                worker_model=merged.worker_model,
-                coordinator_model=merged.coordinator_model,
-                checkpoint_name=merged.checkpoint_name,
-                tags=merged.tags,
-                notes=merged.notes,
-                updated_ts_ms=merged.updated_ts_ms,
+        async with self._run_metadata_lock:
+            ts = now_ms()
+            stores = self._sqlite_stores()
+            merged: RunMetadataRecord | None = None
+            if stores:
+                for store in stores:
+                    row = await asyncio.to_thread(
+                        store.upsert_run_metadata,
+                        validated,
+                        updated_ts_ms=ts,
+                        **updates,
+                    )
+                    merged = RunMetadataRecord.model_validate(row)
+                assert merged is not None
+                self._run_metadata[validated] = merged
+            else:
+                current = self._run_metadata.get(validated) or RunMetadataRecord(run_id=validated)
+                started_ts = current.started_ts_ms if current.started_ts_ms > 0 else ts
+                merged = current.model_copy(
+                    update={
+                        **updates,
+                        "started_ts_ms": started_ts,
+                        "updated_ts_ms": ts,
+                    }
+                )
+                self._run_metadata[validated] = merged
+            await self._emit(
+                "control",
+                {
+                    "action": "run_metadata_updated",
+                    "run_id": validated,
+                    "metadata": merged.model_dump(),
+                },
             )
-        await self._emit(
-            "control",
-            {
-                "action": "run_metadata_updated",
-                "run_id": validated,
-                "metadata": merged.model_dump(),
-            },
-        )
-        return merged.model_copy(deep=True)
+            return merged.model_copy(deep=True)
 
     async def spawn_agent(
         self,

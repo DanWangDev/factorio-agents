@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Annotated, Any, Literal, TypeVar
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 T = TypeVar("T")
 
@@ -517,6 +517,23 @@ class RunMetadataRequest(BaseModel):
     checkpoint_name: str | None = Field(default=None, max_length=64)
     tags: list[str] | None = None
     notes: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("tags")
+    @classmethod
+    def _validate_tags(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if len(value) > 20:
+            raise ValueError("tags may contain at most 20 items.")
+        cleaned: list[str] = []
+        for raw in value:
+            tag = str(raw).strip()
+            if not tag:
+                raise ValueError("tags must contain non-empty strings.")
+            if len(tag) > 64:
+                raise ValueError("each tag must be at most 64 characters.")
+            cleaned.append(tag)
+        return cleaned
 
 
 class RunMetadataRecord(BaseModel):

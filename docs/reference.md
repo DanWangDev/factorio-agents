@@ -133,6 +133,9 @@ All REST, SDK (`FactorioApiError`), and MCP errors follow `{ "ok": false, "error
 | `AGENT_NOT_FOUND` / `AGENT_ALREADY_EXISTS` | `404` / `409` | Target `agent_id` missing or duplicate. Inspect `/api/agents` or pick a new ID. |
 | `AGENT_PAUSED` | `409` | Agent is paused by an operator; actions and `await_completion` stop immediately. |
 | `DIRECTIVE_NOT_FOUND` | `404` | Directive ID not found for agent. Read `pending_directives` from `get_agent_state`. |
+| `COMMAND_NOT_FOUND` | `404` | Swarm command ID not found. List active commands via `GET /api/swarm/commands`. |
+| `CHECKPOINT_FAILED` | `400` | `game.server_save(name)` failed in Factorio. Ensure multiplayer server mode and a writable saves directory. |
+| `SURFACE_NOT_FOUND` | `400` | No active Factorio surface (`nauvis`) is loaded for the requested admin drill. |
 | `INVALID_PARAMS` / `UNKNOWN_ACTION` | `422` / `400` | Invalid parameter types, numeric direction, or unknown action name. Follow `error.hint`. |
 | `OUT_OF_REACH` | `400` | Target exceeds reach distance (~2.7 tiles resource, ~10 tiles build/interact). Call `move_to` closer. |
 | `COLLISION` | `400` | Build tile blocked. Retry at `details.nearest_valid_position` or call `check_placement`. |

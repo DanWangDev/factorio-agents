@@ -265,6 +265,21 @@ def run_verification(
             assert conn.get("steam_engine") is not None, f"steam_engine has no electric_network_id: {conn}"
             assert conn.get("power_pole") == conn.get("steam_engine"), f"Grid mismatch: {conn}"
             assert "power-1" in (swarm_report.get("spawned_specialists") or [])
+            plumbing = swarm_report.get("power_plumbing") or {}
+            assert plumbing.get("boiler_unit") is not None, f"Missing boiler plumbing info: {plumbing}"
+            assert plumbing.get("pipes_placed", 0) >= 1 or plumbing.get("direct_coupled") is True, (
+                f"Expected offshore-pump -> boiler plumbing (pipes or direct coupling): {plumbing}"
+            )
+            assert int(plumbing.get("boiler_fuel", 0)) >= 1, f"Boiler has no coal fuel: {plumbing}"
+            assert plumbing.get("boiler_status") not in ("no_ingredients", "low_input_fluid", "no_fuel"), (
+                f"Boiler not receiving water/fuel: {plumbing}"
+            )
+
+        remaining_res = httpx.get(f"{server.base_url}/api/reservations", timeout=5.0).json()
+        assert len(remaining_res) == 0, f"Leaked reservations after swarm run: {remaining_res}"
+        assert int(swarm_report.get("active_reservations", 0)) == 0, (
+            f"Leaked reservations reported at end of swarm run: {swarm_report}"
+        )
 
         return {
             "ok": True,

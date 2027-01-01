@@ -776,34 +776,33 @@ local function find_drill_target_entity(surface, entity_name, preferred_agent_id
   local candidates = surface.find_entities_filtered({ name = entity_name, force = "player" })
   local best_pref = nil
   local best_owned = nil
-  local best_any = nil
   local best_pref_d = math.huge
   local best_owned_d = math.huge
-  local best_any_d = math.huge
 
   for _, ent in ipairs(candidates) do
     if ent and ent.valid and not is_human_owned_entity(ent) then
-      local dx = ent.position.x - origin_pos.x
-      local dy = ent.position.y - origin_pos.y
-      local d = math.sqrt(dx * dx + dy * dy)
       local owner = ent.unit_number and storage.entity_owners and storage.entity_owners[ent.unit_number] or nil
-      if preferred_agent_id and owner == preferred_agent_id then
-        if d < best_pref_d then
-          best_pref_d = d
-          best_pref = ent
-        end
-      elseif owner ~= nil then
-        if d < best_owned_d then
+      local is_human_label = type(owner) == "string" and owner:sub(1, 6) == "human:"
+      if owner ~= nil and not is_human_label then
+        local dx = ent.position.x - origin_pos.x
+        local dy = ent.position.y - origin_pos.y
+        local d = math.sqrt(dx * dx + dy * dy)
+        if preferred_agent_id ~= nil then
+          if owner == preferred_agent_id and d < best_pref_d then
+            best_pref_d = d
+            best_pref = ent
+          end
+        elseif d < best_owned_d then
           best_owned_d = d
           best_owned = ent
         end
-      elseif d < best_any_d then
-        best_any_d = d
-        best_any = ent
       end
     end
   end
-  return best_pref or best_owned or best_any
+  if preferred_agent_id ~= nil then
+    return best_pref
+  end
+  return best_owned
 end
 
 local function handle_trigger_drill(req)
@@ -1051,6 +1050,12 @@ end
 
 local ACTION_HANDLERS
 
+local BATCH_DISALLOWED_ACTIONS = {
+  batch = true,
+  save_checkpoint = true,
+  trigger_drill = true,
+}
+
 local function handle_batch(req)
   local params = req.params or {}
   local ops = params.ops
@@ -1075,13 +1080,13 @@ local function handle_batch(req)
         "Provide { agent_id, action, params } for every batch entry."
       )
     end
-    if op.action == "batch" then
+    if BATCH_DISALLOWED_ACTIONS[op.action] then
       return make_err(
         req.req_id,
         "INVALID_PARAMS",
-        "Recursive 'batch' inside 'batch' is not allowed",
-        { index = i },
-        "Flatten operations into a single batch request (max 16 ops)."
+        "Action '" .. op.action .. "' is not allowed inside 'batch'",
+        { index = i, action = op.action },
+        "Only gameplay actions may be dispatched via batch (no recursive batch or admin RPCs)."
       )
     end
   end
@@ -1264,6 +1269,9 @@ local function handle_entity_built(event)
       local player = game.get_player(event.player_index)
       local pname = (player and player.valid and player.name) or tostring(event.player_index)
       storage.entity_owners[entity.unit_number] = "human:" .. pname
+      storage.human_entities[entity.unit_number] = true
+    elseif entity.force and entity.force.name == "player" then
+      storage.entity_owners[entity.unit_number] = "human:robot"
       storage.human_entities[entity.unit_number] = true
     end
   end

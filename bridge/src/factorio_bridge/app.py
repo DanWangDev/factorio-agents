@@ -287,7 +287,7 @@ def create_app(
     @app.get("/api/runs/{run_id:path}/metadata", response_model=RunMetadataRecord)
     async def get_run_metadata(run_id: str) -> RunMetadataRecord:
         try:
-            return active_broker.get_run_metadata(run_id)
+            return await active_broker.get_run_metadata_async(run_id)
         except ValueError as exc:
             raise HTTPException(
                 status_code=400,

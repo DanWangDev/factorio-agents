@@ -446,12 +446,16 @@ class MilestoneDagReconciler:
         return self.goal
 
     def reset_node(self, node_id: str) -> MilestoneNode:
-        """Reset a DEGRADED, BLOCKED, or RUNNING node back to READY and clear breach/assignment."""
+        """Reset a DEGRADED, BLOCKED, or RUNNING node back to READY (or PENDING if deps unmet) and clear breach/assignment."""
         node = self._nodes.get(node_id)
         if node is None:
             raise KeyError(f"Unknown milestone node: {node_id!r}")
         if node.status in ("DEGRADED", "BLOCKED", "RUNNING", "PENDING"):
-            node.status = "READY"
+            deps_done = all(
+                (dep := self._nodes.get(dep_id)) is not None and dep.status == "DONE"
+                for dep_id in node.depends_on
+            )
+            node.status = "READY" if deps_done else "PENDING"
         node.assigned_agent_id = None
         node.degraded_reason = None
         node.blocked_by = []

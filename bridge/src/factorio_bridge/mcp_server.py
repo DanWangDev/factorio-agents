@@ -831,7 +831,7 @@ def create_mcp_server(
         except FactorioApiError as exc:
             return format_mcp_response(exc.to_response_dict())
 
-    # --- Registry-Driven Gameplay Action Tools (all 23 actions from ACTION_REGISTRY) ---
+    # --- Registry-Driven Gameplay Action Tools (all 24 actions from ACTION_REGISTRY) ---
 
     for spec in ACTION_REGISTRY.values():
         handler = _make_action_tool_handler(spec, session, pool)

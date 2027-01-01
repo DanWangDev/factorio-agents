@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
 import contextlib
 import json
 import logging
@@ -300,19 +301,30 @@ async def craft_tree(
 
 
 class _StuckBotWatchdog:
-    """Detects unpaused assigned workers with zero progress for >= stuck_timeout_s."""
+    """Detects unpaused assigned workers with zero progress for >= stuck_timeout_s or repeated failures."""
 
     def __init__(
         self,
         *,
         stuck_timeout_s: float = 25.0,
+        max_consecutive_failures: int = 5,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.stuck_timeout_s = max(1.0, float(stuck_timeout_s))
+        self.max_consecutive_failures = max(1, int(max_consecutive_failures))
         self._clock = clock
         self._last_sig: dict[str, tuple[Any, ...]] = {}
         self._last_change_at: dict[str, float] = {}
+        self._consecutive_failures: dict[str, int] = {}
         self.recovery_count: int = 0
+
+    def record_failure(self, agent_id: str) -> int:
+        count = self._consecutive_failures.get(agent_id, 0) + 1
+        self._consecutive_failures[agent_id] = count
+        return count
+
+    def clear_failures(self, agent_id: str) -> None:
+        self._consecutive_failures.pop(agent_id, None)
 
     @staticmethod
     def _agent_signature(agent: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -321,14 +333,12 @@ class _StuckBotWatchdog:
         py = round(float(pos.get("y", 0.0)), 1) if isinstance(pos, Mapping) else 0.0
         inv = agent.get("inventory")
         inv_sig = tuple(sorted((str(k), int(v)) for k, v in inv.items())) if isinstance(inv, Mapping) else ()
+        # Exclude volatile task_id/status so rapid fail-retry loops (e.g., repeated PATH_NOT_FOUND)
+        # do not reset the stuck timer; only non-zero task progress counts as progress.
         task = agent.get("active_task")
         if isinstance(task, Mapping):
-            task_sig = (
-                task.get("task_id"),
-                task.get("kind"),
-                task.get("status"),
-                round(float(task.get("progress") or 0.0), 2),
-            )
+            prog = round(float(task.get("progress") or 0.0), 2)
+            task_sig = (task.get("kind"), prog) if prog > 0.0 else ()
         else:
             task_sig = ()
         stats = agent.get("stats")
@@ -358,20 +368,31 @@ class _StuckBotWatchdog:
             if agent.get("paused"):
                 # Paused bots are intentionally frozen — reset timer so resuming never false-triggers.
                 self._last_change_at[aid] = now
+                self._consecutive_failures.pop(aid, None)
                 continue
             sig = self._agent_signature(agent)
             prev = self._last_sig.get(aid)
             if prev is None or prev != sig:
                 self._last_sig[aid] = sig
                 self._last_change_at[aid] = now
+                if prev is not None:
+                    self._consecutive_failures.pop(aid, None)
             elif (now - self._last_change_at.get(aid, now)) >= self.stuck_timeout_s:
                 stuck.append(aid)
                 self._last_change_at[aid] = now
+                self._consecutive_failures.pop(aid, None)
+                continue
+
+            if self._consecutive_failures.get(aid, 0) >= self.max_consecutive_failures:
+                stuck.append(aid)
+                self._last_change_at[aid] = now
+                self._consecutive_failures.pop(aid, None)
 
         for stale in list(self._last_sig):
             if stale not in active_ids:
                 self._last_sig.pop(stale, None)
                 self._last_change_at.pop(stale, None)
+                self._consecutive_failures.pop(stale, None)
         return stuck
 
     async def recover_bot(
@@ -381,8 +402,9 @@ class _StuckBotWatchdog:
         *,
         reservations: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Cancel stuck task, release held reservation if tracked, and nudge bot 2 tiles."""
+        """Cancel stuck task, release held reservation if tracked, and nudge bot 2 tiles (or clear tree)."""
         self.recovery_count += 1
+        self._consecutive_failures.pop(agent_id, None)
         with contextlib.suppress(Exception):
             await client.cancel_task(agent_id, thought="Watchdog recovery")
 
@@ -411,6 +433,27 @@ class _StuckBotWatchdog:
                     break
                 except Exception:
                     continue
+            if not nudged:
+                with contextlib.suppress(Exception):
+                    if hasattr(client, "mine_nearest"):
+                        await client.mine_nearest(
+                            agent_id,
+                            entity_type="tree",
+                            count=1,
+                            radius=6.0,
+                            timeout_s=12.0,
+                            thought="Watchdog clearing tree",
+                        )
+                with contextlib.suppress(Exception):
+                    await client.move_to(
+                        agent_id,
+                        0.0,
+                        0.0,
+                        radius=6.0,
+                        timeout_s=20.0,
+                        thought="Watchdog return to clear area",
+                    )
+                    nudged = True
         return {"agent_id": agent_id, "recovered": True, "nudged": nudged}
 
 
@@ -423,8 +466,19 @@ def build_initial_swarm_nodes(
     _ = goal
     # Factorio 2.1's `steam-power` trigger technology requires >= 50 iron-plate produced
     # before `pipe`, `offshore-pump`, `boiler`, and `steam-engine` recipes unlock.
-    iron_target = 10 if preset == "smelting" else (50 if preset == "steam_power" else 55)
-    copper_target = 10 if preset in ("smelting", "steam_power") else 30
+    # For `steam_power`, 50 smelted plates + 16 starter plates from iron-1/copper-1 supply 66 plates
+    # into the Shared Depot (42 for power buildings + up to 24 for connecting pipes).
+    # For `red_science`/`automation`, produce >= 115 iron-plate and >= 35 copper-plate to cover
+    # combined power-1 (~54 iron, 4 copper) + science-1 (~56 iron, 25 copper) with headroom.
+    if preset == "smelting":
+        iron_target = 10
+        copper_target = 10
+    elif preset == "steam_power":
+        iron_target = 50
+        copper_target = 10
+    else:
+        iron_target = 115
+        copper_target = 35
 
     nodes: list[MilestoneNode] = [
         MilestoneNode(
@@ -672,8 +726,39 @@ def build_heuristic_recovery_patch(
     )
 
 
+async def _check_llm_budget_and_rpm(
+    client: Any,
+    *,
+    call_timestamps: collections.deque[float],
+    local_cost_usd: float,
+    budget_cap_usd: float | None,
+    max_rpm: int | None,
+    clock: Callable[[], float] = time.monotonic,
+) -> str | None:
+    """Return fallback reason string when budget_cap_usd or max_rpm is exceeded, else None."""
+    now = float(clock())
+    while call_timestamps and (now - call_timestamps[0]) >= 60.0:
+        call_timestamps.popleft()
+
+    effective_cost = float(local_cost_usd)
+    effective_rpm = len(call_timestamps)
+
+    if client is not None and hasattr(client, "get_llm_summary"):
+        with contextlib.suppress(Exception):
+            summary = await client.get_llm_summary()
+            if isinstance(summary, Mapping):
+                effective_cost = max(effective_cost, float(summary.get("total_est_cost_usd") or 0.0))
+                effective_rpm = max(effective_rpm, int(summary.get("calls_last_minute") or 0))
+
+    if budget_cap_usd is not None and effective_cost >= float(budget_cap_usd):
+        return f"budget_cap_exceeded (${effective_cost:.4f} >= ${float(budget_cap_usd):.4f})"
+    if max_rpm is not None and effective_rpm >= int(max_rpm):
+        return f"max_rpm_exceeded ({effective_rpm} >= {int(max_rpm)} rpm)"
+    return None
+
+
 class GeminiCoordinatorPolicy:
-    """Event-driven Patch-Only Coordinator LLM with usage telemetry & 429 circuit breaker."""
+    """Event-driven Patch-Only Coordinator LLM with usage telemetry, budget/RPM guard & 429 circuit breaker."""
 
     def __init__(
         self,
@@ -682,11 +767,19 @@ class GeminiCoordinatorPolicy:
         api_key: str | None = None,
         generate_fn: Callable[[str, str], Awaitable[str]] | None = None,
         telemetry_client: Any = None,
+        budget_cap_usd: float | None = None,
+        max_rpm: int | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.model = model
         self._api_key = api_key or os.environ.get("GEMINI_API_KEY", "").strip()
         self._generate_fn = generate_fn
         self._telemetry_client = telemetry_client
+        self.budget_cap_usd = budget_cap_usd
+        self.max_rpm = max_rpm
+        self._clock = clock
+        self._call_timestamps: collections.deque[float] = collections.deque()
+        self._local_cost_usd: float = 0.0
         self._client: Any = None
         self.consecutive_rate_limits: int = 0
         self.circuit_open: bool = False
@@ -728,8 +821,28 @@ class GeminiCoordinatorPolicy:
         reconciler: MilestoneDagReconciler,
         *,
         llm_frozen: bool = False,
+        budget_cap_usd: float | None = None,
+        max_rpm: int | None = None,
     ) -> DagPatch | None:
-        if llm_frozen or self.circuit_open:
+        cap = self.budget_cap_usd if budget_cap_usd is None else budget_cap_usd
+        rpm_limit = self.max_rpm if max_rpm is None else max_rpm
+        guard_reason: str | None = None
+        if llm_frozen:
+            guard_reason = "llm_frozen"
+        elif self.circuit_open:
+            guard_reason = "rate_limit_circuit_open"
+        else:
+            guard_reason = await _check_llm_budget_and_rpm(
+                self._telemetry_client,
+                call_timestamps=self._call_timestamps,
+                local_cost_usd=self._local_cost_usd,
+                budget_cap_usd=cap,
+                max_rpm=rpm_limit,
+                clock=self._clock,
+            )
+
+        if guard_reason is not None:
+            logger.warning("Coordinator LLM bypassed (%s); falling back to heuristic patch", guard_reason)
             await _emit_llm_telemetry_safe(
                 self._telemetry_client,
                 {
@@ -741,7 +854,7 @@ class GeminiCoordinatorPolicy:
                     "status": "fallback",
                     "digest_summary": packet.reason[:200],
                     "decision": "heuristic_fallback",
-                    "rationale": "llm_frozen" if llm_frozen else "rate_limit_circuit_open",
+                    "rationale": guard_reason[:200],
                 },
             )
             return build_heuristic_recovery_patch(packet, reconciler)
@@ -757,10 +870,13 @@ class GeminiCoordinatorPolicy:
         digest_json = json.dumps(packet.model_dump(), separators=(",", ":"))
         user_prompt = f"World Digest (<1.5KB): {digest_json}\nReturn a minimal recovery DagPatch JSON."
         reconciler.coordinator_llm_calls += 1
+        self._call_timestamps.append(float(self._clock()))
         t0 = time.perf_counter()
         try:
             raw_text, in_tok, out_tok, cached_tok = await self._call_model(system_prompt, user_prompt)
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            est_cost = _estimate_cost_usd(self.model, in_tok, out_tok, cached_tok)
+            self._local_cost_usd += est_cost
             self.consecutive_rate_limits = 0
             parsed = json.loads(_strip_json_fences(raw_text))
             if not isinstance(parsed, dict) or not parsed.get("ops"):
@@ -775,7 +891,7 @@ class GeminiCoordinatorPolicy:
                         "input_tokens": in_tok,
                         "output_tokens": out_tok,
                         "cached_tokens": cached_tok,
-                        "est_cost_usd": _estimate_cost_usd(self.model, in_tok, out_tok, cached_tok),
+                        "est_cost_usd": est_cost,
                         "status": "fallback",
                         "digest_summary": packet.reason[:200],
                         "decision": "heuristic_fallback",
@@ -794,7 +910,7 @@ class GeminiCoordinatorPolicy:
                     "input_tokens": in_tok,
                     "output_tokens": out_tok,
                     "cached_tokens": cached_tok,
-                    "est_cost_usd": _estimate_cost_usd(self.model, in_tok, out_tok, cached_tok),
+                    "est_cost_usd": est_cost,
                     "status": "ok",
                     "digest_summary": packet.reason[:200],
                     "decision": patch.reason[:200],
@@ -961,7 +1077,7 @@ WORKER_TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 
 class GeminiWorkerAgent:
-    """Short-context (<= 6 turns) concurrent worker LLM loop with telemetry & 429 circuit breaker."""
+    """Short-context (<= 6 turns) concurrent worker LLM loop with telemetry, budget/RPM guard & 429 circuit breaker."""
 
     def __init__(
         self,
@@ -974,6 +1090,9 @@ class GeminiWorkerAgent:
         error_backoff_s: float = 1.0,
         api_key: str | None = None,
         step_fn: Callable[[str, list[dict[str, Any]]], Awaitable[dict[str, Any]]] | None = None,
+        budget_cap_usd: float | None = None,
+        max_rpm: int | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.agent_id = agent_id
         self.role = role
@@ -983,6 +1102,11 @@ class GeminiWorkerAgent:
         self.error_backoff_s = max(0.0, float(error_backoff_s))
         self._api_key = api_key or os.environ.get("GEMINI_API_KEY", "").strip()
         self._step_fn = step_fn
+        self.budget_cap_usd = budget_cap_usd
+        self.max_rpm = max_rpm
+        self._clock = clock
+        self._call_timestamps: collections.deque[float] = collections.deque()
+        self._local_cost_usd: float = 0.0
         self._client: Any = None
         self.history: list[dict[str, Any]] = []
         self.consecutive_errors: int = 0
@@ -1103,13 +1227,46 @@ class GeminiWorkerAgent:
         *,
         allowed_tools: frozenset[str] | set[str] | None = None,
         llm_frozen: bool = False,
+        budget_cap_usd: float | None = None,
+        max_rpm: int | None = None,
     ) -> dict[str, Any]:
-        """Run one bounded short-context worker turn with local error handling & circuit breaker."""
-        if llm_frozen or self.circuit_open:
+        """Run one bounded short-context worker turn with local error handling, budget/RPM guard & circuit breaker."""
+        cap = self.budget_cap_usd if budget_cap_usd is None else budget_cap_usd
+        rpm_limit = self.max_rpm if max_rpm is None else max_rpm
+        guard_reason: str | None = None
+        if llm_frozen:
+            guard_reason = "llm_frozen"
+        elif self.circuit_open:
+            guard_reason = "rate_limit_circuit_open"
+        else:
+            guard_reason = await _check_llm_budget_and_rpm(
+                self.client,
+                call_timestamps=self._call_timestamps,
+                local_cost_usd=self._local_cost_usd,
+                budget_cap_usd=cap,
+                max_rpm=rpm_limit,
+                clock=self._clock,
+            )
+
+        if guard_reason is not None:
+            logger.warning("Worker %s LLM turn bypassed (%s); using heuristic fallback", self.agent_id, guard_reason)
+            await _emit_llm_telemetry_safe(
+                self.client,
+                {
+                    "agent_id": self.agent_id,
+                    "role": self.role,
+                    "model": self.model,
+                    "purpose": f"worker:{milestone.id}",
+                    "latency_ms": 0.0,
+                    "status": "fallback",
+                    "decision": "heuristic_fallback",
+                    "rationale": guard_reason[:200],
+                },
+            )
             return {
                 "ok": True,
                 "fallback": True,
-                "reason": "llm_frozen" if llm_frozen else "rate_limit_circuit_open",
+                "reason": guard_reason,
                 "acked_directives": [],
             }
 
@@ -1144,6 +1301,7 @@ class GeminiWorkerAgent:
         if state.get("paused"):
             return {"ok": True, "paused": True, "acked_directives": acked}
 
+        self._call_timestamps.append(float(self._clock()))
         t0 = time.perf_counter()
         try:
             decision, in_tok, out_tok, cached_tok = await self._decide_tool_call(
@@ -1152,6 +1310,8 @@ class GeminiWorkerAgent:
                 allowed_tools=allowed_tools,
             )
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            est_cost = _estimate_cost_usd(self.model, in_tok, out_tok, cached_tok)
+            self._local_cost_usd += est_cost
             self.consecutive_rate_limits = 0
             await _emit_llm_telemetry_safe(
                 self.client,
@@ -1164,7 +1324,7 @@ class GeminiWorkerAgent:
                     "input_tokens": in_tok,
                     "output_tokens": out_tok,
                     "cached_tokens": cached_tok,
-                    "est_cost_usd": _estimate_cost_usd(self.model, in_tok, out_tok, cached_tok),
+                    "est_cost_usd": est_cost,
                     "status": "ok",
                     "decision": str(decision.get("tool") or "noop") if isinstance(decision, Mapping) else "noop",
                 },
@@ -1381,6 +1541,8 @@ class SwarmRuntimeState:
     seen_alert_keys: set[tuple[Any, ...]] = field(default_factory=set)
     worker_escalations: list[str] = field(default_factory=list)
     llm_frozen: bool = False
+    budget_cap_usd: float = 5.0
+    max_rpm: int = 30
     control_goal_version: int = 1
     pending_goal_changed: bool = False
     pending_operator_replan: bool = False
@@ -1584,6 +1746,198 @@ async def _cleanup_swarm(client: FactorioAgentClient) -> None:
                     await client.remove_agent(aid)
 
 
+async def _move_to_resilient(
+    client: FactorioAgentClient,
+    agent_id: str,
+    x: float,
+    y: float,
+    *,
+    radius: float = 3.5,
+    timeout_s: float = 35.0,
+    thought: str = "Moving",
+) -> None:
+    """Walk to (x, y) with fallback widening, nearby offsets, tree clearing, and clear-waypoint staging."""
+    bot = client.agent(agent_id)
+    eff_radius = max(float(radius), 2.5)
+    last_exc: FactorioApiError | None = None
+
+    # 1. Direct attempt with practical arrival radius
+    try:
+        await bot.move_to(x, y, radius=eff_radius, timeout_s=timeout_s, thought=_clip_thought(thought))
+        return
+    except FactorioApiError as exc:
+        if exc.code not in ("PATH_NOT_FOUND", "PATH_BLOCKED"):
+            raise
+        last_exc = exc
+
+    # 2. Retry with wider radius and cardinal offset targets around (x, y)
+    for ox, oy, rad in (
+        (0.0, 0.0, max(eff_radius, 5.0)),
+        (3.5, 0.0, 4.0),
+        (-3.5, 0.0, 4.0),
+        (0.0, 3.5, 4.0),
+        (0.0, -3.5, 4.0),
+    ):
+        try:
+            await bot.move_to(
+                x + ox,
+                y + oy,
+                radius=rad,
+                timeout_s=timeout_s,
+                thought=_clip_thought(f"Rerouting: {thought}"),
+            )
+            return
+        except FactorioApiError as exc:
+            if exc.code not in ("PATH_NOT_FOUND", "PATH_BLOCKED"):
+                raise
+            last_exc = exc
+
+    # 3. Clear an obstructing tree near the character and stage via a clear waypoint toward origin (0, 0)
+    with contextlib.suppress(FactorioApiError):
+        await bot.mine_nearest(
+            entity_type="tree",
+            count=1,
+            radius=6.0,
+            timeout_s=15.0,
+            thought="Clearing obstructing tree",
+        )
+    with contextlib.suppress(FactorioApiError):
+        st = await bot.get_state()
+        pos = st.get("position") or {}
+        cx = float(pos.get("x", 0.0))
+        cy = float(pos.get("y", 0.0))
+        # Stage halfway toward origin or directly toward origin with wide radius
+        for wx, wy, wr in ((cx * 0.5, cy * 0.5, 5.0), (0.0, 0.0, 6.0)):
+            try:
+                await bot.move_to(wx, wy, radius=wr, timeout_s=25.0, thought="Staging to clear path")
+                break
+            except FactorioApiError:
+                continue
+
+    # 4. Final attempt from cleared staging point with generous arrival radius
+    try:
+        await bot.move_to(
+            x,
+            y,
+            radius=max(eff_radius, 4.5),
+            timeout_s=timeout_s,
+            thought=_clip_thought(thought),
+        )
+        return
+    except FactorioApiError as exc:
+        if exc.code not in ("PATH_NOT_FOUND", "PATH_BLOCKED"):
+            raise
+        last_exc = exc
+
+    if last_exc is not None:
+        raise last_exc
+
+
+def _patch_candidate_points(patch: Mapping[str, Any]) -> list[tuple[float, float]]:
+    """Return deduplicated walkable candidate points across a resource patch."""
+    pts: list[tuple[float, float]] = []
+    seen: set[tuple[int, int]] = set()
+
+    def _add(px: float, py: float) -> None:
+        key = (int(round(px)), int(round(py)))
+        if key not in seen:
+            seen.add(key)
+            pts.append((float(px), float(py)))
+
+    nt = patch.get("nearest_tile")
+    if isinstance(nt, Mapping) and "x" in nt and "y" in nt:
+        _add(float(nt["x"]), float(nt["y"]))
+    ctr = patch.get("center")
+    if isinstance(ctr, Mapping) and "x" in ctr and "y" in ctr:
+        _add(float(ctr["x"]), float(ctr["y"]))
+    bounds = patch.get("bounds")
+    if isinstance(bounds, Mapping):
+        min_x = float(bounds.get("min_x", 0.0))
+        max_x = float(bounds.get("max_x", 0.0))
+        min_y = float(bounds.get("min_y", 0.0))
+        max_y = float(bounds.get("max_y", 0.0))
+        mid_x = (min_x + max_x) * 0.5
+        mid_y = (min_y + max_y) * 0.5
+        for bx, by in ((min_x, mid_y), (max_x, mid_y), (mid_x, min_y), (mid_x, max_y)):
+            _add(bx, by)
+    return pts
+
+
+async def _mine_resource_resilient(
+    client: FactorioAgentClient,
+    agent_id: str,
+    resource: str,
+    needed_total: int,
+    primary_patch: Mapping[str, Any] | None = None,
+    *,
+    timeout_s: float = 45.0,
+    thought: str | None = None,
+) -> None:
+    """Gather `resource` until inventory >= `needed_total`, trying multiple patch tiles and scanned patches."""
+    bot = client.agent(agent_id)
+    st = await bot.get_state()
+    have = int((st.get("inventory") or {}).get(resource, 0))
+    if have >= needed_total:
+        return
+
+    candidates: list[tuple[float, float]] = []
+    if primary_patch is not None:
+        candidates.extend(_patch_candidate_points(primary_patch))
+
+    # Also scan around the agent's current position for closer reachable patches
+    with contextlib.suppress(FactorioApiError):
+        scan_res = await bot.scan_resources(radius=64.0, resource=resource, limit=5)
+        for p in (scan_res.get("data") or {}).get("patches") or []:
+            if isinstance(p, Mapping):
+                for pt in _patch_candidate_points(p):
+                    if pt not in candidates:
+                        candidates.append(pt)
+
+    if not candidates:
+        found = await _find_resource_patch(client, agent_id, resource)
+        candidates.extend(_patch_candidate_points(found))
+
+    label = thought or f"Mining {resource}"
+    last_exc: Exception | None = None
+    for tx, ty in candidates[:8]:
+        st = await bot.get_state()
+        have = int((st.get("inventory") or {}).get(resource, 0))
+        if have >= needed_total:
+            return
+        remaining = needed_total - have
+        try:
+            await _move_to_resilient(
+                client,
+                agent_id,
+                tx,
+                ty,
+                radius=3.5,
+                timeout_s=35.0,
+                thought=label,
+            )
+            await bot.mine_nearest(
+                resource=resource,
+                count=remaining,
+                radius=14.0,
+                timeout_s=max(timeout_s, remaining * 3.0),
+                thought=_clip_thought(f"Mining {remaining}x {resource}"),
+            )
+            st_after = await bot.get_state()
+            if int((st_after.get("inventory") or {}).get(resource, 0)) >= needed_total:
+                return
+        except FactorioApiError as exc:
+            last_exc = exc
+            if exc.code == "AGENT_PAUSED":
+                raise
+            continue
+
+    st_final = await bot.get_state()
+    if int((st_final.get("inventory") or {}).get(resource, 0)) < needed_total:
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"{agent_id}: failed to gather {needed_total}x {resource}")
+
+
 async def _ensure_raw_resource(
     client: FactorioAgentClient,
     agent_id: str,
@@ -1597,7 +1951,6 @@ async def _ensure_raw_resource(
     if have >= needed:
         return
     bot = client.agent(agent_id)
-    delta = needed - have
     if item_name == "wood":
         # Find nearest tree via scan_entities(type="tree") and chop via mine_nearest(entity_type="tree")
         for radius in (32.0, 64.0):
@@ -1608,8 +1961,16 @@ async def _ensure_raw_resource(
                     if cur >= needed:
                         return
                     tpos = tree["position"]
-                    await bot.move_to(tpos["x"], tpos["y"], radius=2.5, timeout_s=30.0, thought="Moving to tree")
                     with contextlib.suppress(FactorioApiError):
+                        await _move_to_resilient(
+                            client,
+                            agent_id,
+                            float(tpos["x"]),
+                            float(tpos["y"]),
+                            radius=3.0,
+                            timeout_s=30.0,
+                            thought="Moving to tree",
+                        )
                         await bot.mine_nearest(
                             entity_type="tree",
                             count=1,
@@ -1617,24 +1978,19 @@ async def _ensure_raw_resource(
                             timeout_s=20.0,
                             thought="Chopping tree for wood",
                         )
-                return
-        raise RuntimeError(f"{agent_id}: no trees found within radius 64 to gather wood")
+                cur_end = int(((await bot.get_state()).get("inventory") or {}).get("wood", 0))
+                if cur_end >= needed:
+                    return
+        raise RuntimeError(f"{agent_id}: no reachable trees found within radius 64 to gather wood")
 
     patch = patches.get(item_name)
-    if patch is None:
-        patch = await _find_resource_patch(client, agent_id, item_name)
-    await bot.move_to(
-        patch["nearest_tile"]["x"],
-        patch["nearest_tile"]["y"],
-        radius=2.0,
-        timeout_s=35.0,
-        thought=_clip_thought(f"Moving to {item_name}"),
-    )
-    await bot.mine_nearest(
-        resource=item_name,
-        count=delta,
-        timeout_s=max(25.0, delta * 3.0),
-        thought=_clip_thought(f"Mining {delta}x {item_name}"),
+    await _mine_resource_resilient(
+        client,
+        agent_id,
+        item_name,
+        needed,
+        patch,
+        thought=f"Gathering {item_name}",
     )
 
 
@@ -1645,21 +2001,13 @@ async def _ensure_stone_furnace(client: FactorioAgentClient, agent_id: str) -> N
     if int(inv.get("stone-furnace", 0)) >= 1:
         return
     bot = client.agent(agent_id)
-    stone_have = int(inv.get("stone", 0))
-    if stone_have < 5:
-        stone_patch = await _find_resource_patch(client, agent_id, "stone")
-        await bot.move_to(
-            stone_patch["nearest_tile"]["x"],
-            stone_patch["nearest_tile"]["y"],
-            radius=2.0,
-            timeout_s=35.0,
+    if int(inv.get("stone", 0)) < 5:
+        await _mine_resource_resilient(
+            client,
+            agent_id,
+            "stone",
+            5,
             thought="Mining stone for furnace",
-        )
-        await bot.mine_nearest(
-            resource="stone",
-            count=5 - stone_have,
-            timeout_s=35.0,
-            thought="Gathering stone",
         )
     await bot.craft_item(
         "stone-furnace",
@@ -1667,6 +2015,124 @@ async def _ensure_stone_furnace(client: FactorioAgentClient, agent_id: str) -> N
         timeout_s=20.0,
         thought="Crafting stone-furnace",
     )
+
+
+def _boiler_water_ports(
+    bx: float,
+    by: float,
+    bdir: str,
+) -> tuple[tuple[tuple[float, float], tuple[float, float]], tuple[tuple[float, float], tuple[float, float]]]:
+    """Return ((ext_port_1, int_port_1), (ext_port_2, int_port_2)) for Factorio 2.1 boiler water inlets."""
+    if bdir == "north":
+        return (
+            ((bx - 2.0, by + 0.5), (bx - 1.0, by + 0.5)),
+            ((bx + 2.0, by + 0.5), (bx + 1.0, by + 0.5)),
+        )
+    if bdir == "south":
+        return (
+            ((bx + 2.0, by - 0.5), (bx + 1.0, by - 0.5)),
+            ((bx - 2.0, by - 0.5), (bx - 1.0, by - 0.5)),
+        )
+    if bdir == "east":
+        return (
+            ((bx - 0.5, by - 2.0), (bx - 0.5, by - 1.0)),
+            ((bx - 0.5, by + 2.0), (bx - 0.5, by + 1.0)),
+        )
+    # west
+    return (
+        ((bx + 0.5, by + 2.0), (bx + 0.5, by + 1.0)),
+        ((bx + 0.5, by - 2.0), (bx + 0.5, by - 1.0)),
+    )
+
+
+def _rect_tile_centers(cx: float, cy: float, width: int, height: int) -> set[tuple[float, float]]:
+    """Return the set of 1x1 tile centers covered by an axis-aligned width x height entity."""
+    min_x = cx - (width / 2.0) + 0.5
+    min_y = cy - (height / 2.0) + 0.5
+    return {
+        (round(min_x + ix, 1), round(min_y + iy, 1))
+        for ix in range(width)
+        for iy in range(height)
+    }
+
+
+def _boiler_occupied_tiles(bx: float, by: float, bdir: str) -> set[tuple[float, float]]:
+    if bdir in ("north", "south"):
+        return _rect_tile_centers(bx, by, 3, 2)
+    return _rect_tile_centers(bx, by, 2, 3)
+
+
+def _steam_engine_occupied_tiles(ex: float, ey: float, edir: str) -> set[tuple[float, float]]:
+    if edir in ("north", "south"):
+        return _rect_tile_centers(ex, ey, 3, 5)
+    return _rect_tile_centers(ex, ey, 5, 3)
+
+
+async def _plan_pipe_route(
+    bot: Any,
+    start_tile: tuple[float, float],
+    target_tiles: set[tuple[float, float]],
+    blocked_tiles: set[tuple[float, float]],
+    pipe_ok_cache: dict[tuple[float, float], bool],
+    *,
+    max_len: int = 12,
+) -> list[tuple[float, float]] | None:
+    """BFS a valid 1x1 pipe path from pump output tile `start_tile` to any tile in `target_tiles`."""
+    start = (round(start_tile[0], 1), round(start_tile[1], 1))
+    targets = {(round(tx, 1), round(ty, 1)) for tx, ty in target_tiles}
+    blocked = {(round(bx, 1), round(by, 1)) for bx, by in blocked_tiles}
+
+    if start in blocked:
+        return None
+
+    async def _can_place_pipe(tile: tuple[float, float]) -> bool:
+        if tile in blocked:
+            return False
+        cached = pipe_ok_cache.get(tile)
+        if cached is not None:
+            return cached
+        chk = (await bot.check_placement("pipe", tile[0], tile[1]))["data"]
+        ok = bool(chk.get("can_place"))
+        pipe_ok_cache[tile] = ok
+        return ok
+
+    if not await _can_place_pipe(start):
+        return None
+    if start in targets:
+        return [start]
+
+    queue: collections.deque[tuple[tuple[float, float], list[tuple[float, float]]]] = collections.deque(
+        [(start, [start])]
+    )
+    visited: set[tuple[float, float]] = {start}
+    expansions = 0
+    while queue and expansions < 120:
+        cur, path = queue.popleft()
+        expansions += 1
+        if len(path) >= max_len:
+            continue
+        cx, cy = cur
+        # Sort neighbors toward nearest target for fast convergence
+        neighbors = [
+            (round(cx + 1.0, 1), cy),
+            (round(cx - 1.0, 1), cy),
+            (cx, round(cy + 1.0, 1)),
+            (cx, round(cy - 1.0, 1)),
+        ]
+        neighbors.sort(
+            key=lambda n: min(abs(n[0] - t[0]) + abs(n[1] - t[1]) for t in targets)
+        )
+        for nxt in neighbors:
+            if nxt in visited or nxt in blocked:
+                continue
+            visited.add(nxt)
+            if not await _can_place_pipe(nxt):
+                continue
+            new_path = [*path, nxt]
+            if nxt in targets:
+                return new_path
+            queue.append((nxt, new_path))
+    return None
 
 
 class GeminiSwarmRunner:
@@ -1830,6 +2296,10 @@ class GeminiSwarmRunner:
                                 self.state.llm_frozen = True
                             elif ctrl.get("policy_mode") == "gemini" and not ctrl.get("llm_frozen"):
                                 self.state.llm_frozen = False
+                            if ctrl.get("budget_cap_usd") is not None:
+                                self.state.budget_cap_usd = float(ctrl["budget_cap_usd"])
+                            if ctrl.get("max_rpm") is not None:
+                                self.state.max_rpm = int(ctrl["max_rpm"])
         except (asyncio.CancelledError, FactorioApiError):
             pass
 
@@ -1842,6 +2312,10 @@ class GeminiSwarmRunner:
                     self.state.llm_frozen = bool(ctrl.get("llm_frozen", False)) or (
                         ctrl.get("policy_mode") == "heuristic"
                     )
+                    if ctrl.get("budget_cap_usd") is not None:
+                        self.state.budget_cap_usd = float(ctrl["budget_cap_usd"])
+                    if ctrl.get("max_rpm") is not None:
+                        self.state.max_rpm = int(ctrl["max_rpm"])
                     gv = int(ctrl.get("goal_version") or 1)
                     goal_text = str(ctrl.get("goal") or "").strip()
                     if goal_text and gv > self.state.control_goal_version:
@@ -2039,6 +2513,10 @@ class GeminiSwarmRunner:
                     frozen = self._is_llm_effectively_frozen()
                     if self._coord_llm is not None and not frozen:
                         used_llm = True
+                        if hasattr(self._coord_llm, "budget_cap_usd"):
+                            self._coord_llm.budget_cap_usd = self.state.budget_cap_usd
+                        if hasattr(self._coord_llm, "max_rpm"):
+                            self._coord_llm.max_rpm = self.state.max_rpm
                         try:
                             patch = await self._coord_llm.propose_patch(
                                 packet,
@@ -2188,6 +2666,41 @@ class GeminiSwarmRunner:
             self.reconciler.mark_manual_done("M0_recon")
         await self._reconcile_and_escalate(client, fresh=True, force_publish=True)
 
+    async def _ensure_zone_reservation(
+        self,
+        client: FactorioAgentClient,
+        agent_id: str,
+        *,
+        label: str,
+        area: dict[str, dict[str, float]],
+        task_key: str,
+        strict: bool = True,
+        ttl_s: float = 300.0,
+    ) -> str | None:
+        """Reuse/renew an existing reservation for `agent_id` instead of leaking duplicates on retry."""
+        existing_id = self.state.reservations.get(agent_id)
+        if existing_id:
+            try:
+                await client.renew_reservation(existing_id, ttl_s=ttl_s)
+                return existing_id
+            except FactorioApiError:
+                self.state.reservations.pop(agent_id, None)
+
+        bot = client.agent(agent_id)
+        try:
+            res = await bot.reserve_zone(
+                label=label,
+                area=area,
+                task_key=task_key,
+                strict=strict,
+                ttl_s=ttl_s,
+            )
+            rid = str(res["reservation"]["reservation_id"])
+            self.state.reservations[agent_id] = rid
+            return rid
+        except FactorioApiError:
+            return None
+
     async def _deposit_plates_to_depot(
         self,
         client: FactorioAgentClient,
@@ -2207,25 +2720,31 @@ class GeminiSwarmRunner:
             if eunit != furnace_unit:
                 furnace_targets.append((eunit, extra.get("pos")))
         for f_unit, f_pos in furnace_targets:
-            try:
-                await bot.take_items(
-                    plate_name,
-                    count=100,
-                    unit_number=f_unit,
-                    inventory="output",
-                    thought=_clip_thought(f"Collecting {plate_name}"),
-                )
-            except FactorioApiError as exc:
-                if exc.code == "OUT_OF_REACH" and f_pos is not None:
-                    await bot.move_to(f_pos[0], f_pos[1], radius=4.0, timeout_s=20.0)
-                    with contextlib.suppress(FactorioApiError):
-                        await bot.take_items(
-                            plate_name,
-                            count=100,
-                            unit_number=f_unit,
-                            inventory="output",
+            for _ in range(3):
+                try:
+                    res = await bot.take_items(
+                        plate_name,
+                        count=100,
+                        unit_number=f_unit,
+                        inventory="output",
+                        thought=_clip_thought(f"Collecting {plate_name}"),
+                    )
+                    taken = int((res.get("data") or {}).get("taken") or 0)
+                    if taken < 100:
+                        break
+                except FactorioApiError as exc:
+                    if exc.code == "OUT_OF_REACH" and f_pos is not None:
+                        await _move_to_resilient(
+                            client,
+                            agent_id,
+                            f_pos[0],
+                            f_pos[1],
+                            radius=4.0,
+                            timeout_s=20.0,
                             thought=_clip_thought(f"Collecting {plate_name}"),
                         )
+                        continue
+                    break
         st = await bot.get_state()
         inv = st.get("inventory") or {}
         dx, dy = self.state.depot["position"]
@@ -2235,7 +2754,15 @@ class GeminiSwarmRunner:
             if int(inv.get(item, 0)) > 0
         ]
         if to_deposit:
-            await bot.move_to(dx, dy, radius=3.5, timeout_s=30.0, thought="Hauling to Shared Depot")
+            await _move_to_resilient(
+                client,
+                agent_id,
+                dx,
+                dy,
+                radius=3.5,
+                timeout_s=30.0,
+                thought="Hauling to Shared Depot",
+            )
             for item, qty in to_deposit:
                 with contextlib.suppress(FactorioApiError):
                     await bot.insert_items(
@@ -2277,7 +2804,15 @@ class GeminiSwarmRunner:
                 # 1. Check Shared Depot first
                 if self.state.depot:
                     dx, dy = self.state.depot["position"]
-                    await bot.move_to(dx, dy, radius=4.0, timeout_s=30.0, thought="Withdrawing from Depot")
+                    await _move_to_resilient(
+                        client,
+                        agent_id,
+                        dx,
+                        dy,
+                        radius=4.0,
+                        timeout_s=30.0,
+                        thought="Withdrawing from Depot",
+                    )
                     with contextlib.suppress(FactorioApiError):
                         await bot.take_items(
                             item_name,
@@ -2303,7 +2838,15 @@ class GeminiSwarmRunner:
                     for f_unit, (fx, fy) in furnace_list:
                         if have >= target_qty:
                             break
-                        await bot.move_to(fx, fy, radius=4.0, timeout_s=30.0, thought=_clip_thought(f"Fetching {item_name}"))
+                        await _move_to_resilient(
+                            client,
+                            agent_id,
+                            fx,
+                            fy,
+                            radius=4.0,
+                            timeout_s=30.0,
+                            thought=_clip_thought(f"Fetching {item_name}"),
+                        )
                         with contextlib.suppress(FactorioApiError):
                             await bot.take_items(
                                 item_name,
@@ -2347,170 +2890,204 @@ class GeminiSwarmRunner:
         other_area = _patch_zone_area(other_patch, pad=2.0)
         if _boxes_overlap(area, other_area):
             area = _patch_zone_area(ore_patch, pad=0.0)
-        with contextlib.suppress(FactorioApiError):
-            res = await bot.reserve_zone(
-                label=f"{plate_name} zone",
-                area=area,
-                task_key=milestone_id,
-                strict=True,
-                ttl_s=300.0,
-            )
-            self.state.reservations[agent_id] = res["reservation"]["reservation_id"]
+        await self._ensure_zone_reservation(
+            client,
+            agent_id,
+            label=f"{plate_name} zone",
+            area=area,
+            task_key=milestone_id,
+            strict=True,
+            ttl_s=300.0,
+        )
 
-        use_extra_furnaces = target_plates >= 20 and "stone" in self.state.patches
-        if use_extra_furnaces:
-            stone_patch = self.state.patches["stone"]
+        existing_site = self.state.sites.get(agent_id)
+        if existing_site is None:
+            use_extra_furnaces = target_plates >= 20 and "stone" in self.state.patches
+            if use_extra_furnaces:
+                st_stone = await bot.get_state()
+                inv_stone = st_stone.get("inventory") or {}
+                extra_furnaces_held = max(0, int(inv_stone.get("stone-furnace", 0)) - 1)
+                stone_needed = max(0, 10 - extra_furnaces_held * 5)
+                if int(inv_stone.get("stone", 0)) < stone_needed:
+                    await _wait_if_paused(client, agent_id, self._stop_event)
+                    await _mine_resource_resilient(
+                        client,
+                        agent_id,
+                        "stone",
+                        stone_needed,
+                        self.state.patches.get("stone"),
+                        timeout_s=45.0,
+                        thought="Stone run for extra furnaces",
+                    )
+
+            # Give >=5 coal per furnace + >=3 for drill so smelting never stalls mid-target.
+            coal_amount = 10 if not use_extra_furnaces else 18
             await _wait_if_paused(client, agent_id, self._stop_event)
-            await bot.move_to(
-                stone_patch["nearest_tile"]["x"],
-                stone_patch["nearest_tile"]["y"],
-                radius=2.0,
+            await _mine_resource_resilient(
+                client,
+                agent_id,
+                "coal",
+                coal_amount,
+                coal_patch,
+                timeout_s=50.0,
+                thought=f"Coal run ({plate_name})",
+            )
+
+            await _wait_if_paused(client, agent_id, self._stop_event)
+            await _move_to_resilient(
+                client,
+                agent_id,
+                float(ore_patch["nearest_tile"]["x"]),
+                float(ore_patch["nearest_tile"]["y"]),
+                radius=3.5,
                 timeout_s=35.0,
-                thought="Stone run for extra furnaces",
+                thought=f"Heading to {ore_name}",
             )
-            await bot.mine_nearest(
-                resource="stone",
-                count=10,
-                timeout_s=45.0,
-                thought="Mining 10x stone",
+            pair = await _find_drill_and_furnace_pair(client, agent_id, ore_patch)
+            if pair is None:
+                raise RuntimeError(f"{agent_id}: no valid drill+furnace placement on {ore_name}")
+            (dx, dy), drill_dir, (fx, fy) = pair
+
+            await _move_to_resilient(
+                client,
+                agent_id,
+                (dx + fx) / 2.0,
+                (dy + fy) / 2.0,
+                radius=4.0,
+                timeout_s=25.0,
+                thought=f"Building {plate_name} line",
             )
 
-        coal_target = coal_patch["nearest_tile"] if ore_name == "iron-ore" else coal_patch["center"]
-        coal_amount = 8 if target_plates <= 15 else 10
-        await _wait_if_paused(client, agent_id, self._stop_event)
-
-        await bot.move_to(
-            coal_target["x"],
-            coal_target["y"],
-            radius=1.8,
-            timeout_s=35.0,
-            thought=_clip_thought(f"Coal run ({plate_name})"),
-        )
-        await bot.mine_nearest(
-            resource="coal",
-            count=coal_amount,
-            timeout_s=50.0,
-            thought="Mining coal for smelting",
-        )
-
-        await _wait_if_paused(client, agent_id, self._stop_event)
-        await bot.move_to(
-            ore_patch["nearest_tile"]["x"],
-            ore_patch["nearest_tile"]["y"],
-            radius=2.0,
-            timeout_s=35.0,
-            thought=_clip_thought(f"Heading to {ore_name}"),
-        )
-        pair = await _find_drill_and_furnace_pair(client, agent_id, ore_patch)
-        if pair is None:
-            raise RuntimeError(f"{agent_id}: no valid drill+furnace placement on {ore_name}")
-        (dx, dy), drill_dir, (fx, fy) = pair
-
-        await bot.move_to(
-            (dx + fx) / 2.0,
-            (dy + fy) / 2.0,
-            radius=4.0,
-            timeout_s=25.0,
-            thought=_clip_thought(f"Building {plate_name} line"),
-        )
-
-        await _ensure_stone_furnace(client, agent_id)
-        drill = (
-            await bot.place_entity(
-                "burner-mining-drill",
-                dx,
-                dy,
-                direction=drill_dir,  # type: ignore[arg-type]
-                thought=_clip_thought(f"Placing {ore_name} drill"),
-            )
-        )["data"]
-        drill_unit = int(drill["unit_number"])
-
-        furnace = (
-            await bot.place_entity(
-                "stone-furnace",
-                fx,
-                fy,
-                direction="north",
-                thought=_clip_thought(f"Placing {plate_name} furnace"),
-            )
-        )["data"]
-        furnace_unit = int(furnace["unit_number"])
-
-        fuel_drill = 4
-        fuel_primary = 4 if not use_extra_furnaces else 2
-        await bot.insert_items("coal", count=fuel_drill, unit_number=drill_unit, inventory="fuel", thought="Fueling drill")
-        await bot.insert_items("coal", count=fuel_primary, unit_number=furnace_unit, inventory="fuel", thought="Fueling furnace")
-
-        extra_furnaces: list[dict[str, Any]] = []
-        if use_extra_furnaces:
-            st_now = await bot.get_state()
-            stone_have = int((st_now.get("inventory") or {}).get("stone", 0))
-            to_craft = min(2, stone_have // 5)
-            if to_craft > 0:
-                await bot.craft_item(
-                    "stone-furnace",
-                    count=to_craft,
-                    timeout_s=15.0,
-                    thought=f"Crafting {to_craft}x extra furnace",
+            await _ensure_stone_furnace(client, agent_id)
+            drill = (
+                await bot.place_entity(
+                    "burner-mining-drill",
+                    dx,
+                    dy,
+                    direction=drill_dir,  # type: ignore[arg-type]
+                    thought=_clip_thought(f"Placing {ore_name} drill"),
                 )
-                for ox, oy in (
-                    (2.0, 0.0),
-                    (-2.0, 0.0),
-                    (0.0, 2.0),
-                    (0.0, -2.0),
-                    (2.0, 2.0),
-                    (-2.0, 2.0),
-                    (2.0, -2.0),
-                    (-2.0, -2.0),
-                    (4.0, 0.0),
-                    (-4.0, 0.0),
-                ):
-                    if len(extra_furnaces) >= to_craft:
-                        break
-                    ex, ey = fx + ox, fy + oy
-                    chk = (await bot.check_placement("stone-furnace", ex, ey, direction="north"))["data"]
-                    if not chk.get("can_place"):
-                        continue
-                    try:
-                        ef = (
-                            await bot.place_entity(
-                                "stone-furnace",
-                                ex,
-                                ey,
-                                direction="north",
-                                thought="Placed extra furnace",
-                            )
-                        )["data"]
-                    except FactorioApiError:
-                        continue
-                    eunit = int(ef["unit_number"])
-                    with contextlib.suppress(FactorioApiError):
-                        await bot.insert_items("coal", count=2, unit_number=eunit, inventory="fuel", thought="Fueling extra furnace")
-                    extra_furnaces.append({"unit_number": eunit, "pos": (ex, ey)})
+            )["data"]
+            drill_unit = int(drill["unit_number"])
 
-        self.state.sites[agent_id] = {
-            "drill_unit": drill_unit,
-            "drill_pos": (dx, dy),
-            "drill_dir": drill_dir,
-            "furnace_unit": furnace_unit,
-            "furnace_pos": (fx, fy),
-            "extra_furnaces": extra_furnaces,
-        }
+            furnace = (
+                await bot.place_entity(
+                    "stone-furnace",
+                    fx,
+                    fy,
+                    direction="north",
+                    thought=_clip_thought(f"Placing {plate_name} furnace"),
+                )
+            )["data"]
+            furnace_unit = int(furnace["unit_number"])
+
+            drill_coal = 5 if not use_extra_furnaces else 3
+            await bot.insert_items("coal", count=drill_coal, unit_number=drill_unit, inventory="fuel", thought="Fueling drill")
+            await bot.insert_items("coal", count=5, unit_number=furnace_unit, inventory="fuel", thought="Fueling furnace")
+
+            extra_furnaces: list[dict[str, Any]] = []
+            if use_extra_furnaces:
+                st_now = await bot.get_state()
+                stone_have = int((st_now.get("inventory") or {}).get("stone", 0))
+                to_craft = min(2, stone_have // 5)
+                if to_craft > 0:
+                    await bot.craft_item(
+                        "stone-furnace",
+                        count=to_craft,
+                        timeout_s=15.0,
+                        thought=f"Crafting {to_craft}x extra furnace",
+                    )
+                    for ox, oy in (
+                        (2.0, 0.0),
+                        (-2.0, 0.0),
+                        (0.0, 2.0),
+                        (0.0, -2.0),
+                        (2.0, 2.0),
+                        (-2.0, 2.0),
+                        (2.0, -2.0),
+                        (-2.0, -2.0),
+                        (4.0, 0.0),
+                        (-4.0, 0.0),
+                    ):
+                        if len(extra_furnaces) >= to_craft:
+                            break
+                        ex, ey = fx + ox, fy + oy
+                        chk = (await bot.check_placement("stone-furnace", ex, ey, direction="north"))["data"]
+                        if not chk.get("can_place"):
+                            continue
+                        try:
+                            ef = (
+                                await bot.place_entity(
+                                    "stone-furnace",
+                                    ex,
+                                    ey,
+                                    direction="north",
+                                    thought="Placed extra furnace",
+                                )
+                            )["data"]
+                        except FactorioApiError:
+                            continue
+                        eunit = int(ef["unit_number"])
+                        with contextlib.suppress(FactorioApiError):
+                            await bot.insert_items("coal", count=5, unit_number=eunit, inventory="fuel", thought="Fueling extra furnace")
+                        extra_furnaces.append({"unit_number": eunit, "pos": (ex, ey)})
+
+            self.state.sites[agent_id] = {
+                "drill_unit": drill_unit,
+                "drill_pos": (dx, dy),
+                "drill_dir": drill_dir,
+                "furnace_unit": furnace_unit,
+                "furnace_pos": (fx, fy),
+                "extra_furnaces": extra_furnaces,
+            }
+        else:
+            furnace_unit = int(existing_site["furnace_unit"])
+            extra_furnaces = list(existing_site.get("extra_furnaces") or [])
 
         # For larger plate targets (steam_power/red_science/automation), hand-mine ore
         # into the extra furnaces in parallel with the burner drill to triple smelting throughput.
         baseline = int(self.reconciler.production_baseline.get(plate_name, 0))
-        deadline = time.monotonic() + 140.0
+        deadline = time.monotonic() + (180.0 if target_plates >= 80 else 140.0)
+        loop_iter = 0
+        last_delta = 0
         while not self._stop_event.is_set() and time.monotonic() < deadline:
+            loop_iter += 1
             await _wait_if_paused(client, agent_id, self._stop_event)
-            if extra_furnaces:
-                batch_ore = 3 * len(extra_furnaces)
+
+            # Periodically check & refuel furnaces for large targets so smelting never stalls
+            if loop_iter % 4 == 0:
+                site_now = self.state.sites.get(agent_id) or {}
+                all_furnaces: list[tuple[int, tuple[float, float] | None]] = [
+                    (furnace_unit, site_now.get("furnace_pos"))
+                ]
+                for ef in extra_furnaces:
+                    all_furnaces.append((int(ef["unit_number"]), ef.get("pos")))
+                for f_unit, f_pos in all_furnaces:
+                    with contextlib.suppress(FactorioApiError):
+                        info = (await bot.inspect_entity(unit_number=f_unit))["data"]
+                        fuel_map = (info.get("inventories") or {}).get("fuel") or {}
+                        if sum(int(v) for v in fuel_map.values()) < 2:
+                            st_c = await bot.get_state()
+                            if int((st_c.get("inventory") or {}).get("coal", 0)) < 5:
+                                await _mine_resource_resilient(
+                                    client,
+                                    agent_id,
+                                    "coal",
+                                    10,
+                                    coal_patch,
+                                    thought="Refueling coal run",
+                                )
+                            if f_pos is not None:
+                                await _move_to_resilient(client, agent_id, f_pos[0], f_pos[1], radius=4.0, timeout_s=20.0)
+                            await bot.insert_items("coal", count=5, unit_number=f_unit, inventory="fuel", thought="Refueling furnace")
+
+            if extra_furnaces and (target_plates - last_delta) > 4:
+                batch_ore = min(3 * len(extra_furnaces), max(2, target_plates - last_delta))
                 try:
                     await bot.mine_nearest(
                         resource=ore_name,
                         count=batch_ore,
-                        radius=12.0,
+                        radius=14.0,
                         timeout_s=30.0,
                         thought=_clip_thought(f"Hand-mining {ore_name}"),
                     )
@@ -2532,7 +3109,7 @@ class GeminiSwarmRunner:
                         except FactorioApiError as exc:
                             if exc.code == "OUT_OF_REACH":
                                 efx, efy = ef["pos"]
-                                await bot.move_to(efx, efy, radius=4.0, timeout_s=15.0)
+                                await _move_to_resilient(client, agent_id, efx, efy, radius=4.0, timeout_s=15.0)
                                 with contextlib.suppress(FactorioApiError):
                                     await bot.insert_items(
                                         ore_name,
@@ -2545,15 +3122,20 @@ class GeminiSwarmRunner:
                 except FactorioApiError:
                     await bot.wait_ticks(ticks=120, timeout_s=10.0, thought=_clip_thought(f"Smelting {plate_name}"))
             else:
-                await bot.wait_ticks(ticks=180, timeout_s=12.0, thought=_clip_thought(f"Smelting {plate_name}"))
+                await bot.wait_ticks(ticks=120, timeout_s=12.0, thought=_clip_thought(f"Smelting {plate_name}"))
             tel = await self._reconcile_and_escalate(client, fresh=True)
             produced_total = int(tel.get("production", {}).get("items_produced_total", {}).get(plate_name, 0))
-            delta = max(0, produced_total - baseline)
-            if delta >= target_plates:
+            last_delta = max(0, produced_total - baseline)
+            if last_delta >= target_plates:
                 break
 
         if self.preset != "smelting":
             await self._deposit_plates_to_depot(client, agent_id, plate_name, furnace_unit)
+
+        rid = self.state.reservations.pop(agent_id, None)
+        if rid:
+            with contextlib.suppress(FactorioApiError):
+                await client.release_reservation(rid)
 
         await self._reconcile_and_escalate(client, fresh=True, force_publish=True)
 
@@ -2585,7 +3167,7 @@ class GeminiSwarmRunner:
             self.state.depot_stocked.add("raw_bundle")
 
     async def _run_steam_power_milestone(self, client: FactorioAgentClient, agent_id: str) -> None:
-        """Build real offshore-pump + boiler + steam-engine + small-electric-pole and verify electric_network_id."""
+        """Build plumbed offshore-pump -> pipe(s) -> boiler (fueled) -> steam-engine + pole & verify grid."""
         bot = client.agent(agent_id)
         await _wait_if_paused(client, agent_id, self._stop_event)
         await bot.say("Power engineer online — gathering materials for steam power!", thought="Starting steam power")
@@ -2598,43 +3180,53 @@ class GeminiSwarmRunner:
             for b in ("offshore-pump", "boiler", "steam-engine", "small-electric-pole")
             if int(inv_init.get(b, 0)) < 1
         ]
-        if needed_buildings:
-            # Withdraw plates from Shared Depot / furnaces, and also pull pre-stocked stone/wood/coal from Depot!
-            await self._withdraw_plates_for_specialist(
-                client,
-                agent_id,
-                {"iron-plate": 44, "copper-plate": 4},
-            )
-            if self.state.depot:
-                dx, dy = self.state.depot["position"]
-                await bot.move_to(dx, dy, radius=4.0, timeout_s=25.0, thought="Pulling fuel & stone")
-                for raw_item, raw_qty in (("stone", 5), ("wood", 2), ("coal", 6)):
-                    with contextlib.suppress(FactorioApiError):
-                        await bot.take_items(
-                            raw_item,
-                            count=raw_qty,
-                            unit_number=int(self.state.depot["unit_number"]),
-                            inventory="chest",
-                            thought=_clip_thought(f"Taking {raw_item}"),
-                        )
-            if "boiler" in needed_buildings:
-                await _ensure_raw_resource(client, agent_id, "stone", 5, self.state.patches)
-            if "small-electric-pole" in needed_buildings:
-                await _ensure_raw_resource(client, agent_id, "wood", 2, self.state.patches)
-            await _ensure_raw_resource(client, agent_id, "coal", 6, self.state.patches)
+        # Reserve up to 14 extra iron-plate for connecting pipes from offshore-pump -> boiler.
+        needed_iron = 56 if needed_buildings else max(0, 14 - int(inv_init.get("pipe", 0)))
+        needed_copper = 4 if needed_buildings else 0
+        if needed_iron > 0 or needed_copper > 0:
+            withdraw_req: dict[str, int] = {}
+            if needed_iron > 0:
+                withdraw_req["iron-plate"] = needed_iron
+            if needed_copper > 0:
+                withdraw_req["copper-plate"] = needed_copper
+            await self._withdraw_plates_for_specialist(client, agent_id, withdraw_req)
 
-            # Craft remaining power buildings bottom-up with craft_tree!
-            for building in needed_buildings:
-                await craft_tree(bot, building, 1)
+        if self.state.depot:
+            dx, dy = self.state.depot["position"]
+            await _move_to_resilient(client, agent_id, dx, dy, radius=4.0, timeout_s=25.0, thought="Pulling fuel & stone")
+            for raw_item, raw_qty in (("stone", 5), ("wood", 2), ("coal", 6)):
+                with contextlib.suppress(FactorioApiError):
+                    await bot.take_items(
+                        raw_item,
+                        count=raw_qty,
+                        unit_number=int(self.state.depot["unit_number"]),
+                        inventory="chest",
+                        thought=_clip_thought(f"Taking {raw_item}"),
+                    )
+        if "boiler" in needed_buildings:
+            await _ensure_raw_resource(client, agent_id, "stone", 5, self.state.patches)
+        if "small-electric-pole" in needed_buildings:
+            await _ensure_raw_resource(client, agent_id, "wood", 2, self.state.patches)
+        await _ensure_raw_resource(client, agent_id, "coal", 6, self.state.patches)
+
+        # Craft remaining power buildings bottom-up with craft_tree!
+        for building in needed_buildings:
+            await craft_tree(bot, building, 1)
 
         water_edges = self.state.water_edges or await _find_water_edges(client, agent_id)
         if not water_edges:
             raise RuntimeError(f"{agent_id}: scan_water_edges returned 0 shoreline placements")
 
-        # Choose a reachable shoreline placement where we can place offshore-pump + nearby boiler + steam-engine + pole
-        chosen_pump: dict[str, Any] | None = None
-        px = py = ox = oy = 0.0
-        pdir = "north"
+        # Choose a reachable shoreline placement where offshore-pump + boiler + steam-engine
+        # can be physically plumbed (direct coupling or BFS pipe route from pump output to boiler water port).
+        orientations: tuple[tuple[str, str, float, float], ...] = (
+            ("north", "north", 0.0, -3.5),
+            ("south", "south", 0.0, 3.5),
+            ("east", "east", 3.5, 0.0),
+            ("west", "west", -3.5, 0.0),
+        )
+
+        chosen_plan: dict[str, Any] | None = None
         for edge in water_edges:
             ppos = edge["position"]
             cand_dir = str(edge["direction"])
@@ -2643,7 +3235,9 @@ class GeminiSwarmRunner:
                 continue
             cand_out = edge.get("output_position") or ppos
             try:
-                await bot.move_to(
+                await _move_to_resilient(
+                    client,
+                    agent_id,
                     float(cand_out["x"]),
                     float(cand_out["y"]),
                     radius=4.5,
@@ -2652,71 +3246,136 @@ class GeminiSwarmRunner:
                 )
             except FactorioApiError:
                 continue
-            chosen_pump = edge
-            px, py = float(ppos["x"]), float(ppos["y"])
-            ox, oy = float(cand_out["x"]), float(cand_out["y"])
-            pdir = cand_dir
-            break
-        if chosen_pump is None:
-            raise RuntimeError(f"{agent_id}: no reachable valid offshore-pump shoreline placement found")
 
+            px, py = round(float(ppos["x"]), 1), round(float(ppos["y"]), 1)
+            ox, oy = round(float(cand_out["x"]), 1), round(float(cand_out["y"]), 1)
+            pipe_ok_cache: dict[tuple[float, float], bool] = {}
+
+            for radius in range(1, 9):
+                if chosen_plan is not None:
+                    break
+                for dx in range(-radius, radius + 1):
+                    if chosen_plan is not None:
+                        break
+                    for dy in range(-radius, radius + 1):
+                        if chosen_plan is not None:
+                            break
+                        if max(abs(dx), abs(dy)) != radius:
+                            continue
+                        for bdir, edir, ex_off, ey_off in orientations:
+                            bx = math.floor(ox + dx) + (0.5 if bdir in ("north", "south") else 0.0)
+                            by = math.floor(oy + dy) + (0.0 if bdir in ("north", "south") else 0.5)
+                            ex, ey = bx + ex_off, by + ey_off
+
+                            boiler_tiles = _boiler_occupied_tiles(bx, by, bdir)
+                            engine_tiles = _steam_engine_occupied_tiles(ex, ey, edir)
+                            if (px, py) in boiler_tiles or (px, py) in engine_tiles:
+                                continue
+
+                            bchk = (await bot.check_placement("boiler", bx, by, direction=bdir))["data"]  # type: ignore[arg-type]
+                            if not bchk.get("can_place"):
+                                continue
+                            echk = (await bot.check_placement("steam-engine", ex, ey, direction=edir))["data"]  # type: ignore[arg-type]
+                            if not echk.get("can_place"):
+                                continue
+
+                            ports = _boiler_water_ports(bx, by, bdir)
+                            # Check 0-pipe direct coupling: pump sits on exterior water port and outputs into interior water port
+                            direct_coupled = any(
+                                (round(ext_p[0], 1), round(ext_p[1], 1)) == (px, py)
+                                and (round(int_p[0], 1), round(int_p[1], 1)) == (ox, oy)
+                                for ext_p, int_p in ports
+                            )
+                            if direct_coupled:
+                                pipe_path: list[tuple[float, float]] | None = []
+                            else:
+                                blocked = {(px, py)} | boiler_tiles | engine_tiles
+                                target_ports = {
+                                    (round(ext_p[0], 1), round(ext_p[1], 1)) for ext_p, _ in ports
+                                }
+                                pipe_path = await _plan_pipe_route(
+                                    bot,
+                                    (ox, oy),
+                                    target_ports,
+                                    blocked,
+                                    pipe_ok_cache,
+                                    max_len=12,
+                                )
+                            if pipe_path is None:
+                                continue
+
+                            chosen_plan = {
+                                "pump_pos": (px, py),
+                                "pump_dir": cand_dir,
+                                "pump_out": (ox, oy),
+                                "boiler_pos": (bx, by),
+                                "boiler_dir": bdir,
+                                "engine_pos": (ex, ey),
+                                "engine_dir": edir,
+                                "pipe_path": pipe_path,
+                                "direct_coupled": direct_coupled,
+                            }
+                            break
+            if chosen_plan is not None:
+                break
+
+        if chosen_plan is None:
+            raise RuntimeError(f"{agent_id}: could not find plumbed offshore-pump -> boiler -> steam-engine layout")
+
+        px, py = chosen_plan["pump_pos"]
+        pdir = chosen_plan["pump_dir"]
+        bx, by = chosen_plan["boiler_pos"]
+        boiler_dir = chosen_plan["boiler_dir"]
+        ex, ey = chosen_plan["engine_pos"]
+        engine_dir = chosen_plan["engine_dir"]
+        pipe_path: list[tuple[float, float]] = list(chosen_plan["pipe_path"])
+
+        # Craft exact number of pipes required for the planned water line
+        if pipe_path:
+            st_p = await bot.get_state()
+            pipes_have = int((st_p.get("inventory") or {}).get("pipe", 0))
+            pipes_needed = max(0, len(pipe_path) - pipes_have)
+            if pipes_needed > 0:
+                iron_have = int((st_p.get("inventory") or {}).get("iron-plate", 0))
+                if iron_have < pipes_needed:
+                    await self._withdraw_plates_for_specialist(
+                        client,
+                        agent_id,
+                        {"iron-plate": pipes_needed},
+                    )
+                await craft_tree(bot, "pipe", pipes_needed)
+
+        await _move_to_resilient(client, agent_id, px, py, radius=4.5, timeout_s=30.0, thought="Placing offshore-pump")
         pump_data = (
             await bot.place_entity("offshore-pump", px, py, direction=pdir, thought="Placed offshore-pump")  # type: ignore[arg-type]
         )["data"]
         pump_unit = int(pump_data["unit_number"])
 
-        # Try adjacent aligned boiler + steam-engine pairs around the shore output
-        boiler_pos: tuple[float, float] | None = None
-        boiler_dir: str = "north"
-        engine_pos: tuple[float, float] | None = None
-        engine_dir: str = "north"
+        pipe_units: list[int] = []
+        for pipe_x, pipe_y in pipe_path:
+            try:
+                pdata = (
+                    await bot.place_entity("pipe", pipe_x, pipe_y, direction="north", thought="Plumbing water pipe")
+                )["data"]
+            except FactorioApiError as exc:
+                if exc.code == "OUT_OF_REACH":
+                    await _move_to_resilient(client, agent_id, pipe_x, pipe_y, radius=4.5, timeout_s=20.0, thought="Moving to place pipe")
+                    pdata = (
+                        await bot.place_entity("pipe", pipe_x, pipe_y, direction="north", thought="Plumbing water pipe")
+                    )["data"]
+                else:
+                    raise
+            pipe_units.append(int(pdata["unit_number"]))
 
-        # Preferred direct-coupled offsets for (boiler_dir, engine_dir, d_ex, d_ey)
-        orientations: tuple[tuple[str, str, float, float], ...] = (
-            ("north", "north", 0.0, -3.5),
-            ("south", "south", 0.0, 3.5),
-            ("east", "east", 3.5, 0.0),
-            ("west", "west", -3.5, 0.0),
-        )
-        for radius in range(2, 11, 2):
-            if boiler_pos is not None:
-                break
-            for dx in range(-radius, radius + 1, 2):
-                if boiler_pos is not None:
-                    break
-                for dy in range(-radius, radius + 1, 2):
-                    if boiler_pos is not None:
-                        break
-                    for bdir, edir, ex_off, ey_off in orientations:
-                        bx = math.floor(ox + dx) + (0.5 if bdir in ("north", "south") else 0.0)
-                        by = math.floor(oy + dy) + (0.0 if bdir in ("north", "south") else 0.5)
-                        ex, ey = bx + ex_off, by + ey_off
-                        bchk = (await bot.check_placement("boiler", bx, by, direction=bdir))["data"]  # type: ignore[arg-type]
-                        if not bchk.get("can_place"):
-                            continue
-                        echk = (await bot.check_placement("steam-engine", ex, ey, direction=edir))["data"]  # type: ignore[arg-type]
-                        if echk.get("can_place"):
-                            boiler_pos = (bx, by)
-                            boiler_dir = bdir
-                            engine_pos = (ex, ey)
-                            engine_dir = edir
-                            break
-
-        if boiler_pos is None or engine_pos is None:
-            raise RuntimeError(f"{agent_id}: could not find valid boiler + steam-engine placement near shore")
-
-        bx, by = boiler_pos
-        ex, ey = engine_pos
-        await bot.move_to(bx, by, radius=4.5, timeout_s=30.0, thought="Placing boiler & steam engine")
+        await _move_to_resilient(client, agent_id, bx, by, radius=4.5, timeout_s=30.0, thought="Placing boiler & steam engine")
         boiler_data = (
             await bot.place_entity("boiler", bx, by, direction=boiler_dir, thought="Placed boiler")  # type: ignore[arg-type]
         )["data"]
         boiler_unit = int(boiler_data["unit_number"])
 
-        with contextlib.suppress(FactorioApiError):
-            await bot.insert_items("coal", count=5, unit_number=boiler_unit, inventory="fuel", thought="Fueling boiler")
+        await bot.insert_items("coal", count=5, unit_number=boiler_unit, inventory="fuel", thought="Fueling boiler")
 
-        await bot.move_to(ex, ey, radius=4.5, timeout_s=30.0, thought="Placing steam-engine")
+        await _move_to_resilient(client, agent_id, ex, ey, radius=4.5, timeout_s=30.0, thought="Placing steam-engine")
         engine_data = (
             await bot.place_entity("steam-engine", ex, ey, direction=engine_dir, thought="Placed steam-engine")  # type: ignore[arg-type]
         )["data"]
@@ -2725,11 +3384,22 @@ class GeminiSwarmRunner:
         # Place small-electric-pole right next to steam-engine so both share the exact same electric_network_id!
         pole_unit: int | None = None
         pole_pos: tuple[float, float] | None = None
-        for pdx, pdy in ((2.0, 0.0), (-2.0, 0.0), (0.0, 3.0), (0.0, -3.0), (2.0, 2.0), (-2.0, -2.0)):
+        for pdx, pdy in (
+            (2.0, 0.0),
+            (-2.0, 0.0),
+            (0.0, 3.0),
+            (0.0, -3.0),
+            (2.0, 2.0),
+            (-2.0, -2.0),
+            (2.0, -2.0),
+            (-2.0, 2.0),
+            (3.0, 0.0),
+            (-3.0, 0.0),
+        ):
             cand_x, cand_y = math.floor(ex + pdx) + 0.5, math.floor(ey + pdy) + 0.5
             pchk = (await bot.check_placement("small-electric-pole", cand_x, cand_y))["data"]
             if pchk.get("can_place"):
-                await bot.move_to(cand_x, cand_y, radius=4.0, timeout_s=20.0, thought="Placing power pole")
+                await _move_to_resilient(client, agent_id, cand_x, cand_y, radius=4.0, timeout_s=20.0, thought="Placing power pole")
                 pdata = (
                     await bot.place_entity("small-electric-pole", cand_x, cand_y, thought="Linked electric grid")
                 )["data"]
@@ -2739,19 +3409,39 @@ class GeminiSwarmRunner:
         if pole_unit is None or pole_pos is None:
             raise RuntimeError(f"{agent_id}: could not place small-electric-pole adjacent to steam-engine")
 
+        # Let water fill the pipe -> boiler -> steam-engine for 60 ticks and inspect boiler/engine status!
+        await bot.wait_ticks(ticks=60, timeout_s=10.0, thought="Pressurizing steam line")
+        boiler_info: dict[str, Any] = {}
+        engine_info: dict[str, Any] = {}
+        with contextlib.suppress(FactorioApiError):
+            boiler_info = (await bot.inspect_entity(unit_number=boiler_unit))["data"]
+        with contextlib.suppress(FactorioApiError):
+            engine_info = (await bot.inspect_entity(unit_number=engine_unit))["data"]
+        boiler_fuel = sum(int(v) for v in ((boiler_info.get("inventories") or {}).get("fuel") or {}).values())
+        boiler_status = str(boiler_info.get("status") or "")
+        engine_status = str(engine_info.get("status") or "")
+
         self.state.power_site = {
             "pump_unit": pump_unit,
             "pump_pos": (px, py),
+            "pipe_units": pipe_units,
+            "pipes_placed": len(pipe_units),
+            "direct_coupled": bool(chosen_plan["direct_coupled"]),
             "boiler_unit": boiler_unit,
             "boiler_pos": (bx, by),
+            "boiler_dir": boiler_dir,
+            "boiler_status": boiler_status,
+            "boiler_fuel": boiler_fuel,
             "steam_engine_unit": engine_unit,
             "steam_engine_pos": (ex, ey),
+            "steam_engine_dir": engine_dir,
+            "steam_engine_status": engine_status,
             "pole_unit": pole_unit,
             "pole_pos": pole_pos,
         }
         await self._refresh_electric_connectivity(client)
         await bot.say(
-            f"Steam power online! Grid #{self.state.electric_connectivity.get('steam_engine')} connected.",
+            f"Steam power plumbed ({len(pipe_units)} pipes, boiler={boiler_status})! Grid #{self.state.electric_connectivity.get('steam_engine')} connected.",
             thought="Steam power connected!",
         )
         await self._reconcile_and_escalate(client, fresh=True, force_publish=True)
@@ -2960,6 +3650,8 @@ class GeminiSwarmRunner:
                             assigned_node,
                             allowed_tools=ADVISORY_WORKER_TOOLS,
                             llm_frozen=frozen,
+                            budget_cap_usd=self.state.budget_cap_usd,
+                            max_rpm=self.state.max_rpm,
                         )
                     target = int(assigned_node.done_rule.min_value or 10)
                     await self._run_smelter_milestone(
@@ -2976,6 +3668,8 @@ class GeminiSwarmRunner:
                             assigned_node,
                             allowed_tools=ADVISORY_WORKER_TOOLS,
                             llm_frozen=frozen,
+                            budget_cap_usd=self.state.budget_cap_usd,
+                            max_rpm=self.state.max_rpm,
                         )
                     target = int(assigned_node.done_rule.min_value or 10)
                     await self._run_smelter_milestone(
@@ -2997,17 +3691,24 @@ class GeminiSwarmRunner:
                 elif nid == "M3_swarm_sync":
                     await self._run_final_sync(client)
                 elif llm_worker is not None and not frozen:
-                    await llm_worker.execute_turn(assigned_node, llm_frozen=frozen)
+                    await llm_worker.execute_turn(
+                        assigned_node,
+                        llm_frozen=frozen,
+                        budget_cap_usd=self.state.budget_cap_usd,
+                        max_rpm=self.state.max_rpm,
+                    )
                     if llm_worker.escalations:
                         self.state.worker_escalations.extend(llm_worker.escalations)
                         llm_worker.escalations.clear()
                     await self._reconcile_and_escalate(client, fresh=True)
                 else:
                     await asyncio.sleep(0.5)
+                self.watchdog.clear_failures(agent_id)
             except FactorioApiError as exc:
                 if exc.code == "AGENT_PAUSED":
                     await asyncio.sleep(0.75)
                 else:
+                    self.watchdog.record_failure(agent_id)
                     self.state.worker_escalations.append(f"{agent_id}/{nid}: {exc.code}")
                     await asyncio.sleep(0.5)
 
@@ -3207,6 +3908,22 @@ class GeminiSwarmRunner:
                         "automation-science-pack": delta_red,
                     },
                     "electric_connectivity": dict(self.state.electric_connectivity),
+                    "power_plumbing": (
+                        {
+                            "pump_unit": self.state.power_site.get("pump_unit"),
+                            "boiler_unit": self.state.power_site.get("boiler_unit"),
+                            "steam_engine_unit": self.state.power_site.get("steam_engine_unit"),
+                            "pole_unit": self.state.power_site.get("pole_unit"),
+                            "pipes_placed": self.state.power_site.get("pipes_placed", 0),
+                            "direct_coupled": self.state.power_site.get("direct_coupled", False),
+                            "boiler_status": self.state.power_site.get("boiler_status", ""),
+                            "boiler_fuel": self.state.power_site.get("boiler_fuel", 0),
+                            "steam_engine_status": self.state.power_site.get("steam_engine_status", ""),
+                        }
+                        if self.state.power_site
+                        else None
+                    ),
+                    "active_reservations": len(end_tel.get("reservations") or []),
                     "completed_technologies": list(
                         (end_tel.get("research") or {}).get("completed_technologies") or []
                     ),

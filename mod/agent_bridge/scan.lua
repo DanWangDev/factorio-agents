@@ -703,6 +703,13 @@ local WATER_TILE_NAMES = {
   "deepwater-green",
 }
 
+local WATER_TILE_LOOKUP = {
+  ["water"] = true,
+  ["deepwater"] = true,
+  ["water-green"] = true,
+  ["deepwater-green"] = true,
+}
+
 local CARDINAL_DIRS = {
   { name = "north", enum = defines.direction.north, dx = 0, dy = -1 },
   { name = "east", enum = defines.direction.east, dx = 1, dy = 0 },
@@ -724,11 +731,12 @@ function M.scan_water_edges(agent, params)
 
   local tiles = {}
   if surface.find_tiles_filtered then
+    local query_radius = radius + 1
     local ok_tiles, found = pcall(function()
       return surface.find_tiles_filtered({
         area = {
-          { origin.x - radius, origin.y - radius },
-          { origin.x + radius, origin.y + radius },
+          { origin.x - query_radius, origin.y - query_radius },
+          { origin.x + query_radius, origin.y + query_radius },
         },
         name = WATER_TILE_NAMES,
       })
@@ -747,9 +755,28 @@ function M.scan_water_edges(agent, params)
       local key = tostring(tx) .. ":" .. tostring(ty)
       if not water_set[key] then
         water_set[key] = true
-        water_coords[#water_coords + 1] = { x = tx, y = ty }
+        if math.abs(tx - origin.x) <= radius and math.abs(ty - origin.y) <= radius then
+          water_coords[#water_coords + 1] = { x = tx, y = ty }
+        end
       end
     end
+  end
+
+  local function is_water_tile(tx, ty)
+    local key = tostring(tx) .. ":" .. tostring(ty)
+    if water_set[key] then
+      return true
+    end
+    if type(surface.get_tile) == "function" then
+      local ok_t, tile = pcall(function()
+        return surface.get_tile(tx, ty)
+      end)
+      if ok_t and tile and tile.valid ~= false and WATER_TILE_LOOKUP[tile.name] then
+        water_set[key] = true
+        return true
+      end
+    end
+    return false
   end
 
   -- Collect deduplicated shoreline candidate tiles (both land edge neighbors and water edge tiles)
@@ -773,8 +800,7 @@ function M.scan_water_edges(agent, params)
     for _, d in ipairs(CARDINAL_DIRS) do
       local nx = wc.x + d.dx
       local ny = wc.y + d.dy
-      local nkey = tostring(nx) .. ":" .. tostring(ny)
-      if not water_set[nkey] then
+      if not is_water_tile(nx, ny) then
         is_shore_water = true
         add_candidate(nx, ny)
       end
@@ -812,11 +838,11 @@ function M.scan_water_edges(agent, params)
       if ok_place and can_place == true then
         local tx = math.floor(cand.x)
         local ty = math.floor(cand.y)
-        local plus_key = tostring(tx + dir.dx) .. ":" .. tostring(ty + dir.dy)
-        local minus_key = tostring(tx - dir.dx) .. ":" .. tostring(ty - dir.dy)
+        local plus_is_water = is_water_tile(tx + dir.dx, ty + dir.dy)
+        local minus_is_water = is_water_tile(tx - dir.dx, ty - dir.dy)
         -- In Factorio 2.1, offshore-pump direction points toward water; fluid outputs on the land side.
         local out_dx, out_dy = -dir.dx, -dir.dy
-        if water_set[minus_key] and not water_set[plus_key] then
+        if minus_is_water and not plus_is_water then
           out_dx, out_dy = dir.dx, dir.dy
         end
         placements[#placements + 1] = {

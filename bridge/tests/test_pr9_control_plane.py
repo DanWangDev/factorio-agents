@@ -1267,11 +1267,383 @@ async def test_stuck_bot_watchdog_and_llm_circuit_breaker() -> None:
     assert patch4 is not None
     assert calls["coord"] == 3
 
-    # Verify all 4 presets build valid DAGs
+    # Verify all 4 presets build valid DAGs and red_science/automation plate budgets cover power+science
     for preset_name in ("smelting", "steam_power", "red_science", "automation"):
         nodes = mod.build_initial_swarm_nodes("test", preset=preset_name)
         r = MilestoneDagReconciler(nodes, goal="test")
         assert len(r.nodes) >= 4
+        if preset_name in ("red_science", "automation"):
+            assert r.get_node("M1_iron_smelt").done_rule.min_value >= 110
+            assert r.get_node("M2_copper_smelt").done_rule.min_value >= 35
         if preset_name == "automation":
             assert "M5_research_automation" in r.nodes
             assert r.get_node("M5_research_automation").done_rule.kind == "research_complete"
+
+
+@pytest.mark.unit
+def test_lua_drill_ownership_strictness_robot_protection_and_batch_admin_block() -> None:
+    lua, call_rpc = _create_pr9_lupa_harness()
+    assert call_rpc({"req_id": "s1", "agent_id": "iron-1", "action": "spawn_agent", "params": {}})["ok"] is True
+    assert call_rpc({"req_id": "s2", "agent_id": "copper-1", "action": "spawn_agent", "params": {}})["ok"] is True
+
+    # 1. Human-placed stone-furnace -> refused by trigger_drill (ENTITY_NOT_FOUND)
+    lua.execute(
+        """
+        local hf = game.surfaces["nauvis"].create_entity({
+          name = "stone-furnace", type = "furnace", position = { x = 1, y = 1 }, force = "player",
+        })
+        _G._registered_events[defines.events.on_built_entity]({ entity = hf, player_index = 1 })
+
+        -- 2. Human construction-robot-built stone-furnace (no player_index, no pending_build_agent_id) -> protected!
+        local rf = game.surfaces["nauvis"].create_entity({
+          name = "stone-furnace", type = "furnace", position = { x = 2, y = 1 }, force = "player",
+        })
+        _G._robot_furnace_unit = rf.unit_number
+        _G._registered_events[defines.events.on_robot_built_entity]({ entity = rf })
+
+        -- 3. Unowned player-force stone-furnace -> refused (no best_any fallback!)
+        game.surfaces["nauvis"].create_entity({
+          name = "stone-furnace", type = "furnace", position = { x = 3, y = 1 }, force = "player",
+        })
+        """
+    )
+    robot_unit = int(lua.globals()._robot_furnace_unit)
+    assert lua.eval(f"storage.human_entities[{robot_unit}] == true") is True
+
+    # Robot-built human structure is also protected against bot pick_up_entity
+    pickup_robot = call_rpc(
+        {
+            "req_id": "pr1",
+            "agent_id": "iron-1",
+            "action": "pick_up_entity",
+            "params": {"unit_number": robot_unit},
+        }
+    )
+    assert pickup_robot["ok"] is False
+    assert pickup_robot["error"]["code"] == "HUMAN_OWNED_ENTITY"
+
+    # trigger_drill with no eligible agent-owned furnace returns ENTITY_NOT_FOUND
+    drill_none = call_rpc({"req_id": "d0", "action": "trigger_drill", "params": {"kind": "furnace_loss"}})
+    assert drill_none["ok"] is False
+    assert drill_none["error"]["code"] == "ENTITY_NOT_FOUND"
+
+    # 4. Place a stone-furnace owned by iron-1 -> trigger_drill for copper-1 must return ENTITY_NOT_FOUND!
+    placed_iron = call_rpc(
+        {
+            "req_id": "pi1",
+            "agent_id": "iron-1",
+            "action": "place_entity",
+            "params": {"name": "stone-furnace", "x": 4.0, "y": 0.0, "direction": "north"},
+        }
+    )
+    assert placed_iron["ok"] is True
+
+    drill_wrong = call_rpc(
+        {
+            "req_id": "dw1",
+            "action": "trigger_drill",
+            "params": {"kind": "furnace_loss", "agent_id": "copper-1"},
+        }
+    )
+    assert drill_wrong["ok"] is False
+    assert drill_wrong["error"]["code"] == "ENTITY_NOT_FOUND"
+
+    # trigger_drill for iron-1 destroys iron-1's furnace cleanly
+    drill_right = call_rpc(
+        {
+            "req_id": "dr1",
+            "action": "trigger_drill",
+            "params": {"kind": "furnace_loss", "agent_id": "iron-1"},
+        }
+    )
+    assert drill_right["ok"] is True
+    assert drill_right["data"]["unit_number"] == placed_iron["data"]["unit_number"]
+
+    # 5. Lua handle_batch rejects admin RPCs (save_checkpoint, trigger_drill, batch)
+    for forbidden in ("save_checkpoint", "trigger_drill", "batch"):
+        batch_res = call_rpc(
+            {
+                "req_id": f"b-{forbidden}",
+                "action": "batch",
+                "params": {"ops": [{"agent_id": "iron-1", "action": forbidden, "params": {}}]},
+            }
+        )
+        assert batch_res["ok"] is False
+        assert batch_res["error"]["code"] == "INVALID_PARAMS"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_worker_agent_429_circuit_breaker_llm_frozen_and_budget_rpm_guards() -> None:
+    mod = _load_gemini_swarm_module()
+    clock = _ManualClock(1000.0)
+    telemetry_log: list[dict[str, Any]] = []
+    llm_summary_state = {"total_est_cost_usd": 0.0, "calls_last_minute": 0}
+
+    class _WorkerStubClient:
+        async def get_state(self, _aid: str) -> dict[str, Any]:
+            return {"position": {"x": 0.0, "y": 0.0}, "inventory": {}, "paused": False}
+
+        async def record_llm_call(self, rec: dict[str, Any]) -> dict[str, Any]:
+            telemetry_log.append(rec)
+            return rec
+
+        async def get_llm_summary(self) -> dict[str, Any]:
+            return dict(llm_summary_state)
+
+        async def set_thought(self, _aid: str, _thought: str) -> dict[str, Any]:
+            return {"ok": True}
+
+    node = MilestoneNode(id="M1_iron_smelt", title="Smelt iron", zone="iron-patch")
+    stub = _WorkerStubClient()
+
+    # 1. llm_frozen bypasses step_fn completely
+    calls = {"n": 0}
+
+    async def _ok_step(_sys: str, _win: list[dict[str, Any]]) -> dict[str, Any]:
+        calls["n"] += 1
+        return {"tool": None, "thought": "thinking"}
+
+    worker = mod.GeminiWorkerAgent(
+        "iron-1",
+        "smelter",
+        stub,
+        step_fn=_ok_step,
+        error_backoff_s=0.0,
+        clock=clock,
+    )
+    frozen_res = await worker.execute_turn(node, llm_frozen=True)
+    assert frozen_res["ok"] is True
+    assert frozen_res["fallback"] is True
+    assert frozen_res["reason"] == "llm_frozen"
+    assert calls["n"] == 0
+
+    # 2. budget_cap_usd enforcement skips LLM when summary cost >= cap
+    llm_summary_state["total_est_cost_usd"] = 5.0
+    budget_res = await worker.execute_turn(node, budget_cap_usd=5.0, max_rpm=30)
+    assert budget_res["fallback"] is True
+    assert "budget_cap_exceeded" in budget_res["reason"]
+    assert calls["n"] == 0
+
+    # 3. max_rpm enforcement skips LLM when calls_last_minute >= max_rpm
+    llm_summary_state["total_est_cost_usd"] = 0.0
+    llm_summary_state["calls_last_minute"] = 5
+    rpm_res = await worker.execute_turn(node, budget_cap_usd=5.0, max_rpm=5)
+    assert rpm_res["fallback"] is True
+    assert "max_rpm_exceeded" in rpm_res["reason"]
+    assert calls["n"] == 0
+
+    # Also verify local rolling 60s RPM counter triggers without broker summary
+    llm_summary_state["calls_last_minute"] = 0
+    r1 = await worker.execute_turn(node, budget_cap_usd=5.0, max_rpm=2)
+    r2 = await worker.execute_turn(node, budget_cap_usd=5.0, max_rpm=2)
+    r3 = await worker.execute_turn(node, budget_cap_usd=5.0, max_rpm=2)
+    assert r1["ok"] is True and not r1.get("fallback")
+    assert r2["ok"] is True and not r2.get("fallback")
+    assert r3["fallback"] is True and "max_rpm_exceeded" in r3["reason"]
+    assert calls["n"] == 2
+
+    # 4. 3 consecutive 429 errors trip GeminiWorkerAgent.circuit_open
+    rate_calls = {"n": 0}
+
+    async def _step_429(_sys: str, _win: list[dict[str, Any]]) -> dict[str, Any]:
+        rate_calls["n"] += 1
+        raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+
+    worker_429 = mod.GeminiWorkerAgent(
+        "copper-1",
+        "smelter",
+        stub,
+        step_fn=_step_429,
+        error_backoff_s=0.0,
+        clock=clock,
+    )
+    for _ in range(3):
+        err_res = await worker_429.execute_turn(node)
+        assert err_res["ok"] is False
+        assert err_res["code"] == "RATE_LIMITED"
+    assert worker_429.circuit_open is True
+    assert rate_calls["n"] == 3
+
+    # 4th call bypasses LLM completely
+    bypass_res = await worker_429.execute_turn(node)
+    assert bypass_res["ok"] is True
+    assert bypass_res["fallback"] is True
+    assert bypass_res["reason"] == "rate_limit_circuit_open"
+    assert rate_calls["n"] == 3
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_concurrent_upsert_run_metadata_preserves_disjoint_fields(tmp_path: pathlib.Path) -> None:
+    import asyncio
+    from factorio_bridge.models import RunMetadataRequest
+
+    run_logger = RunLogger(tmp_path / "runs", run_id="concurrent-run")
+    store = SqliteEventStore(tmp_path / "events.db", run_id_provider=lambda: run_logger.run_id)
+    rcon = _ControlPlaneFakeRcon()
+    broker = FactorioBroker(rcon, run_logger, event_sinks=[store])  # type: ignore[arg-type]
+    try:
+        await asyncio.gather(
+            broker.upsert_run_metadata("concurrent-run", RunMetadataRequest(checkpoint_name="ckpt_alpha")),
+            broker.upsert_run_metadata("concurrent-run", RunMetadataRequest(notes="operator note", tags=["tag-a", "tag-b"])),
+            broker.upsert_run_metadata("concurrent-run", RunMetadataRequest(goal="Reach automation", mode="heuristic")),
+        )
+        final_meta = await broker.get_run_metadata_async("concurrent-run")
+        assert final_meta.checkpoint_name == "ckpt_alpha"
+        assert final_meta.notes == "operator note"
+        assert final_meta.tags == ["tag-a", "tag-b"]
+        assert final_meta.goal == "Reach automation"
+        assert final_meta.mode == "heuristic"
+    finally:
+        store.close()
+
+
+@pytest.mark.unit
+def test_dag_reset_node_respects_unmet_dependencies_and_tags_validation() -> None:
+    from pydantic import ValidationError
+    from factorio_bridge.models import RunMetadataRequest
+
+    # 1. dag.reset_node keeps node in PENDING when upstream dependency is not DONE
+    reconciler = MilestoneDagReconciler(
+        [
+            MilestoneNode(id="M0", status="RUNNING"),
+            MilestoneNode(id="M1", depends_on=["M0"], status="DEGRADED", assigned_agent_id="iron-1"),
+        ],
+        goal="test",
+    )
+    res_pending = reconciler.reset_node("M1")
+    assert res_pending.status == "PENDING"
+    assert res_pending.assigned_agent_id is None
+
+    # Once M0 is DONE, resetting M1 transitions it to READY
+    reconciler.nodes["M0"].status = "DONE"
+    reconciler.nodes["M1"].status = "DEGRADED"
+    res_ready = reconciler.reset_node("M1")
+    assert res_ready.status == "READY"
+
+    # 2. RunMetadataRequest.tags bounds validation
+    ok_req = RunMetadataRequest(tags=["  pr9 ", "steam_power"])
+    assert ok_req.tags == ["pr9", "steam_power"]
+
+    with pytest.raises(ValidationError):
+        RunMetadataRequest(tags=[f"t{i}" for i in range(21)])
+
+    with pytest.raises(ValidationError):
+        RunMetadataRequest(tags=["   "])
+
+    with pytest.raises(ValidationError):
+        RunMetadataRequest(tags=["x" * 65])
+
+
+@pytest.mark.unit
+def test_lua_overlapping_character_pathing_and_scan_water_edges_perimeter() -> None:
+    lua, call_rpc = _create_pr9_lupa_harness()
+    assert call_rpc({"req_id": "s1", "agent_id": "iron-1", "action": "spawn_agent", "params": {"position": {"x": 2.1, "y": -33.1}}})["ok"] is True
+    assert call_rpc({"req_id": "s2", "agent_id": "scout-1", "action": "spawn_agent", "params": {"position": {"x": 2.1, "y": -33.1}}})["ok"] is True
+
+    # Instrument request_path & find_non_colliding_position to verify overlapping characters nudge start_pos
+    lua.execute(
+        """
+        _G._last_path_req = nil
+        local surf = game.surfaces["nauvis"]
+        surf.find_non_colliding_position = function(_name, pos, _radius, _precision)
+          return { x = pos.x + 0.5, y = pos.y }
+        end
+        surf.request_path = function(spec)
+          _G._last_path_req = spec
+          return 42
+        end
+        """
+    )
+    mv = call_rpc(
+        {
+            "req_id": "m1",
+            "agent_id": "iron-1",
+            "action": "move_to",
+            "params": {"x": 25.5, "y": -47.5, "radius": 3.5},
+        }
+    )
+    assert mv["ok"] is True
+    # Because scout-1 overlaps iron-1 at (2.1, -33.1), request_path must use the non-overlapping start (2.6, -33.1)
+    assert round(float(lua.eval("_G._last_path_req.start.x")), 2) == 2.6
+    assert round(float(lua.eval("_G._last_path_req.start.y")), 2) == -33.1
+
+    # Perimeter water check: tile at y=5 is land (can_place facing south), y=6 is water in water_set,
+    # and y=4 is water OUTSIDE find_tiles_filtered result but returned by surface.get_tile!
+    lua.execute(
+        """
+        _G._water_tiles = {
+          { valid = true, name = "water", position = { x = 0, y = 6 } },
+        }
+        local surf = game.surfaces["nauvis"]
+        surf.get_tile = function(tx, ty)
+          if tx == 0 and (ty == 6 or ty == 4) then
+            return { valid = true, name = "water" }
+          end
+          return { valid = true, name = "grass-1" }
+        end
+        surf.can_place_entity = function(spec)
+          if spec.name == "offshore-pump" and math.floor(spec.position.x) == 0 and math.floor(spec.position.y) == 5 then
+            return spec.direction == defines.direction.south
+          end
+          return false
+        end
+        """
+    )
+    res = call_rpc(
+        {
+            "req_id": "wp1",
+            "agent_id": "scout-1",
+            "action": "scan_water_edges",
+            "params": {"radius": 10, "x": 0, "y": 5, "limit": 4},
+        }
+    )
+    assert res["ok"] is True
+    # Facing south (dy=+1 is water y=6), minus side (y=4) is ALSO water via get_tile, so it must NOT crash
+    # and if minus is land it outputs north; let's verify get_tile was consulted without error
+    assert len(res["data"]["placements"]) == 1
+
+
+@pytest.mark.unit
+def test_stuck_bot_watchdog_catches_rapid_retry_loops_and_consecutive_failures() -> None:
+    mod = _load_gemini_swarm_module()
+    clock = _ManualClock(500.0)
+    watchdog = mod._StuckBotWatchdog(stuck_timeout_s=20.0, max_consecutive_failures=4, clock=clock)
+
+    # Rapid fail-retry loop: task_id churns every second at progress=0.0 with zero movement/inventory change!
+    for idx in range(5):
+        agent_snap = [
+            {
+                "id": "iron-1",
+                "paused": False,
+                "position": {"x": 2.1, "y": -33.1},
+                "inventory": {"stone": 10},
+                "active_task": {"task_id": f"iron-1-t{idx}", "kind": "walking", "status": "running", "progress": 0.0},
+                "stats": {"mined": 10, "crafted": 0, "placed": 0},
+            }
+        ]
+        stuck = watchdog.check_agents(agent_snap, {"iron-1"})
+        if idx < 4:
+            assert stuck == []
+            clock.advance(5.5)
+        else:
+            assert stuck == ["iron-1"]
+
+    # Also triggers immediately when record_failure reaches max_consecutive_failures
+    for _ in range(4):
+        watchdog.record_failure("iron-1")
+    stuck_fail = watchdog.check_agents(
+        [
+            {
+                "id": "iron-1",
+                "paused": False,
+                "position": {"x": 2.1, "y": -33.1},
+                "inventory": {"stone": 10},
+                "active_task": {"kind": "idle", "status": "idle"},
+                "stats": {"mined": 10, "crafted": 0, "placed": 0},
+            }
+        ],
+        {"iron-1"},
+    )
+    assert stuck_fail == ["iron-1"]
