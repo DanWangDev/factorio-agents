@@ -224,8 +224,8 @@ PR-4 (Core SDK + MCP server wrapper +       |
 
 Guided by [ADR 0006](adr/0006-tiered-control-frequency-and-policy-agnostic-broker.md), Phase 2 extends the policy-agnostic broker without breaking the v1 HTTP/WS/JSONL contract:
 
-- **PR-7: World interrupts, batch RPC, and 60 Hz reflexes.** Emit additive `EventEnvelope.kind = "world_event"` notifications (damage, depletion, research complete, grid blackout), add multi-action `batch` RPC dispatch for Tier 2 `2`–`15 Hz` fast-loop policies, and add optional in-Lua 60 Hz reflex guards.
-- **PR-8: Pluggable controller benchmark, DB sink, and evaluator.** Add a structured benchmark runner supporting interchangeable Tier 2/Tier 3 policies (scripted, RL, LLM, multi-agent crisis committees), an optional SQLite/DuckDB telemetry sink reading `runs/*.jsonl`, and deterministic milestone scoring.
+- [x] **PR-7: World interrupts, batch RPC, 60 Hz reflexes, and SQLite sink.** Emitted additive `EventEnvelope.kind = "world_event"` notifications (`entity_damaged`, `entity_died`, `reflex_retreat`, `task_failed`) and chunk-coalesced `"alert"` incidents (`AlertCoalescer`), added `POST /api/batch` multi-action 1-tick RPC dispatch, added in-Lua 60 Hz damage-retreat reflex guards, `repair_entity`, `scan_hostiles`, `electric_network_id` inspection, and optional `SqliteEventStore` (`EventSink`).
+- [x] **PR-8: Deterministic Milestone DAG reconciler, Gemini Swarm runner, and Dashboard Tab 3.** Added `MilestoneDagReconciler` (`bridge/src/factorio_bridge/dag.py`) with ground-truth telemetry evaluation, electric-connectivity island guards, hysteresis duration windows, optimistic version/cooldown/protected-state/cycle patch locks, sub-millisecond cost-bid worker allocation, compact `< 1.5 KB` event-driven `EscalationPacket` digests, `GET/POST /api/dag` emitting `dag_update` events, `examples/gemini_swarm.py` (`--mode auto|gemini|heuristic`, `--inject-fault`), Dashboard Tab 3 (`DagProgressView.tsx` in Live & Replay modes), and `scripts/verify_pr8_swarm.py`.
 
 ### What stays unproven until execution starts
 

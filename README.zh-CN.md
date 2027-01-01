@@ -88,10 +88,11 @@ npm --prefix dashboard install
 python scripts/dev.py stack
 ```
 
-3. 打开浏览器控制台 `http://127.0.0.1:5173`（可选使用桌面客户端连接 `127.0.0.1:34197` 观战），并运行示例脚本或通过 MCP 接入大模型：
+3. 打开浏览器控制台 `http://127.0.0.1:5173`（可选使用桌面客户端连接 `127.0.0.1:34197` 观战），并运行单智能体示例、多智能体里程碑 DAG 蜂群（支持零密钥启发式或配置 `GEMINI_API_KEY` 启用 Gemini）或通过 MCP 接入大模型：
 
 ```sh
 python examples/hello_bot.py
+python examples/gemini_swarm.py --mode heuristic --inject-fault
 ```
 
 4. 运行环境自检、重置确定性存档（`seed: 424242`）或运行无需 Docker 的单元测试：
@@ -117,6 +118,8 @@ npm --prefix dashboard test
 | `PR-4` | 异步与同步 Python SDK（`sdk.py`）、仅走 HTTP 的 `FastMCP` 服务（`mcp_server.py`）、`examples/hello_bot.py`、MCP 客户端配置文档、可选真实大模型冒烟测试 | `PR-3` | 已完成 |
 | `PR-5` | TypeScript Vite 浏览器可观测性控制台（`dashboard/`）、Factorio 工业暗色界面、`LiveMapCanvas`、`TelemetryCharts`、`AgentRoster`、实时与回放模式严格隔离 | `PR-2` | 已完成 |
 | `PR-6` | 多智能体协同（聊天广播、地图标记、带 120 秒 TTL 的区域预约）、多智能体对比面板、双智能体铁铜冶炼验证脚本与完整复现教程 | `PR-4`、`PR-5` | 已完成 |
+| `PR-7` | Phase 2 世界事件中断、`AlertCoalescer` 告警聚合、60 Hz 受伤撤退反射、`repair_entity`、`scan_hostiles`、`POST /api/batch` 单 Tick 批处理与可选 SQLite `EventSink` | `PR-6` | 已完成 |
+| `PR-8` | 确定性 `MilestoneDagReconciler`、`GET/POST /api/dag`（`dag_update`）、`examples/gemini_swarm.py`（`--mode heuristic\|gemini`、`--inject-fault`）与控制台标签页 3（`Milestone DAG`） | `PR-7` | 已完成 |
 
 ## 文档与架构决策记录（ADR）
 

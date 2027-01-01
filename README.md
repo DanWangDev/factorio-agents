@@ -88,10 +88,11 @@ npm --prefix dashboard install
 python scripts/dev.py stack
 ```
 
-3. Open the observability dashboard at `http://127.0.0.1:5173`, join as an optional 60 FPS LAN spectator at `127.0.0.1:34197`, and run the minimal custom bot or connect an LLM via MCP:
+3. Open the observability dashboard at `http://127.0.0.1:5173`, join as an optional 60 FPS LAN spectator at `127.0.0.1:34197`, and run the minimal custom bot, the multi-agent Milestone DAG swarm (heuristic or Gemini with `GEMINI_API_KEY`), or connect an LLM via MCP:
 
 ```sh
 python examples/hello_bot.py
+python examples/gemini_swarm.py --mode heuristic --inject-fault
 ```
 
 4. Run diagnostics, reset the deterministic world save (`seed: 424242`), or run the zero-Docker unit test suites:
@@ -117,6 +118,8 @@ Delivery is organized into six phased pull requests (`PR-1` through `PR-6`) trac
 | `PR-4` | Async and sync Python SDK (`sdk.py`), HTTP-only `FastMCP` server (`mcp_server.py`), `examples/hello_bot.py`, MCP client docs, optional real-LLM smoke runner | `PR-3` | Complete |
 | `PR-5` | TypeScript Vite browser observability dashboard (`dashboard/`), Factorio Industrial Dark layout, `LiveMapCanvas`, `TelemetryCharts`, `AgentRoster`, Live vs. Replay mode isolation | `PR-2` | Complete |
 | `PR-6` | Multi-agent coordination (`say`, chart tags, zone reservations with 120s TTL), per-agent comparison panel, 2-agent iron and copper verifier, full replay tutorial | `PR-4`, `PR-5` | Complete |
+| `PR-7` | Phase 2 world-event interrupts, `AlertCoalescer`, 60 Hz damage-retreat reflexes, `repair_entity`, `scan_hostiles`, `POST /api/batch` 1-tick RPC, optional SQLite `EventSink` | `PR-6` | Complete |
+| `PR-8` | Deterministic `MilestoneDagReconciler`, `GET/POST /api/dag` (`dag_update`), `examples/gemini_swarm.py` (`--mode heuristic|gemini`, `--inject-fault`), Dashboard Tab 3 (`Milestone DAG`) | `PR-7` | Complete |
 
 ## Documentation and ADRs
 

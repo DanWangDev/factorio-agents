@@ -10,6 +10,8 @@ Base URL default: `http://127.0.0.1:8000`.
 | :--- | :--- | :--- |
 | `GET` | `/api/health` | Reports `bridge_ok`, `rcon_ok`, `rcon_error`, `factorio_version`, `active_mods`, `run_id`, `tick`, `missed_polls`, and `overlay_enabled`. |
 | `GET` | `/api/telemetry?fresh=false` | Returns the latest `TelemetrySnapshot` (cached from the 2 Hz poller or polled live when `fresh=true`). |
+| `GET` | `/api/dag` | Returns the latest published `DagSnapshot` (or `null` when no Milestone DAG is active). |
+| `POST` | `/api/dag` | Validates and publishes a `DagSnapshot`, emitting `EventEnvelope(kind="dag_update")` onto `WS /ws/events`, `RunLogger`, and `EventSink`s. |
 | `POST` | `/api/reset` | Clears in-memory directives/pause state, rotates `RunLogger` atomically to a fresh `runs/<run_id>.jsonl`, and reconciles Lua state. |
 | `GET` | `/api/agents` | Lists all active agents reconciled from authoritative Lua `storage.agents`. |
 | `POST` | `/api/agents` | Spawns an agent (`agent_id`, optional `parent_agent_id`, `role`, `color`, `starter_kit`: `"freeplay" \| "empty"`, `position`, `force`, `reflex_retreat_on_damage`: `true \| false`). Returns `201`. |
@@ -88,7 +90,7 @@ All MCP tools return compact JSON (`< 2 KB` typical) and default `agent_id` to t
 | `wait_ticks` | task | Yes | `ticks=60`, `await_completion=true` |
 | `scan_resources` | inspection | No | `radius=48`, `resource=null`, `limit=10`, optional `(x, y)` |
 | `scan_entities` | inspection | No | `radius=32`, `name`, `type`, `force`, `limit=25`, `offset=0`, optional `(x, y)` |
-| `scan_hostiles` | inspection | No | `radius=48` (max `64`), `limit=20` (max `50`), optional `(x, y)` — distance-sorted enemy units, spawners, and worms |
+| `scan_hostiles` | inspection | No | `radius=48` (max `64`), `limit=20` (max `30`), optional `(x, y)` — distance-sorted enemy units, spawners, and worms |
 | `inspect_entity` | inspection | No | `unit_number` or `(x, y)` — returns health, status, inventories, recipe, owner, and `electric_network_id` (when connected to an electric network) |
 | `check_placement` | inspection | No | `name`, `x`, `y`, `direction="north"` |
 | `get_recipes` | inspection | No | `category`, `craftable_only=false`, `search`, `limit=20`, `offset=0` |
