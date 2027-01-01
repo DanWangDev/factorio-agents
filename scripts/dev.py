@@ -429,6 +429,82 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
+def detect_client_mods_dir() -> pathlib.Path:
+    """Detect the local desktop Factorio mods/ directory for Windows, macOS, or Linux."""
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return pathlib.Path(appdata) / "Factorio" / "mods"
+        return pathlib.Path.home() / "AppData" / "Roaming" / "Factorio" / "mods"
+    if sys.platform == "darwin":
+        return pathlib.Path.home() / "Library" / "Application Support" / "factorio" / "mods"
+    return pathlib.Path.home() / ".factorio" / "mods"
+
+
+def sync_client_mod(
+    mods_dir: pathlib.Path,
+    *,
+    source_mod_dir: pathlib.Path | None = None,
+) -> dict[str, object]:
+    """Copy mod/agent_bridge into a local Factorio mods/ directory and enable it in mod-list.json."""
+    source = source_mod_dir if source_mod_dir is not None else (REPO_ROOT / "mod" / "agent_bridge")
+    if not (source / "info.json").is_file():
+        raise FileNotFoundError(f"Missing companion mod at {source} (expected info.json)")
+
+    mods_dir.mkdir(parents=True, exist_ok=True)
+    dest = mods_dir / "agent_bridge"
+    if dest.exists():
+        shutil.rmtree(dest)
+    shutil.copytree(source, dest)
+
+    mod_list_path = mods_dir / "mod-list.json"
+    mods_entries: list[dict[str, object]] = []
+    if mod_list_path.is_file():
+        try:
+            raw = json.loads(mod_list_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("mods"), list):
+                mods_entries = [m for m in raw["mods"] if isinstance(m, dict)]
+        except json.JSONDecodeError:
+            mods_entries = []
+
+    if not mods_entries:
+        mods_entries = [{"name": "base", "enabled": True}]
+
+    found = False
+    for entry in mods_entries:
+        if entry.get("name") == "agent_bridge":
+            entry["enabled"] = True
+            found = True
+            break
+    if not found:
+        mods_entries.append({"name": "agent_bridge", "enabled": True})
+
+    serialized = json.dumps({"mods": mods_entries}, indent=2) + "\n"
+    with mod_list_path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(serialized)
+
+    return {
+        "source": str(source),
+        "destination": str(dest),
+        "mod_list": str(mod_list_path),
+        "enabled": True,
+    }
+
+
+def cmd_sync_client_mod(args: argparse.Namespace) -> int:
+    target_dir = pathlib.Path(args.mods_dir).expanduser() if args.mods_dir else detect_client_mods_dir()
+    try:
+        result = sync_client_mod(target_dir)
+    except Exception as exc:
+        print(f"error: failed to sync client mod: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"Synced agent_bridge -> {result['destination']} "
+        f"(enabled in {result['mod_list']})"
+    )
+    return 0
+
+
 def cmd_test(args: argparse.Namespace) -> int:
     cmd = [sys.executable, "-m", "pytest", "-m", "unit", *args.pytest_args]
     res = _run_subprocess(cmd)
@@ -619,6 +695,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     reload_parser.add_argument("--timeout", type=float, default=60.0)
     reload_parser.set_defaults(func=cmd_reload_mod)
+
+    sync_mod_parser = subparsers.add_parser(
+        "sync-client-mod",
+        help="Copy mod/agent_bridge into the local desktop Factorio mods/ directory and enable it.",
+    )
+    sync_mod_parser.add_argument(
+        "--mods-dir",
+        type=str,
+        default=None,
+        help="Override local Factorio mods/ directory (auto-detected per OS when omitted).",
+    )
+    sync_mod_parser.set_defaults(func=cmd_sync_client_mod)
 
     doctor_parser = subparsers.add_parser(
         "doctor",

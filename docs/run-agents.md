@@ -64,9 +64,17 @@ Open [http://127.0.0.1:5173](http://127.0.0.1:5173) in your browser:
 
 ### Desktop Factorio 2.1.28 LAN Spectator (Optional)
 
-1. Launch Factorio `2.1.28` and disable Space Age under **Mods** so only `base` is enabled (see [docs/setup-server.md](setup-server.md)).
-2. Go to **Multiplayer → Connect to address** and enter `127.0.0.1:34197`.
-3. Click the **Agents: N** button in the top-left corner to open the native `LuaGui` spectator sidebar, pin any bot to the `256x192` PiP camera, or click **Follow** to lock remote view onto a bot.
+1. Sync the companion `agent_bridge` mod into your local Factorio desktop `mods/` directory so you never hit the infinite "Sync mods with server" popup on a fresh clone:
+
+```sh
+python scripts/dev.py sync-client-mod
+```
+
+> Pass `--mods-dir /path/to/Factorio/mods` if your desktop Factorio install uses a custom data directory.
+
+2. Launch Factorio `2.1.28` and disable Space Age under **Mods** so only `base` and `agent_bridge` are enabled (see [docs/setup-server.md](setup-server.md)).
+3. Go to **Multiplayer → Connect to address** and enter `127.0.0.1:34197`.
+4. Click the **Agents: N** button in the top-left corner to open the native `LuaGui` spectator sidebar, pin any bot to the `256x192` PiP camera, or click **Follow** to lock remote view onto a bot.
 
 ---
 
@@ -84,7 +92,7 @@ python examples/hello_bot.py
 
 ## Step 5: Connect an LLM client via MCP
 
-`factorio-mcp` wraps the FastAPI broker over HTTP (never opening a competing RCON socket) and exposes all 21 `ACTION_REGISTRY` actions, `reserve_zone` / `list_reservations` / `release_reservation`, directives, and the `factorio://guide` resource.
+`factorio-mcp` wraps the FastAPI broker over HTTP (never opening a competing RCON socket) and exposes all 23 `ACTION_REGISTRY` actions, `reserve_zone` / `list_reservations` / `release_reservation`, directives, and the `factorio://guide` resource.
 
 Copy-paste the snippet for **Claude Desktop**, **Cursor**, **Gemini CLI**, or **Streamable HTTP** from [docs/mcp-usage.md](mcp-usage.md). For example, in Claude Desktop (`claude_desktop_config.json`):
 
