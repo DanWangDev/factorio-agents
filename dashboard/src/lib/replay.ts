@@ -6,11 +6,15 @@ import type {
   AnomalyItem,
   ConnectionHealthInfo,
   ConnectionHealthState,
+  DagPatchRecord,
+  DagSnapshot,
   DashboardMode,
   DirectiveStatus,
   DiscreteEventMarker,
   EventEnvelope,
   HealthStatus,
+  MilestoneNode,
+  MilestoneStatus,
   Position,
   ProductionSample,
   ReservationArea,
@@ -30,6 +34,7 @@ export interface ParsedJsonlResult {
 export interface ReplayTimeline {
   events: EventEnvelope[];
   telemetryIndices: number[];
+  dagIndices: number[];
   discreteIndices: number[];
   markers: DiscreteEventMarker[];
   productionSamples: ProductionSample[];
@@ -42,6 +47,7 @@ export interface ReconstructedState {
   currentTick: number;
   currentTsMs: number | null;
   snapshot: TelemetrySnapshot | null;
+  dagSnapshot: DagSnapshot | null;
   agentTree: AgentTreeNode[];
   trails: Record<string, Position[]>;
   reservations: ReservationRecord[];
@@ -183,6 +189,146 @@ export function normalizeReservationRecord(raw: unknown): ReservationRecord | nu
   };
 }
 
+const VALID_MILESTONE_STATUSES = new Set<MilestoneStatus>([
+  "PENDING",
+  "READY",
+  "RUNNING",
+  "DONE",
+  "DEGRADED",
+  "BLOCKED",
+]);
+
+export function normalizeDagSnapshot(raw: unknown): DagSnapshot | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawNodes = Array.isArray(obj.nodes) ? obj.nodes : [];
+  const nodes: MilestoneNode[] = [];
+  const computedCounts: Record<string, number> = {
+    PENDING: 0,
+    READY: 0,
+    RUNNING: 0,
+    DONE: 0,
+    DEGRADED: 0,
+    BLOCKED: 0,
+  };
+  for (const item of rawNodes) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      continue;
+    }
+    const n = item as Record<string, unknown>;
+    if (typeof n.id !== "string" || n.id.length === 0) {
+      continue;
+    }
+    const rawStatus = typeof n.status === "string" ? n.status.toUpperCase() : "PENDING";
+    const status: MilestoneStatus = VALID_MILESTONE_STATUSES.has(rawStatus as MilestoneStatus)
+      ? (rawStatus as MilestoneStatus)
+      : "PENDING";
+    computedCounts[status] = (computedCounts[status] ?? 0) + 1;
+
+    nodes.push({
+      id: n.id,
+      title: typeof n.title === "string" ? n.title : "",
+      role: typeof n.role === "string" && n.role.length > 0 ? n.role : "engineer",
+      zone: typeof n.zone === "string" && n.zone.length > 0 ? n.zone : "origin",
+      zone_center:
+        n.zone_center && typeof n.zone_center === "object" && !Array.isArray(n.zone_center)
+          ? {
+              x: Number((n.zone_center as Record<string, unknown>).x) || 0,
+              y: Number((n.zone_center as Record<string, unknown>).y) || 0,
+            }
+          : null,
+      priority: typeof n.priority === "number" ? n.priority : 50,
+      depends_on: Array.isArray(n.depends_on)
+        ? n.depends_on.filter((d): d is string => typeof d === "string")
+        : [],
+      status,
+      assigned_agent_id:
+        typeof n.assigned_agent_id === "string" && n.assigned_agent_id.length > 0
+          ? n.assigned_agent_id
+          : null,
+      done_rule:
+        n.done_rule && typeof n.done_rule === "object" && !Array.isArray(n.done_rule)
+          ? (n.done_rule as MilestoneNode["done_rule"])
+          : null,
+      invariant_rule:
+        n.invariant_rule && typeof n.invariant_rule === "object" && !Array.isArray(n.invariant_rule)
+          ? (n.invariant_rule as MilestoneNode["invariant_rule"])
+          : null,
+      degraded_reason:
+        typeof n.degraded_reason === "string" && n.degraded_reason.length > 0
+          ? n.degraded_reason
+          : null,
+      blocked_by: Array.isArray(n.blocked_by)
+        ? n.blocked_by.filter((b): b is string => typeof b === "string")
+        : [],
+      invariant_summary: typeof n.invariant_summary === "string" ? n.invariant_summary : "",
+    });
+  }
+
+  const rawHistory = Array.isArray(obj.patch_history) ? obj.patch_history : [];
+  const patchHistory: DagPatchRecord[] = [];
+  for (const item of rawHistory) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      continue;
+    }
+    const p = item as Record<string, unknown>;
+    patchHistory.push({
+      dag_version: typeof p.dag_version === "number" ? p.dag_version : 1,
+      base_dag_version: typeof p.base_dag_version === "number" ? p.base_dag_version : 0,
+      scope: typeof p.scope === "string" ? p.scope : "global",
+      reason: typeof p.reason === "string" ? p.reason : "",
+      author: typeof p.author === "string" ? p.author : "coord-1",
+      critical_override: Boolean(p.critical_override),
+      op_count: typeof p.op_count === "number" ? p.op_count : 0,
+      summary: typeof p.summary === "string" ? p.summary : "",
+      applied_ts_ms: typeof p.applied_ts_ms === "number" ? p.applied_ts_ms : 0,
+    });
+  }
+
+  const assignments: Record<string, string> = {};
+  if (obj.assignments && typeof obj.assignments === "object" && !Array.isArray(obj.assignments)) {
+    for (const [k, v] of Object.entries(obj.assignments as Record<string, unknown>)) {
+      if (typeof v === "string" && v.length > 0) {
+        assignments[k] = v;
+      }
+    }
+  } else {
+    for (const node of nodes) {
+      if (node.assigned_agent_id) {
+        assignments[node.id] = node.assigned_agent_id;
+      }
+    }
+  }
+
+  const rawCounts =
+    obj.status_counts && typeof obj.status_counts === "object" && !Array.isArray(obj.status_counts)
+      ? (obj.status_counts as Record<string, unknown>)
+      : null;
+  const statusCounts: Record<string, number> = { ...computedCounts };
+  if (rawCounts) {
+    for (const [k, v] of Object.entries(rawCounts)) {
+      if (typeof v === "number") {
+        statusCounts[k] = v;
+      }
+    }
+  }
+
+  return {
+    dag_version: typeof obj.dag_version === "number" ? obj.dag_version : 1,
+    goal: typeof obj.goal === "string" ? obj.goal : "",
+    coordinator_llm_calls:
+      typeof obj.coordinator_llm_calls === "number" ? obj.coordinator_llm_calls : 0,
+    tick: typeof obj.tick === "number" ? obj.tick : 0,
+    updated_ts_ms: typeof obj.updated_ts_ms === "number" ? obj.updated_ts_ms : 0,
+    status_counts: statusCounts,
+    nodes,
+    assignments,
+    patch_history: patchHistory,
+  };
+}
+
 export function extractTelemetrySnapshot(payload: Record<string, unknown>, fallbackTick = 0): TelemetrySnapshot {
   const rawAgents = Array.isArray(payload.agents) ? payload.agents : [];
   const agents = rawAgents.map((item, idx) =>
@@ -275,6 +421,20 @@ export function describeEvent(event: EventEnvelope): string {
       const resObj = payload.reservation as Record<string, unknown> | undefined;
       const label = resObj && typeof resObj.label === "string" ? resObj.label : "";
       return label ? `zone ${action}: ${label}` : `zone ${action}`;
+    }
+    case "dag_update": {
+      const version = typeof payload.dag_version === "number" ? payload.dag_version : 1;
+      const counts = payload.status_counts as Record<string, unknown> | undefined;
+      const degraded = counts && typeof counts.DEGRADED === "number" ? counts.DEGRADED : 0;
+      const done = counts && typeof counts.DONE === "number" ? counts.DONE : 0;
+      return degraded > 0
+        ? `DAG v${version} (${degraded} DEGRADED, ${done} DONE)`
+        : `DAG v${version} (${done} DONE)`;
+    }
+    case "alert": {
+      const itype = typeof payload.incident_type === "string" ? payload.incident_type : "ALERT";
+      const entity = typeof payload.entity_name === "string" ? payload.entity_name : "";
+      return entity ? `${itype}: ${entity}` : itype;
     }
     case "telemetry":
       return `telemetry @ tick ${event.tick}`;
@@ -482,6 +642,7 @@ function ensureSortedBySeq(events: EventEnvelope[]): EventEnvelope[] {
 export function buildReplayTimeline(rawEvents: EventEnvelope[]): ReplayTimeline {
   const events = ensureSortedBySeq(rawEvents);
   const telemetryIndices: number[] = [];
+  const dagIndices: number[] = [];
   const discreteIndices: number[] = [];
   const markers: DiscreteEventMarker[] = [];
   const productionSamples: ProductionSample[] = [];
@@ -507,6 +668,9 @@ export function buildReplayTimeline(rawEvents: EventEnvelope[]): ReplayTimeline 
         networkCount: typeof power.network_count === "number" ? power.network_count : 0,
       });
     } else {
+      if (ev.kind === "dag_update") {
+        dagIndices.push(i);
+      }
       discreteIndices.push(i);
       markers.push({
         seq: ev.seq,
@@ -522,6 +686,7 @@ export function buildReplayTimeline(rawEvents: EventEnvelope[]): ReplayTimeline 
   return {
     events,
     telemetryIndices,
+    dagIndices,
     discreteIndices,
     markers,
     productionSamples,
@@ -634,6 +799,7 @@ export function reconstructStateAtIndex(
       currentTick: 0,
       currentTsMs: null,
       snapshot: null,
+      dagSnapshot: null,
       agentTree: [],
       trails: {},
       reservations: [],
@@ -655,6 +821,12 @@ export function reconstructStateAtIndex(
   const snapEventIdx = telPos >= 0 ? timeline.telemetryIndices[telPos] : -1;
   let snapshot: TelemetrySnapshot | null = null;
   const trails: Record<string, Position[]> = {};
+
+  const dagPos = findLastLe(timeline.dagIndices, clampedIdx);
+  const dagSnapshot: DagSnapshot | null =
+    dagPos >= 0
+      ? normalizeDagSnapshot(timeline.events[timeline.dagIndices[dagPos]].payload)
+      : null;
 
   if (telPos >= 0) {
     const snapEvent = timeline.events[snapEventIdx];
@@ -835,6 +1007,7 @@ export function reconstructStateAtIndex(
       ev.kind !== "control" &&
       ev.kind !== "map_landmark" &&
       ev.kind !== "reservation" &&
+      ev.kind !== "dag_update" &&
       anomalies.length < 6
     ) {
       anomalies.push({
@@ -881,6 +1054,7 @@ export function reconstructStateAtIndex(
     currentTick: snapshot ? Math.max(snapshot.tick, cursorEvent.tick) : cursorEvent.tick,
     currentTsMs: cursorEvent.ts_ms,
     snapshot,
+    dagSnapshot,
     agentTree,
     trails,
     reservations,

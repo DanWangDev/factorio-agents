@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { AgentComparison, computeTeamRollups } from "../src/components/AgentComparison";
 import { AgentRoster } from "../src/components/AgentRoster";
 import { ControlBar } from "../src/components/ControlBar";
+import { DagProgressView } from "../src/components/DagProgressView";
 import { TelemetryCharts } from "../src/components/TelemetryCharts";
 import {
   ReplayReadOnlyError,
@@ -879,5 +880,204 @@ describe("PR-5 replay engine, hierarchy, health, and isolation", () => {
     );
     expect(tabHtml).toContain("Team (2: +1 sub)");
     expect(tabHtml).toContain("Owned");
+  });
+
+  it("reconstructs dag_update snapshots across Live/Replay scrubbing and renders DagProgressView crisis and empty states", () => {
+    const emptyHtml = renderToStaticMarkup(
+      createElement(DagProgressView, {
+        dagSnapshot: null,
+        selectedAgentId: null,
+        onSelectAgent: () => {},
+      }),
+    );
+    expect(emptyHtml).toContain(
+      "No Milestone DAG active yet. Start examples/gemini_swarm.py to visualize live DAG progress.",
+    );
+
+    const baseTs = 1735400200000;
+    const events: EventEnvelope[] = [
+      {
+        seq: 1,
+        ts_ms: baseTs,
+        tick: 200,
+        kind: "dag_update",
+        agent_id: null,
+        parent_agent_id: null,
+        payload: {
+          dag_version: 3,
+          goal: "Red science automation",
+          coordinator_llm_calls: 1,
+          tick: 200,
+          updated_ts_ms: baseTs,
+          status_counts: { PENDING: 0, READY: 0, RUNNING: 1, DONE: 2, DEGRADED: 0, BLOCKED: 0 },
+          nodes: [
+            {
+              id: "M1_steam_power",
+              title: "Steam Power",
+              role: "power",
+              zone: "power-north",
+              priority: 90,
+              depends_on: [],
+              status: "DONE",
+              assigned_agent_id: null,
+              degraded_reason: null,
+              blocked_by: [],
+              invariant_summary: "power 100% (900 kW)",
+            },
+            {
+              id: "M2_iron_smelt",
+              title: "Iron Smelting",
+              role: "smelter",
+              zone: "iron-patch",
+              priority: 80,
+              depends_on: [],
+              status: "DONE",
+              assigned_agent_id: null,
+              degraded_reason: null,
+              blocked_by: [],
+              invariant_summary: "iron-plate 30.0/min",
+            },
+            {
+              id: "M4_red_science",
+              title: "Red Science",
+              role: "science",
+              zone: "lab-core",
+              priority: 70,
+              depends_on: ["M1_steam_power", "M2_iron_smelt"],
+              status: "RUNNING",
+              assigned_agent_id: "sci-1",
+              degraded_reason: null,
+              blocked_by: [],
+              invariant_summary: "automation-science-pack: 4/10",
+            },
+          ],
+          assignments: { M4_red_science: "sci-1" },
+          patch_history: [],
+        },
+      },
+      {
+        seq: 2,
+        ts_ms: baseTs + 1000,
+        tick: 260,
+        kind: "dag_update",
+        agent_id: null,
+        parent_agent_id: null,
+        payload: {
+          dag_version: 4,
+          goal: "Red science automation",
+          coordinator_llm_calls: 2,
+          tick: 260,
+          updated_ts_ms: baseTs + 1000,
+          status_counts: { PENDING: 0, READY: 0, RUNNING: 1, DONE: 1, DEGRADED: 1, BLOCKED: 1 },
+          nodes: [
+            {
+              id: "M1a_secure_power",
+              title: "Clear Power Biters",
+              role: "combat",
+              zone: "power-north",
+              priority: 100,
+              depends_on: [],
+              status: "RUNNING",
+              assigned_agent_id: "power-1",
+              degraded_reason: null,
+              blocked_by: [],
+              invariant_summary: "zone power-north hostiles=2",
+            },
+            {
+              id: "M1_steam_power",
+              title: "Steam Power",
+              role: "power",
+              zone: "power-north",
+              priority: 90,
+              depends_on: ["M1a_secure_power"],
+              status: "DEGRADED",
+              assigned_agent_id: null,
+              degraded_reason: "SECTOR_ATTACKED (boiler)",
+              blocked_by: [],
+              invariant_summary: "SECTOR_ATTACKED (boiler)",
+            },
+            {
+              id: "M2_iron_smelt",
+              title: "Iron Smelting",
+              role: "smelter",
+              zone: "iron-patch",
+              priority: 80,
+              depends_on: [],
+              status: "DONE",
+              assigned_agent_id: null,
+              degraded_reason: null,
+              blocked_by: [],
+              invariant_summary: "iron-plate 30.0/min",
+            },
+            {
+              id: "M4_red_science",
+              title: "Red Science",
+              role: "science",
+              zone: "lab-core",
+              priority: 70,
+              depends_on: ["M1_steam_power", "M2_iron_smelt"],
+              status: "BLOCKED",
+              assigned_agent_id: null,
+              degraded_reason: null,
+              blocked_by: ["M1_steam_power"],
+              invariant_summary: "blocked by M1_steam_power",
+            },
+          ],
+          assignments: { M1a_secure_power: "power-1" },
+          patch_history: [
+            {
+              dag_version: 4,
+              base_dag_version: 3,
+              scope: "power-north",
+              reason: "Biter raid on steam power",
+              author: "coord-1",
+              critical_override: true,
+              op_count: 2,
+              summary: "+M1a_secure_power, M1_steam_power<-M1a_secure_power",
+              applied_ts_ms: baseTs + 900,
+            },
+          ],
+        },
+      },
+    ];
+
+    const timeline = buildReplayTimeline(events);
+    expect(describeEvent(events[0])).toBe("DAG v3 (2 DONE)");
+    expect(describeEvent(events[1])).toBe("DAG v4 (1 DEGRADED, 1 DONE)");
+
+    const stateAtV3 = reconstructStateAtSeq(timeline, 1);
+    expect(stateAtV3.dagSnapshot?.dag_version).toBe(3);
+    expect(stateAtV3.dagSnapshot?.nodes.find((n) => n.id === "M1_steam_power")?.status).toBe("DONE");
+
+    const stateAtV4 = reconstructStateAtSeq(timeline, 2);
+    expect(stateAtV4.dagSnapshot?.dag_version).toBe(4);
+    expect(stateAtV4.dagSnapshot?.coordinator_llm_calls).toBe(2);
+    expect(stateAtV4.dagSnapshot?.nodes.find((n) => n.id === "M1_steam_power")?.status).toBe(
+      "DEGRADED",
+    );
+    expect(stateAtV4.dagSnapshot?.nodes.find((n) => n.id === "M4_red_science")?.status).toBe(
+      "BLOCKED",
+    );
+    expect(stateAtV4.dagSnapshot?.nodes.find((n) => n.id === "M2_iron_smelt")?.status).toBe("DONE");
+
+    const dagTabHtml = renderToStaticMarkup(
+      createElement(TelemetryCharts, {
+        series: [],
+        power: null,
+        agents: [],
+        dagSnapshot: stateAtV4.dagSnapshot,
+        selectedAgentId: "power-1",
+        onSelectAgent: () => {},
+        initialTab: "dag",
+      }),
+    );
+    expect(dagTabHtml).toContain("DAG v4");
+    expect(dagTabHtml).toContain("Coordinator LLM calls: 2");
+    expect(dagTabHtml).toContain("DEGRADED");
+    expect(dagTabHtml).toContain("BLOCKED");
+    expect(dagTabHtml).toContain("SECTOR_ATTACKED (boiler)");
+    expect(dagTabHtml).toContain("@power-1");
+    expect(dagTabHtml).toContain("v3→v4");
+    expect(dagTabHtml).toContain("OVERRIDE");
   });
 });

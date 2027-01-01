@@ -219,6 +219,7 @@ export function App() {
             agentTree={stream.state.agentTree}
             reservations={stream.state.reservations}
             activityByAgent={stream.state.activityByAgent}
+            dagSnapshot={stream.state.dagSnapshot}
             selectedAgentId={selectedAgentId}
             onSelectAgent={setSelectedAgentId}
           />

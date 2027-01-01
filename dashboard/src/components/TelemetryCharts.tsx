@@ -4,13 +4,15 @@ import type {
   AgentActivityMetrics,
   AgentSummary,
   AgentTreeNode,
+  DagSnapshot,
   PowerStats,
   ProductionSample,
   ReservationRecord,
 } from "../types/events";
 import { AgentComparison } from "./AgentComparison";
+import { DagProgressView } from "./DagProgressView";
 
-type AnalyticsTab = "telemetry" | "comparison";
+type AnalyticsTab = "telemetry" | "comparison" | "dag";
 type RateMetric = "produced" | "consumed";
 type TimeWindow = "1m" | "5m" | "15m" | "all";
 
@@ -26,6 +28,7 @@ interface TelemetryChartsProps {
   agentTree?: AgentTreeNode[];
   reservations?: ReservationRecord[];
   activityByAgent?: Record<string, AgentActivityMetrics>;
+  dagSnapshot?: DagSnapshot | null;
   selectedAgentId: string | null;
   onSelectAgent: (agentId: string) => void;
   initialHiddenItems?: Record<string, boolean>;
@@ -62,6 +65,7 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
       agentTree = [],
       reservations = [],
       activityByAgent = {},
+      dagSnapshot = null,
       selectedAgentId,
       onSelectAgent,
       initialHiddenItems,
@@ -190,6 +194,16 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
               onClick={() => setActiveTab("comparison")}
             >
               Agent Comparison
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "dag"}
+              className={`dock-tab-btn${activeTab === "dag" ? " is-active" : ""}`}
+              onClick={() => setActiveTab("dag")}
+            >
+              Milestone DAG
+              {dagSnapshot ? ` (v${dagSnapshot.dag_version})` : ""}
             </button>
           </div>
           <span className="panel-subtitle mono">
@@ -392,12 +406,18 @@ export const TelemetryCharts = forwardRef<HTMLInputElement, TelemetryChartsProps
               )}
             </div>
           </div>
-        ) : (
+        ) : activeTab === "comparison" ? (
           <AgentComparison
             agents={agents}
             agentTree={agentTree}
             reservations={reservations}
             activityByAgent={activityByAgent}
+            selectedAgentId={selectedAgentId}
+            onSelectAgent={onSelectAgent}
+          />
+        ) : (
+          <DagProgressView
+            dagSnapshot={dagSnapshot}
             selectedAgentId={selectedAgentId}
             onSelectAgent={onSelectAgent}
           />
