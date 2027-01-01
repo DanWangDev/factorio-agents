@@ -39,13 +39,14 @@ from factorio_bridge.rcon_client import (
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 MOD_DIR = REPO_ROOT / "mod" / "agent_bridge"
 
-EXPECTED_21_ACTIONS = {
+EXPECTED_23_ACTIONS = {
     "move_to",
     "mine_nearest",
     "craft_item",
     "place_entity",
     "rotate_entity",
     "pick_up_entity",
+    "repair_entity",
     "insert_items",
     "take_items",
     "set_recipe",
@@ -55,6 +56,7 @@ EXPECTED_21_ACTIONS = {
     "wait_ticks",
     "scan_resources",
     "scan_entities",
+    "scan_hostiles",
     "inspect_entity",
     "check_placement",
     "get_recipes",
@@ -393,11 +395,11 @@ class _FakeActionLuaBackend:
 
 
 @pytest.mark.unit
-def test_action_registry_covers_all_21_actions_and_bounds() -> None:
-    assert set(ACTION_REGISTRY.keys()) == EXPECTED_21_ACTIONS
-    assert len(ACTION_REGISTRY) == 21
+def test_action_registry_covers_all_23_actions_and_bounds() -> None:
+    assert set(ACTION_REGISTRY.keys()) == EXPECTED_23_ACTIONS
+    assert len(ACTION_REGISTRY) == 23
 
-    # Valid minimal payloads for all 21 actions
+    # Valid minimal payloads for all 23 actions
     valid_samples: dict[str, dict[str, Any]] = {
         "move_to": {"x": 10.5, "y": -4.0},
         "mine_nearest": {"resource": "iron-ore", "count": 5},
@@ -405,6 +407,7 @@ def test_action_registry_covers_all_21_actions_and_bounds() -> None:
         "place_entity": {"name": "stone-furnace", "x": 3.0, "y": 4.0, "direction": "east"},
         "rotate_entity": {"unit_number": 42, "direction": "south"},
         "pick_up_entity": {"x": 3.0, "y": 4.0},
+        "repair_entity": {"unit_number": 42, "amount": 50.0},
         "insert_items": {"unit_number": 42, "item": "coal", "count": 5},
         "take_items": {"unit_number": 42, "item": "iron-plate", "count": 10},
         "set_recipe": {"unit_number": 42, "recipe": "iron-gear-wheel"},
@@ -414,6 +417,7 @@ def test_action_registry_covers_all_21_actions_and_bounds() -> None:
         "wait_ticks": {"ticks": 60},
         "scan_resources": {},
         "scan_entities": {},
+        "scan_hostiles": {"radius": 48.0, "limit": 20},
         "inspect_entity": {"unit_number": 42},
         "check_placement": {"name": "burner-mining-drill", "x": 1.0, "y": 2.0, "direction": "west"},
         "get_recipes": {},
