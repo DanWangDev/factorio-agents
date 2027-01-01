@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Annotated, Any, Literal, TypeVar
 
-from pydantic import BaseModel, BeforeValidator, Field, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 T = TypeVar("T")
 
@@ -73,6 +73,7 @@ class AgentSummary(BaseModel):
     health: float = 0.0
     max_health: float = 250.0
     paused: bool = False
+    reflex_retreat_on_damage: bool = True
     active_task: ActiveTask = Field(default_factory=ActiveTask)
     path_waypoints: EmptyDictAsList[Position] = Field(default_factory=list)
     thought_summary: str = ""
@@ -198,6 +199,78 @@ class ReservationResponse(BaseModel):
     conflicts: list[ReservationConflict] = Field(default_factory=list)
 
 
+class WorldEventRecord(BaseModel):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    id: int
+    tick: int = 0
+    subtype: str
+    agent_id: str | None = None
+    owner_agent_id: str | None = None
+    unit_number: int | None = None
+    entity_name: str | None = None
+    entity_type: str | None = None
+    position: Position | None = None
+    health: float | None = None
+    max_health: float | None = None
+    damage_amount: float | None = None
+    cause_name: str | None = None
+    cause_force: str | None = None
+    is_agent: bool | None = None
+    task_id: str | None = None
+    kind: str | None = None
+    code: str | None = None
+    message: str | None = None
+    from_pos: Position | None = Field(default=None, alias="from")
+    retreat_target: Position | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class InspectEntityResult(BaseModel):
+    unit_number: int | None = None
+    name: str
+    type: str
+    force: str = "neutral"
+    position: Position
+    distance: float
+    in_reach: bool = False
+    direction: Literal["north", "east", "south", "west"] = "north"
+    health: float | None = None
+    max_health: float | None = None
+    status: str | None = None
+    energy: float = 0.0
+    electric_network_id: int | None = None
+    recipe: str | None = None
+    crafting_progress: float | None = None
+    mining_progress: float | None = None
+    owner_agent_id: str | None = None
+    inventories: dict[str, dict[str, int]] = Field(default_factory=dict)
+
+
+class BatchOpRequest(BaseModel):
+    agent_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    action: str = Field(min_length=1, max_length=64)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class BatchRequest(BaseModel):
+    ops: list[BatchOpRequest] = Field(min_length=1, max_length=16)
+
+
+class BatchOpResult(BaseModel):
+    index: int
+    agent_id: str
+    action: str
+    ok: bool
+    data: Any = None
+    error: ErrorDetail | None = None
+
+
+class BatchResponse(BaseModel):
+    tick: int = 0
+    results: EmptyDictAsList[BatchOpResult] = Field(default_factory=list)
+
+
 class TelemetrySnapshot(BaseModel):
     tick: int = 0
     ups: float = 60.0
@@ -208,6 +281,8 @@ class TelemetrySnapshot(BaseModel):
     production: ProductionStats = Field(default_factory=ProductionStats)
     power: PowerStats = Field(default_factory=PowerStats)
     research: ResearchStats = Field(default_factory=ResearchStats)
+    world_events: EmptyDictAsList[WorldEventRecord] = Field(default_factory=list)
+    last_world_event_id: int = 0
 
 
 EventKind = Literal[
@@ -218,6 +293,9 @@ EventKind = Literal[
     "error",
     "map_landmark",
     "reservation",
+    "world_event",
+    "alert",
+    "dag_update",
 ]
 
 
@@ -303,6 +381,7 @@ class SpawnAgentRequest(BaseModel):
     starter_kit: Literal["freeplay", "empty"] = "freeplay"
     position: Position | None = None
     force: str = "player"
+    reflex_retreat_on_damage: bool = True
 
 
 class OverlayRequest(BaseModel):

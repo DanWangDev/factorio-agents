@@ -111,6 +111,10 @@ def generate_default_thought(action: str, params: dict[str, Any]) -> str:
         unit = params.get("unit_number")
         suffix = f"#{unit}" if unit is not None else f"({_fmt_coord(params.get('x'))},{_fmt_coord(params.get('y'))})"
         return _clip_thought(f"Picking up entity {suffix}")
+    if action == "repair_entity":
+        unit = params.get("unit_number")
+        suffix = f"#{unit}" if unit is not None else f"({_fmt_coord(params.get('x'))},{_fmt_coord(params.get('y'))})"
+        return _clip_thought(f"Repairing entity {suffix}")
     if action == "insert_items":
         return _clip_thought(f"Inserting {params.get('count', 1)}x {params.get('item', 'item')}")
     if action == "take_items":
@@ -132,6 +136,8 @@ def generate_default_thought(action: str, params: dict[str, Any]) -> str:
     if action == "scan_entities":
         ent = params.get("name") or params.get("type") or "entities"
         return _clip_thought(f"Scanning nearby {ent}")
+    if action == "scan_hostiles":
+        return _clip_thought(f"Scanning hostiles (r={_fmt_coord(params.get('radius', 48))})")
     if action == "inspect_entity":
         unit = params.get("unit_number")
         return _clip_thought(f"Inspecting entity #{unit}" if unit is not None else "Inspecting entity")

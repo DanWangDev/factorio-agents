@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from factorio_bridge.alerts import AlertCoalescer
+from factorio_bridge.event_store import EventSink, SqliteEventStore
 from factorio_bridge.sdk import (
     AgentHandle,
     FactorioAgentClient,
@@ -12,8 +14,11 @@ from factorio_bridge.sdk import (
 
 __all__ = [
     "AgentHandle",
+    "AlertCoalescer",
+    "EventSink",
     "FactorioAgentClient",
     "FactorioApiError",
+    "SqliteEventStore",
     "SyncAgentHandle",
     "SyncFactorioAgentClient",
     "__version__",

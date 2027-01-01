@@ -7,7 +7,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from factorio_bridge.models import EmptyDictAsList, ErrorDetail, Position
+from factorio_bridge.models import (
+    EmptyDictAsList,
+    ErrorDetail,
+    InspectEntityResult as InspectEntityResult,
+    Position,
+)
 
 Direction = Literal["north", "east", "south", "west"]
 ActionCategory = Literal[
@@ -142,6 +147,15 @@ class PickUpEntityParams(TargetEntityParams):
     pass
 
 
+class RepairEntityParams(TargetEntityParams):
+    amount: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=100000.0,
+        description="Optional max HP to restore (defaults to full max_health, bounded by repair-pack durability).",
+    )
+
+
 # --- Inventory & Factory Control ---
 
 
@@ -210,6 +224,13 @@ class ScanEntitiesParams(ActionParams):
     force: str | None = Field(default=None, min_length=1, description="Optional force name filter.")
     limit: int = Field(default=25, ge=1, le=50, description="Max entities to return (<= 50).")
     offset: int = Field(default=0, ge=0, description="Pagination offset into sorted matches.")
+    x: float | None = Field(default=None, description="Optional scan center X (defaults to agent position).")
+    y: float | None = Field(default=None, description="Optional scan center Y (defaults to agent position).")
+
+
+class ScanHostilesParams(ActionParams):
+    radius: float = Field(default=48.0, gt=0.0, le=64.0, description="Scan radius in tiles (<= 64).")
+    limit: int = Field(default=20, ge=1, le=30, description="Max hostiles to return (<= 30).")
     x: float | None = Field(default=None, description="Optional scan center X (defaults to agent position).")
     y: float | None = Field(default=None, description="Optional scan center Y (defaults to agent position).")
 
@@ -326,6 +347,23 @@ class ScanEntitiesResult(BaseModel):
     entities: EmptyDictAsList[ScannedEntity] = Field(default_factory=list)
 
 
+class HostileEntity(BaseModel):
+    unit_number: int | None = None
+    name: str
+    type: str
+    position: Position
+    distance: float
+    health: float | None = None
+    max_health: float | None = None
+
+
+class ScanHostilesResult(BaseModel):
+    center: Position
+    radius: float
+    total: int = 0
+    hostiles: EmptyDictAsList[HostileEntity] = Field(default_factory=list)
+
+
 class RecipeItemAmount(BaseModel):
     name: str
     amount: float = 1
@@ -437,6 +475,12 @@ _SPECS: tuple[ActionSpec, ...] = (
         params_model=PickUpEntityParams,
     ),
     ActionSpec(
+        name="repair_entity",
+        description="Repair a damaged reachable friendly entity using repair-packs from character inventory.",
+        category="building",
+        params_model=RepairEntityParams,
+    ),
+    ActionSpec(
         name="insert_items",
         description="Insert items from character inventory into a reachable machine, furnace, or chest.",
         category="inventory",
@@ -495,6 +539,13 @@ _SPECS: tuple[ActionSpec, ...] = (
         category="inspection",
         params_model=ScanEntitiesParams,
         response_model=ScanEntitiesResult,
+    ),
+    ActionSpec(
+        name="scan_hostiles",
+        description="Scan nearby enemy-force units, spawners, and turrets within radius <= 64 sorted by distance.",
+        category="inspection",
+        params_model=ScanHostilesParams,
+        response_model=ScanHostilesResult,
     ),
     ActionSpec(
         name="inspect_entity",
