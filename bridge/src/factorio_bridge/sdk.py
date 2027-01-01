@@ -620,6 +620,28 @@ class AgentHandle:
             thought=thought,
         )
 
+    async def scan_buildable_area(
+        self,
+        *,
+        radius: float = 32.0,
+        width: int = 8,
+        height: int = 8,
+        avoid_resources: bool = True,
+        max_results: int = 6,
+        origin: dict[str, float] | Position | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.scan_buildable_area(
+            self.agent_id,
+            radius=radius,
+            width=width,
+            height=height,
+            avoid_resources=avoid_resources,
+            max_results=max_results,
+            origin=origin,
+            thought=thought,
+        )
+
     async def inspect_entity(
         self,
         *,
@@ -899,7 +921,14 @@ class FactorioAgentClient:
 
     async def enqueue_swarm_command(
         self,
-        command: Literal["reset_bot", "retry_node", "force_replan", "inject_fault", "save_checkpoint"],
+        command: Literal[
+            "reset_bot",
+            "retry_node",
+            "force_replan",
+            "inject_fault",
+            "save_checkpoint",
+            "stop_swarm",
+        ],
         *,
         agent_id: str | None = None,
         node_id: str | None = None,
@@ -990,6 +1019,124 @@ class FactorioAgentClient:
 
     async def reset_world(self) -> dict[str, Any]:
         return await self._request("POST", "/api/reset")
+
+    async def reset_factorio_world(
+        self,
+        *,
+        seed: int | None = None,
+        peaceful_mode: bool | None = None,
+        timeout_s: float = 90.0,
+        stop_swarm: bool = True,
+    ) -> dict[str, Any]:
+        body = _strip_none(
+            {
+                "seed": seed,
+                "peaceful_mode": peaceful_mode,
+                "timeout_s": timeout_s,
+                "stop_swarm": stop_swarm,
+            }
+        )
+        return await self._request(
+            "POST",
+            "/api/world/reset",
+            json_body=body,
+            timeout_s=max(self._timeout_s, float(timeout_s) + 30.0),
+        )
+
+    async def launch_swarm(
+        self,
+        *,
+        mode: Literal["auto", "gemini", "heuristic"] = "auto",
+        preset: Literal["smelting", "steam_power", "red_science", "automation"] = "smelting",
+        goal: str | None = None,
+        model: str = "gemini-2.5-flash",
+        coordinator_model: str = "gemini-2.5-flash",
+        duration_s: float = 180.0,
+        inject_fault: bool = False,
+        skip_cleanup: bool = False,
+        budget_cap_usd: float | None = None,
+        max_rpm: int | None = None,
+        broker_url: str | None = None,
+    ) -> dict[str, Any]:
+        body = _strip_none(
+            {
+                "mode": mode,
+                "preset": preset,
+                "goal": goal,
+                "model": model,
+                "coordinator_model": coordinator_model,
+                "duration_s": duration_s,
+                "inject_fault": inject_fault,
+                "skip_cleanup": skip_cleanup,
+                "budget_cap_usd": budget_cap_usd,
+                "max_rpm": max_rpm,
+                "broker_url": broker_url,
+            }
+        )
+        return await self._request("POST", "/api/swarm/launch", json_body=body)
+
+    async def stop_swarm(
+        self,
+        *,
+        timeout_s: float = 10.0,
+        cleanup_agents: bool = True,
+    ) -> dict[str, Any]:
+        body = {"timeout_s": timeout_s, "cleanup_agents": cleanup_agents}
+        return await self._request(
+            "POST",
+            "/api/swarm/stop",
+            json_body=body,
+            timeout_s=max(self._timeout_s, float(timeout_s) + 15.0),
+        )
+
+    async def get_swarm_runner(self) -> dict[str, Any]:
+        return await self._request("GET", "/api/swarm/runner")
+
+    async def run_reset_and_start_macro(
+        self,
+        *,
+        seed: int | None = None,
+        peaceful_mode: bool | None = None,
+        reset_timeout_s: float = 90.0,
+        mode: Literal["auto", "gemini", "heuristic"] = "auto",
+        preset: Literal["smelting", "steam_power", "red_science", "automation"] = "smelting",
+        goal: str | None = None,
+        model: str = "gemini-2.5-flash",
+        coordinator_model: str = "gemini-2.5-flash",
+        duration_s: float = 180.0,
+        inject_fault: bool = False,
+        skip_cleanup: bool = False,
+        budget_cap_usd: float | None = None,
+        max_rpm: int | None = None,
+        llm_frozen: bool = False,
+        auto_expand_phases: bool = True,
+        broker_url: str | None = None,
+    ) -> dict[str, Any]:
+        body = _strip_none(
+            {
+                "seed": seed,
+                "peaceful_mode": peaceful_mode,
+                "reset_timeout_s": reset_timeout_s,
+                "mode": mode,
+                "preset": preset,
+                "goal": goal,
+                "model": model,
+                "coordinator_model": coordinator_model,
+                "duration_s": duration_s,
+                "inject_fault": inject_fault,
+                "skip_cleanup": skip_cleanup,
+                "budget_cap_usd": budget_cap_usd,
+                "max_rpm": max_rpm,
+                "llm_frozen": llm_frozen,
+                "auto_expand_phases": auto_expand_phases,
+                "broker_url": broker_url,
+            }
+        )
+        return await self._request("POST", "/api/macros/reset-and-run", json_body=body)
+
+    async def get_macro_status(self, macro_id: str) -> dict[str, Any]:
+        mid = _quote_segment(macro_id, name="macro_id")
+        return await self._request("GET", f"/api/macros/{mid}")
 
     async def toggle_overlay(self, enabled: bool) -> dict[str, Any]:
         return await self._request("POST", "/api/overlay", json_body={"enabled": enabled})
@@ -1219,7 +1366,7 @@ class FactorioAgentClient:
         except (OSError, WebSocketException) as exc:
             raise _broker_unreachable_error(ws_url, exc) from exc
 
-    # --- Typed wrappers for all 25 ACTION_REGISTRY actions ---
+    # --- Typed wrappers for all 26 ACTION_REGISTRY actions ---
 
     async def move_to(
         self,
@@ -1584,6 +1731,36 @@ class FactorioAgentClient:
             }
         )
         return await self.call_action(agent_id, "scan_water_edges", params)
+
+    async def scan_buildable_area(
+        self,
+        agent_id: str,
+        *,
+        radius: float = 32.0,
+        width: int = 8,
+        height: int = 8,
+        avoid_resources: bool = True,
+        max_results: int = 6,
+        origin: dict[str, float] | Position | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        origin_dict: dict[str, float] | None = None
+        if isinstance(origin, Position):
+            origin_dict = {"x": origin.x, "y": origin.y}
+        elif isinstance(origin, dict):
+            origin_dict = {"x": float(origin["x"]), "y": float(origin["y"])}
+        params = _strip_none(
+            {
+                "radius": radius,
+                "width": width,
+                "height": height,
+                "avoid_resources": avoid_resources,
+                "max_results": max_results,
+                "origin": origin_dict,
+                "thought": thought,
+            }
+        )
+        return await self.call_action(agent_id, "scan_buildable_area", params)
 
     async def inspect_entity(
         self,
@@ -2097,6 +2274,28 @@ class SyncAgentHandle:
             thought=thought,
         )
 
+    def scan_buildable_area(
+        self,
+        *,
+        radius: float = 32.0,
+        width: int = 8,
+        height: int = 8,
+        avoid_resources: bool = True,
+        max_results: int = 6,
+        origin: dict[str, float] | Position | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        return self.client.scan_buildable_area(
+            self.agent_id,
+            radius=radius,
+            width=width,
+            height=height,
+            avoid_resources=avoid_resources,
+            max_results=max_results,
+            origin=origin,
+            thought=thought,
+        )
+
     def check_placement(
         self,
         name: str,
@@ -2360,7 +2559,14 @@ class SyncFactorioAgentClient:
 
     def enqueue_swarm_command(
         self,
-        command: Literal["reset_bot", "retry_node", "force_replan", "inject_fault", "save_checkpoint"],
+        command: Literal[
+            "reset_bot",
+            "retry_node",
+            "force_replan",
+            "inject_fault",
+            "save_checkpoint",
+            "stop_swarm",
+        ],
         *,
         agent_id: str | None = None,
         node_id: str | None = None,
@@ -2451,6 +2657,124 @@ class SyncFactorioAgentClient:
 
     def reset_world(self) -> dict[str, Any]:
         return self._request("POST", "/api/reset")
+
+    def reset_factorio_world(
+        self,
+        *,
+        seed: int | None = None,
+        peaceful_mode: bool | None = None,
+        timeout_s: float = 90.0,
+        stop_swarm: bool = True,
+    ) -> dict[str, Any]:
+        body = _strip_none(
+            {
+                "seed": seed,
+                "peaceful_mode": peaceful_mode,
+                "timeout_s": timeout_s,
+                "stop_swarm": stop_swarm,
+            }
+        )
+        return self._request(
+            "POST",
+            "/api/world/reset",
+            json_body=body,
+            timeout_s=max(self._timeout_s, float(timeout_s) + 30.0),
+        )
+
+    def launch_swarm(
+        self,
+        *,
+        mode: Literal["auto", "gemini", "heuristic"] = "auto",
+        preset: Literal["smelting", "steam_power", "red_science", "automation"] = "smelting",
+        goal: str | None = None,
+        model: str = "gemini-2.5-flash",
+        coordinator_model: str = "gemini-2.5-flash",
+        duration_s: float = 180.0,
+        inject_fault: bool = False,
+        skip_cleanup: bool = False,
+        budget_cap_usd: float | None = None,
+        max_rpm: int | None = None,
+        broker_url: str | None = None,
+    ) -> dict[str, Any]:
+        body = _strip_none(
+            {
+                "mode": mode,
+                "preset": preset,
+                "goal": goal,
+                "model": model,
+                "coordinator_model": coordinator_model,
+                "duration_s": duration_s,
+                "inject_fault": inject_fault,
+                "skip_cleanup": skip_cleanup,
+                "budget_cap_usd": budget_cap_usd,
+                "max_rpm": max_rpm,
+                "broker_url": broker_url,
+            }
+        )
+        return self._request("POST", "/api/swarm/launch", json_body=body)
+
+    def stop_swarm(
+        self,
+        *,
+        timeout_s: float = 10.0,
+        cleanup_agents: bool = True,
+    ) -> dict[str, Any]:
+        body = {"timeout_s": timeout_s, "cleanup_agents": cleanup_agents}
+        return self._request(
+            "POST",
+            "/api/swarm/stop",
+            json_body=body,
+            timeout_s=max(self._timeout_s, float(timeout_s) + 15.0),
+        )
+
+    def get_swarm_runner(self) -> dict[str, Any]:
+        return self._request("GET", "/api/swarm/runner")
+
+    def run_reset_and_start_macro(
+        self,
+        *,
+        seed: int | None = None,
+        peaceful_mode: bool | None = None,
+        reset_timeout_s: float = 90.0,
+        mode: Literal["auto", "gemini", "heuristic"] = "auto",
+        preset: Literal["smelting", "steam_power", "red_science", "automation"] = "smelting",
+        goal: str | None = None,
+        model: str = "gemini-2.5-flash",
+        coordinator_model: str = "gemini-2.5-flash",
+        duration_s: float = 180.0,
+        inject_fault: bool = False,
+        skip_cleanup: bool = False,
+        budget_cap_usd: float | None = None,
+        max_rpm: int | None = None,
+        llm_frozen: bool = False,
+        auto_expand_phases: bool = True,
+        broker_url: str | None = None,
+    ) -> dict[str, Any]:
+        body = _strip_none(
+            {
+                "seed": seed,
+                "peaceful_mode": peaceful_mode,
+                "reset_timeout_s": reset_timeout_s,
+                "mode": mode,
+                "preset": preset,
+                "goal": goal,
+                "model": model,
+                "coordinator_model": coordinator_model,
+                "duration_s": duration_s,
+                "inject_fault": inject_fault,
+                "skip_cleanup": skip_cleanup,
+                "budget_cap_usd": budget_cap_usd,
+                "max_rpm": max_rpm,
+                "llm_frozen": llm_frozen,
+                "auto_expand_phases": auto_expand_phases,
+                "broker_url": broker_url,
+            }
+        )
+        return self._request("POST", "/api/macros/reset-and-run", json_body=body)
+
+    def get_macro_status(self, macro_id: str) -> dict[str, Any]:
+        mid = _quote_segment(macro_id, name="macro_id")
+        return self._request("GET", f"/api/macros/{mid}")
 
     def toggle_overlay(self, enabled: bool) -> dict[str, Any]:
         return self._request("POST", "/api/overlay", json_body={"enabled": enabled})
@@ -2622,7 +2946,7 @@ class SyncFactorioAgentClient:
             timeout_s=override_timeout,
         )
 
-    # --- Typed wrappers for all 25 ACTION_REGISTRY actions ---
+    # --- Typed wrappers for all 26 ACTION_REGISTRY actions ---
 
     def move_to(
         self,
@@ -2987,6 +3311,36 @@ class SyncFactorioAgentClient:
             }
         )
         return self.call_action(agent_id, "scan_water_edges", params)
+
+    def scan_buildable_area(
+        self,
+        agent_id: str,
+        *,
+        radius: float = 32.0,
+        width: int = 8,
+        height: int = 8,
+        avoid_resources: bool = True,
+        max_results: int = 6,
+        origin: dict[str, float] | Position | None = None,
+        thought: str | None = None,
+    ) -> dict[str, Any]:
+        origin_dict: dict[str, float] | None = None
+        if isinstance(origin, Position):
+            origin_dict = {"x": origin.x, "y": origin.y}
+        elif isinstance(origin, dict):
+            origin_dict = {"x": float(origin["x"]), "y": float(origin["y"])}
+        params = _strip_none(
+            {
+                "radius": radius,
+                "width": width,
+                "height": height,
+                "avoid_resources": avoid_resources,
+                "max_results": max_results,
+                "origin": origin_dict,
+                "thought": thought,
+            }
+        )
+        return self.call_action(agent_id, "scan_buildable_area", params)
 
     def inspect_entity(
         self,

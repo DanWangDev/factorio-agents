@@ -66,6 +66,7 @@ class DoneRule(BaseModel):
     baseline_mode: Literal["delta", "lifetime"] = "delta"
     technology: str | None = None
     agent_id: str | None = None
+    entity_names: list[str] | None = None
     zone: str | None = None
     anchor_key: str | None = None
     source_key: str | None = None
@@ -102,6 +103,16 @@ class InvariantRule(BaseModel):
     description: str = ""
 
 
+class RuntimeBlocker(BaseModel):
+    """Structured runtime blocker recorded on a milestone node."""
+
+    code: str = Field(min_length=1, max_length=64)
+    message: str = Field(default="", max_length=300)
+    agent_id: str | None = Field(default=None, max_length=64)
+    since_ts_ms: int = Field(default=0, ge=0)
+    retry_count: int = Field(default=0, ge=0)
+
+
 class MilestoneNode(BaseModel):
     """A single node in the versioned Factorio milestone DAG."""
 
@@ -119,6 +130,7 @@ class MilestoneNode(BaseModel):
     invariant_rule: InvariantRule | None = None
     required_items: list[str] = Field(default_factory=list)
     degraded_reason: str | None = None
+    blocker: RuntimeBlocker | None = None
     blocked_by: list[str] = Field(default_factory=list)
     invariant_summary: str = ""
 
@@ -211,6 +223,10 @@ class DagSnapshot(BaseModel):
 
     dag_version: int = Field(default=1, ge=0)
     goal: str = Field(default="", max_length=500)
+    preset: str | None = Field(default=None, max_length=64)
+    mode: str | None = Field(default=None, max_length=32)
+    runner_state: str | None = Field(default=None, max_length=32)
+    map_seed: int | None = None
     coordinator_llm_calls: int = Field(default=0, ge=0)
     tick: int = Field(default=0, ge=0)
     updated_ts_ms: int = Field(default=0, ge=0)
@@ -571,6 +587,7 @@ class MilestoneDagReconciler:
         zone_hostiles: Mapping[str, int] | None,
         completed_technologies: set[str],
         manual_completions: set[str],
+        owned_entity_counts: Mapping[str, int] | None = None,
     ) -> tuple[bool, str]:
         if rule.kind == "all_of":
             if not rule.sub_rules:
@@ -586,6 +603,7 @@ class MilestoneDagReconciler:
                     zone_hostiles=zone_hostiles,
                     completed_technologies=completed_technologies,
                     manual_completions=manual_completions,
+                    owned_entity_counts=owned_entity_counts,
                 )
                 if not ok:
                     return False, reason
@@ -606,6 +624,7 @@ class MilestoneDagReconciler:
                     zone_hostiles=zone_hostiles,
                     completed_technologies=completed_technologies,
                     manual_completions=manual_completions,
+                    owned_entity_counts=owned_entity_counts,
                 )
                 if ok:
                     return True, reason
@@ -672,6 +691,21 @@ class MilestoneDagReconciler:
             return done, f"research {tech}: {'done' if done else f'{telemetry.research.research_progress * 100:.0f}%'}"
 
         if rule.kind == "owned_entities":
+            if rule.entity_names:
+                wanted = set(rule.entity_names)
+                if owned_entity_counts is not None:
+                    actual = sum(int(owned_entity_counts.get(name, 0)) for name in wanted)
+                else:
+                    actual = sum(
+                        1
+                        for lm in telemetry.landmarks
+                        if lm.kind == "entity_placed"
+                        and lm.name in wanted
+                        and (not rule.agent_id or lm.agent_id == rule.agent_id)
+                    )
+                ok = actual >= rule.min_value
+                names_lbl = ",".join(rule.entity_names)
+                return ok, f"owned_entities({names_lbl})={actual}/{int(rule.min_value)}"
             if rule.agent_id:
                 agent = next((a for a in telemetry.agents if a.id == rule.agent_id), None)
                 actual = agent.owned_entities if agent is not None else 0
@@ -706,6 +740,7 @@ class MilestoneDagReconciler:
         active_alerts: Sequence[Mapping[str, Any]],
         electric_network_connectivity: Mapping[str, int | None] | None,
         zone_hostiles: Mapping[str, int] | None,
+        owned_entity_counts: Mapping[str, int] | None = None,
     ) -> tuple[bool, bool, str]:
         """Return (is_healthy, is_fast_alert_trigger, summary_or_reason)."""
         matching_alerts = [
@@ -728,6 +763,7 @@ class MilestoneDagReconciler:
                     active_alerts=active_alerts,
                     electric_network_connectivity=electric_network_connectivity,
                     zone_hostiles=zone_hostiles,
+                    owned_entity_counts=owned_entity_counts,
                 )
                 if not healthy:
                     return False, fast, msg
@@ -780,6 +816,21 @@ class MilestoneDagReconciler:
             return True, False, conn_msg
 
         if inv.kind == "owned_entities":
+            if inv.entity_names:
+                wanted = set(inv.entity_names)
+                if owned_entity_counts is not None:
+                    actual = sum(int(owned_entity_counts.get(name, 0)) for name in wanted)
+                else:
+                    actual = sum(
+                        1
+                        for lm in telemetry.landmarks
+                        if lm.kind == "entity_placed"
+                        and lm.name in wanted
+                        and (not inv.agent_id or lm.agent_id == inv.agent_id)
+                    )
+                ok = actual >= inv.min_value
+                names_lbl = ",".join(inv.entity_names)
+                return ok, False, f"owned_entities({names_lbl})={actual}/{int(inv.min_value)}"
             if inv.agent_id:
                 agent = next((a for a in telemetry.agents if a.id == inv.agent_id), None)
                 actual = agent.owned_entities if agent is not None else 0
@@ -805,10 +856,13 @@ class MilestoneDagReconciler:
         zone_hostiles: Mapping[str, int] | None = None,
         completed_technologies: Sequence[str] = (),
         manual_completions: Sequence[str] = (),
+        owned_entity_counts: Mapping[str, int] | None = None,
     ) -> DagSnapshot:
         """Deterministically evaluate all nodes against ground-truth telemetry (0 LLM calls)."""
         snap = _coerce_telemetry(telemetry)
         self._last_tick = snap.tick
+        if snap.map_seed is not None:
+            self._last_map_seed = snap.map_seed
         now = float(self._clock())
         tech_set = set(completed_technologies) | set(snap.research.completed_technologies)
         manual_set = set(manual_completions)
@@ -839,6 +893,7 @@ class MilestoneDagReconciler:
                 zone_hostiles=zone_hostiles,
                 completed_technologies=tech_set,
                 manual_completions=manual_set,
+                owned_entity_counts=owned_entity_counts,
             )
 
             inv_ok = True
@@ -852,6 +907,7 @@ class MilestoneDagReconciler:
                     active_alerts=filtered_alerts,
                     electric_network_connectivity=electric_network_connectivity,
                     zone_hostiles=zone_hostiles,
+                    owned_entity_counts=owned_entity_counts,
                 )
             node.invariant_summary = inv_summary
 
@@ -1482,7 +1538,15 @@ class MilestoneDagReconciler:
         packet.digest_bytes = size
         return packet
 
-    def snapshot(self, *, tick: int | None = None) -> DagSnapshot:
+    def snapshot(
+        self,
+        *,
+        tick: int | None = None,
+        preset: str | None = None,
+        mode: str | None = None,
+        map_seed: int | None = None,
+        runner_state: str | None = None,
+    ) -> DagSnapshot:
         """Return a deterministic, JSON-serializable DagSnapshot."""
         counts: dict[str, int] = {
             "PENDING": 0,
@@ -1502,9 +1566,14 @@ class MilestoneDagReconciler:
                 assignments[node.id] = node.assigned_agent_id
             ordered_nodes.append(node)
 
+        resolved_seed = map_seed if map_seed is not None else getattr(self, "_last_map_seed", None)
         return DagSnapshot(
             dag_version=self._dag_version,
             goal=self.goal,
+            preset=preset,
+            mode=mode,
+            map_seed=resolved_seed,
+            runner_state=runner_state,
             coordinator_llm_calls=self.coordinator_llm_calls,
             tick=self._last_tick if tick is None else tick,
             updated_ts_ms=int(self._wall_clock() * 1000),

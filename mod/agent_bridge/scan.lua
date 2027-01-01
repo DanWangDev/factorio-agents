@@ -299,6 +299,196 @@ function M.resolve_entity(surface, char, params)
   return nil, "INVALID_PARAMS", "Specify either unit_number or both x and y coordinates"
 end
 
+local UNBUILDABLE_TILE_NAMES = {
+  "water",
+  "deepwater",
+  "water-green",
+  "deepwater-green",
+  "water-shallow",
+  "water-mud",
+  "out-of-map",
+}
+
+local UNBUILDABLE_TILE_LOOKUP = {
+  ["water"] = true,
+  ["deepwater"] = true,
+  ["water-green"] = true,
+  ["deepwater-green"] = true,
+  ["water-shallow"] = true,
+  ["water-mud"] = true,
+  ["out-of-map"] = true,
+}
+
+local function is_tile_unbuildable(surface, tx, ty)
+  if type(surface.get_tile) ~= "function" then
+    return false
+  end
+  local ok_t, tile = pcall(function()
+    return surface.get_tile(tx, ty)
+  end)
+  if ok_t and tile and tile.valid ~= false and UNBUILDABLE_TILE_LOOKUP[tile.name] then
+    return true
+  end
+  return false
+end
+
+local function delta_to_dir_name(dx, dy)
+  if dx == 0 and dy < 0 then
+    return "north"
+  elseif dx > 0 and dy == 0 then
+    return "east"
+  elseif dx == 0 and dy > 0 then
+    return "south"
+  elseif dx < 0 and dy == 0 then
+    return "west"
+  end
+  return "north"
+end
+
+local function is_clear_off_ore_tile(surface, force, px, py)
+  local tx = math.floor(px)
+  local ty = math.floor(py)
+  for dx = -1, 1 do
+    for dy = -1, 1 do
+      if is_tile_unbuildable(surface, tx + dx, ty + dy) then
+        return false
+      end
+    end
+  end
+
+  local ok_ent, nearby = pcall(function()
+    return surface.find_entities_filtered({
+      area = {
+        { px - 1.2, py - 1.2 },
+        { px + 1.2, py + 1.2 },
+      },
+    })
+  end)
+  if ok_ent and type(nearby) == "table" then
+    for _, ent in ipairs(nearby) do
+      if ent and ent.valid then
+        if ent.type == "resource" or ent.type == "cliff" then
+          return false
+        end
+        if ent.force and ent.force.name == "player" and ent.type ~= "character" then
+          return false
+        end
+      end
+    end
+  end
+
+  if type(surface.can_place_entity) == "function" and prototypes and prototypes.entity and prototypes.entity["stone-furnace"] then
+    local ok_cp, can_place = pcall(function()
+      return surface.can_place_entity({
+        name = "stone-furnace",
+        position = { x = px, y = py },
+        direction = defines.direction.north,
+        force = force,
+        build_check_type = defines.build_check_type.manual,
+      })
+    end)
+    if ok_cp and can_place == false then
+      return false
+    end
+  end
+
+  return true
+end
+
+local function find_patch_perimeter_clear_tiles(surface, force, patch, origin)
+  local b = patch.bounds
+  local cx = math.floor(patch.center.x) + 0.5
+  local cy = math.floor(patch.center.y) + 0.5
+  local east_x = math.ceil(b.max_x) + 2.0
+  local west_x = math.floor(b.min_x) - 2.0
+  local south_y = math.ceil(b.max_y) + 2.0
+  local north_y = math.floor(b.min_y) - 2.0
+
+  local raw_candidates = {
+    { x = east_x, y = cy },
+    { x = east_x, y = cy - 3.0 },
+    { x = east_x, y = cy + 3.0 },
+    { x = west_x, y = cy },
+    { x = west_x, y = cy - 3.0 },
+    { x = west_x, y = cy + 3.0 },
+    { x = cx, y = south_y },
+    { x = cx - 3.0, y = south_y },
+    { x = cx + 3.0, y = south_y },
+    { x = cx, y = north_y },
+    { x = cx - 3.0, y = north_y },
+    { x = cx + 3.0, y = north_y },
+  }
+
+  local verified = {}
+  local seen = {}
+  for _, cand in ipairs(raw_candidates) do
+    local rx = round2(cand.x)
+    local ry = round2(cand.y)
+    local key = tostring(rx) .. ":" .. tostring(ry)
+    if not seen[key] then
+      seen[key] = true
+      if is_clear_off_ore_tile(surface, force, rx, ry) then
+        verified[#verified + 1] = {
+          x = rx,
+          y = ry,
+          _dist = distance_2d(origin, { x = rx, y = ry }),
+        }
+      end
+    end
+  end
+
+  table.sort(verified, function(a, b_item)
+    if a._dist ~= b_item._dist then
+      return a._dist < b_item._dist
+    end
+    if a.x ~= b_item.x then
+      return a.x < b_item.x
+    end
+    return a.y < b_item.y
+  end)
+
+  local out = {}
+  for i = 1, math.min(#verified, 8) do
+    out[#out + 1] = { x = verified[i].x, y = verified[i].y }
+  end
+  return out
+end
+
+local function compute_inland_clear_depth(surface, tx, ty, out_dx, out_dy, is_water_tile)
+  local depth = 0
+  for step = 1, 10 do
+    local ix = tx + out_dx * step
+    local iy = ty + out_dy * step
+    if is_water_tile(ix, iy) or is_tile_unbuildable(surface, ix, iy) then
+      break
+    end
+    local blocked = false
+    local ok_ent, ents = pcall(function()
+      return surface.find_entities_filtered({
+        area = {
+          { ix, iy },
+          { ix + 1, iy + 1 },
+        },
+      })
+    end)
+    if ok_ent and type(ents) == "table" then
+      for _, ent in ipairs(ents) do
+        if ent and ent.valid then
+          if ent.type == "cliff" or (ent.force and ent.force.name == "player" and ent.type ~= "character") then
+            blocked = true
+            break
+          end
+        end
+      end
+    end
+    if blocked then
+      break
+    end
+    depth = step
+  end
+  return depth
+end
+
 function M.scan_resources(agent, params)
   local char = agent.entity
   local surface = char.surface
@@ -448,6 +638,7 @@ function M.scan_resources(agent, params)
   local sliced = {}
   for i = 1, math.min(#patches, limit) do
     local p = patches[i]
+    p.perimeter_clear_tiles = find_patch_perimeter_clear_tiles(surface, char.force, p, origin)
     sliced[#sliced + 1] = p
     record_patch_landmark(p.resource, p.center, agent.agent_id)
   end
@@ -845,6 +1036,8 @@ function M.scan_water_edges(agent, params)
         if minus_is_water and not plus_is_water then
           out_dx, out_dy = dir.dx, dir.dy
         end
+        local inland_dir = delta_to_dir_name(out_dx, out_dy)
+        local inland_depth = compute_inland_clear_depth(surface, tx, ty, out_dx, out_dy, is_water_tile)
         placements[#placements + 1] = {
           position = { x = round2(cand.x), y = round2(cand.y) },
           direction = dir.name,
@@ -853,6 +1046,8 @@ function M.scan_water_edges(agent, params)
             x = round2(cand.x + out_dx),
             y = round2(cand.y + out_dy),
           },
+          inland_dir = inland_dir,
+          inland_clear_depth = inland_depth,
         }
         break
       end
@@ -885,6 +1080,240 @@ function M.scan_water_edges(agent, params)
     radius = radius,
     total = #placements,
     placements = sliced,
+  }
+end
+
+function M.scan_buildable_area(agent, params)
+  local char = agent.entity
+  local surface = char.surface
+  local radius = math.min(48, math.max(1, tonumber(params.radius) or 32))
+  local width = math.min(16, math.max(1, math.floor(tonumber(params.width) or 8)))
+  local height = math.min(16, math.max(1, math.floor(tonumber(params.height) or 8)))
+  local avoid_resources = (params.avoid_resources ~= false)
+  local max_results = math.min(12, math.max(1, math.floor(tonumber(params.max_results) or 6)))
+
+  local origin = { x = char.position.x, y = char.position.y }
+  if type(params.origin) == "table" and tonumber(params.origin.x) and tonumber(params.origin.y) then
+    origin = { x = tonumber(params.origin.x), y = tonumber(params.origin.y) }
+  elseif tonumber(params.x) and tonumber(params.y) then
+    origin = { x = tonumber(params.x), y = tonumber(params.y) }
+  end
+
+  chart_bounded_area(char.force, surface, origin, radius)
+
+  local half_w = math.ceil(width / 2)
+  local half_h = math.ceil(height / 2)
+  local min_tx = math.floor(origin.x - radius) - half_w
+  local max_tx = math.ceil(origin.x + radius) + half_w
+  local min_ty = math.floor(origin.y - radius) - half_h
+  local max_ty = math.ceil(origin.y + radius) + half_h
+  local grid_w = (max_tx - min_tx) + 1
+  local grid_h = (max_ty - min_ty) + 1
+  local stride_row = grid_w + 1
+
+  local blocked_grid = {}
+  local tree_grid = {}
+  local function mark_blocked(tx, ty)
+    if tx < min_tx or tx > max_tx or ty < min_ty or ty > max_ty then
+      return
+    end
+    local idx = (ty - min_ty + 1) * stride_row + (tx - min_tx + 1)
+    blocked_grid[idx] = 1
+  end
+  local function add_tree(tx, ty)
+    if tx < min_tx or tx > max_tx or ty < min_ty or ty > max_ty then
+      return
+    end
+    local idx = (ty - min_ty + 1) * stride_row + (tx - min_tx + 1)
+    tree_grid[idx] = (tree_grid[idx] or 0) + 1
+  end
+
+  local scan_area = {
+    { min_tx, min_ty },
+    { max_tx + 1, max_ty + 1 },
+  }
+
+  -- 1. Unbuildable / water tiles
+  if type(surface.find_tiles_filtered) == "function" then
+    local ok_tiles, bad_tiles = pcall(function()
+      return surface.find_tiles_filtered({
+        area = scan_area,
+        name = UNBUILDABLE_TILE_NAMES,
+      })
+    end)
+    if ok_tiles and type(bad_tiles) == "table" then
+      for _, tile in ipairs(bad_tiles) do
+        if tile and tile.valid ~= false and tile.position then
+          mark_blocked(math.floor(tile.position.x), math.floor(tile.position.y))
+        end
+      end
+    end
+  end
+
+  -- 2. Entities: cliffs, player buildings, hostiles, optional resources, and trees
+  local ok_ents, ents = pcall(function()
+    return surface.find_entities_filtered({ area = scan_area })
+  end)
+  if ok_ents and type(ents) == "table" then
+    for _, ent in ipairs(ents) do
+      if ent and ent.valid and ent.position then
+        local etype = ent.type
+        if etype == "tree" then
+          add_tree(math.floor(ent.position.x), math.floor(ent.position.y))
+        else
+          local is_blocker = false
+          if etype == "cliff" then
+            is_blocker = true
+          elseif etype == "resource" and avoid_resources then
+            is_blocker = true
+          elseif etype == "simple-entity" then
+            local ok_proto, proto = pcall(function() return ent.prototype end)
+            local box = nil
+            if ok_proto and proto ~= nil then
+              local ok_cb, cb = pcall(function() return proto.collision_box end)
+              if ok_cb and type(cb) == "table" then
+                box = cb
+              end
+            else
+              local ok_bb, raw_bb = pcall(function() return ent.bounding_box end)
+              if ok_bb and type(raw_bb) == "table" then
+                box = raw_bb
+              end
+            end
+            if box and box.left_top and box.right_bottom
+              and (box.right_bottom.x > box.left_top.x)
+              and (box.right_bottom.y > box.left_top.y) then
+              is_blocker = true
+            end
+          elseif etype ~= "character" and etype ~= "particle" and etype ~= "smoke" and etype ~= "corpse" and etype ~= "item-entity" then
+            local fname = ent.force and ent.force.name or "neutral"
+            if fname == "player" or fname == "enemy" then
+              is_blocker = true
+            end
+          end
+
+          if is_blocker then
+            local bb = nil
+            local ok_bb, raw_bb = pcall(function() return ent.bounding_box end)
+            if ok_bb and type(raw_bb) == "table" and raw_bb.left_top and raw_bb.right_bottom then
+              bb = raw_bb
+            end
+            if bb then
+              local bx0 = math.floor(bb.left_top.x)
+              local by0 = math.floor(bb.left_top.y)
+              local bx1 = math.floor(bb.right_bottom.x - 0.0001)
+              local by1 = math.floor(bb.right_bottom.y - 0.0001)
+              if bx1 < bx0 then bx1 = bx0 end
+              if by1 < by0 then by1 = by0 end
+              for bx = bx0, bx1 do
+                for by = by0, by1 do
+                  mark_blocked(bx, by)
+                end
+              end
+            else
+              mark_blocked(math.floor(ent.position.x), math.floor(ent.position.y))
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- 3. Build 2D prefix sums for O(1) rectangle queries
+  local pref_b = {}
+  local pref_t = {}
+  for y = 1, grid_h do
+    local row_off = y * stride_row
+    local prev_off = (y - 1) * stride_row
+    local run_b = 0
+    local run_t = 0
+    for x = 1, grid_w do
+      local idx = row_off + x
+      run_b = run_b + (blocked_grid[idx] or 0)
+      run_t = run_t + (tree_grid[idx] or 0)
+      pref_b[idx] = (pref_b[prev_off + x] or 0) + run_b
+      pref_t[idx] = (pref_t[prev_off + x] or 0) + run_t
+    end
+  end
+
+  local function rect_sum(pref, x1, y1, x2, y2)
+    return (pref[y2 * stride_row + x2] or 0)
+      - (pref[(y1 - 1) * stride_row + x2] or 0)
+      - (pref[y2 * stride_row + (x1 - 1)] or 0)
+      + (pref[(y1 - 1) * stride_row + (x1 - 1)] or 0)
+  end
+
+  -- 4. Scan 2-tile stride rectangles within bounded radius
+  local raw_candidates = {}
+  local start_x = 1
+  local start_y = 1
+  local end_x = grid_w - width + 1
+  local end_y = grid_h - height + 1
+  for gx = start_x, end_x, 2 do
+    local tx0 = min_tx + gx - 1
+    local cx = tx0 + (width / 2.0)
+    for gy = start_y, end_y, 2 do
+      local ty0 = min_ty + gy - 1
+      local cy = ty0 + (height / 2.0)
+      local dist = distance_2d(origin, { x = cx, y = cy })
+      if dist <= radius then
+        local bsum = rect_sum(pref_b, gx, gy, gx + width - 1, gy + height - 1)
+        if bsum == 0 then
+          local tsum = rect_sum(pref_t, gx, gy, gx + width - 1, gy + height - 1)
+          raw_candidates[#raw_candidates + 1] = {
+            center = { x = round2(cx), y = round2(cy) },
+            area = {
+              left_top = { x = round2(tx0), y = round2(ty0) },
+              right_bottom = { x = round2(tx0 + width), y = round2(ty0 + height) },
+            },
+            distance = round2(dist),
+            tree_count = tsum,
+          }
+        end
+      end
+    end
+  end
+
+  table.sort(raw_candidates, function(a, b)
+    if a.distance ~= b.distance then
+      return a.distance < b.distance
+    end
+    if a.tree_count ~= b.tree_count then
+      return a.tree_count < b.tree_count
+    end
+    if a.center.x ~= b.center.x then
+      return a.center.x < b.center.x
+    end
+    return a.center.y < b.center.y
+  end)
+
+  -- Select diverse, well-spaced candidates (avoid returning near-duplicate shifted rectangles).
+  local min_spacing = math.max(2.0, math.min(width, height) * 0.5)
+  local selected = {}
+  for _, cand in ipairs(raw_candidates) do
+    local too_close = false
+    for _, prev in ipairs(selected) do
+      if distance_2d(cand.center, prev.center) < min_spacing then
+        too_close = true
+        break
+      end
+    end
+    if not too_close then
+      selected[#selected + 1] = cand
+      if #selected >= max_results then
+        break
+      end
+    end
+  end
+
+  return {
+    origin = { x = round2(origin.x), y = round2(origin.y) },
+    radius = radius,
+    width = width,
+    height = height,
+    avoid_resources = avoid_resources,
+    total_candidates = #raw_candidates,
+    candidates = selected,
   }
 end
 

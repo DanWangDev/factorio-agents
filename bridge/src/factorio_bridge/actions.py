@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from factorio_bridge.models import (
     EmptyDictAsList,
@@ -246,6 +247,24 @@ class ScanWaterEdgesParams(ActionParams):
     y: float | None = Field(default=None, description="Optional scan center Y (defaults to agent position).")
 
 
+class ScanBuildableAreaParams(ActionParams):
+    radius: float = Field(default=32.0, gt=0.0, le=48.0, description="Scan radius in tiles (<= 48).")
+    width: int = Field(default=8, ge=1, le=16, description="Parcel width in tiles (1..16).")
+    height: int = Field(default=8, ge=1, le=16, description="Parcel height in tiles (1..16).")
+    avoid_resources: bool = Field(default=True, description="Exclude rectangles overlapping resource tiles.")
+    max_results: int = Field(default=6, ge=1, le=12, description="Max sorted buildable parcels to return (<= 12).")
+    origin: Position | None = Field(default=None, description="Optional scan center {x, y} (defaults to agent position).")
+    x: float | None = Field(default=None, allow_inf_nan=False, description="Optional scan center X (defaults to agent position).")
+    y: float | None = Field(default=None, allow_inf_nan=False, description="Optional scan center Y (defaults to agent position).")
+
+    @field_validator("origin")
+    @classmethod
+    def _validate_origin_finite(cls, value: Position | None) -> Position | None:
+        if value is not None and not (math.isfinite(value.x) and math.isfinite(value.y)):
+            raise ValueError("origin coordinates must be finite numbers.")
+        return value
+
+
 class InspectEntityParams(TargetEntityParams):
     pass
 
@@ -353,6 +372,7 @@ class ResourcePatch(BaseModel):
     tile_count: int
     total_amount: int
     bounds: PatchBounds
+    perimeter_clear_tiles: EmptyDictAsList[Position] = Field(default_factory=list)
 
 
 class ScanResourcesResult(BaseModel):
@@ -404,6 +424,8 @@ class WaterEdgePlacement(BaseModel):
     direction: Direction = "north"
     distance: float
     output_position: Position
+    inland_dir: Direction | None = None
+    inland_clear_depth: int | None = None
 
 
 class ScanWaterEdgesResult(BaseModel):
@@ -411,6 +433,28 @@ class ScanWaterEdgesResult(BaseModel):
     radius: float
     total: int = 0
     placements: EmptyDictAsList[WaterEdgePlacement] = Field(default_factory=list)
+
+
+class ParcelArea(BaseModel):
+    left_top: Position
+    right_bottom: Position
+
+
+class BuildableParcel(BaseModel):
+    center: Position
+    area: ParcelArea
+    distance: float
+    tree_count: int = 0
+
+
+class ScanBuildableAreaResult(BaseModel):
+    origin: Position
+    radius: float
+    width: int
+    height: int
+    avoid_resources: bool = True
+    total_candidates: int = 0
+    candidates: EmptyDictAsList[BuildableParcel] = Field(default_factory=list)
 
 
 class RecipeItemAmount(BaseModel):
@@ -602,6 +646,13 @@ _SPECS: tuple[ActionSpec, ...] = (
         category="inspection",
         params_model=ScanWaterEdgesParams,
         response_model=ScanWaterEdgesResult,
+    ),
+    ActionSpec(
+        name="scan_buildable_area",
+        description="Scan bounded flat buildable rectangles avoiding water, cliffs, buildings, and optional ore patches.",
+        category="inspection",
+        params_model=ScanBuildableAreaParams,
+        response_model=ScanBuildableAreaResult,
     ),
     ActionSpec(
         name="inspect_entity",

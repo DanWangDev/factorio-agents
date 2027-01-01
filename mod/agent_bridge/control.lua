@@ -106,6 +106,7 @@ local function ensure_storage()
   storage.active_zones = storage.active_zones or {}
   storage.speech_bubbles = storage.speech_bubbles or {}
   storage.comm_lines = storage.comm_lines or {}
+  storage.script_craft_triggers = storage.script_craft_triggers or {}
   world_events.ensure_storage()
   if storage.next_task_seq == nil then
     storage.next_task_seq = 0
@@ -244,6 +245,16 @@ local function require_agent(req_id, agent_id)
 end
 
 local function handle_ping(req)
+  local surface = game.surfaces["nauvis"] or game.surfaces[1]
+  local map_seed = nil
+  if surface then
+    local ok_seed, seed_val = pcall(function()
+      return surface.map_gen_settings and surface.map_gen_settings.seed
+    end)
+    if ok_seed and type(seed_val) == "number" then
+      map_seed = math.floor(seed_val)
+    end
+  end
   return make_ok(req.req_id, {
     pong = true,
     mod = "agent_bridge",
@@ -251,6 +262,7 @@ local function handle_ping(req)
     factorio_version = script.active_mods["base"] or "",
     active_mods = script.active_mods,
     tick = game.tick,
+    map_seed = map_seed,
   })
 end
 
@@ -741,6 +753,15 @@ local function handle_scan_water_edges(req)
   return make_ok(req.req_id, scan.scan_water_edges(agent, req.params or {}))
 end
 
+local function handle_scan_buildable_area(req)
+  local agent_id = req.agent_id or (req.params and req.params.agent_id)
+  local agent, err = require_agent(req.req_id, agent_id)
+  if err then
+    return err
+  end
+  return make_ok(req.req_id, scan.scan_buildable_area(agent, req.params or {}))
+end
+
 local function handle_save_checkpoint(req)
   local params = req.params or {}
   local name = params.name
@@ -1062,6 +1083,11 @@ local function handle_sync_zone_overlays(req)
   return make_ok(req.req_id, overlay.sync_zone_overlays(zones))
 end
 
+local function handle_sync_mission_overlay(req)
+  local params = req.params or {}
+  return make_ok(req.req_id, overlay.sync_mission_overlay(params))
+end
+
 local ACTION_HANDLERS
 
 local BATCH_ALLOWED_ACTIONS = {
@@ -1083,6 +1109,7 @@ local BATCH_ALLOWED_ACTIONS = {
   scan_entities = true,
   scan_hostiles = true,
   scan_water_edges = true,
+  scan_buildable_area = true,
   inspect_entity = true,
   check_placement = true,
   get_recipes = true,
@@ -1216,6 +1243,7 @@ ACTION_HANDLERS = {
   scan_entities = handle_scan_entities,
   scan_hostiles = handle_scan_hostiles,
   scan_water_edges = handle_scan_water_edges,
+  scan_buildable_area = handle_scan_buildable_area,
   inspect_entity = handle_inspect_entity,
   check_placement = handle_check_placement,
   get_recipes = handle_get_recipes,
@@ -1225,6 +1253,8 @@ ACTION_HANDLERS = {
   message_agent = handle_message_agent,
   add_chart_tag = handle_add_chart_tag,
   sync_zone_overlays = handle_sync_zone_overlays,
+  -- PR-11 control-plane mission HUD overlay (excluded from BATCH_ALLOWED_ACTIONS and ACTION_REGISTRY)
+  sync_mission_overlay = handle_sync_mission_overlay,
   -- PR-7 single-tick batched RPC
   batch = handle_batch,
   -- PR-9 admin checkpoint & crisis drills (never exposed in default gameplay MCP tools)
