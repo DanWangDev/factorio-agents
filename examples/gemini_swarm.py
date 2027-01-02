@@ -2600,7 +2600,7 @@ async def _ensure_raw_resource(
                     if cur >= needed:
                         return
                     tpos = tree["position"]
-                    with contextlib.suppress(FactorioApiError):
+                    try:
                         await _move_to_resilient(
                             client,
                             agent_id,
@@ -2628,6 +2628,9 @@ async def _ensure_raw_resource(
                                 timeout_s=20.0,
                                 thought="Chopping tree for wood",
                             )
+                    except FactorioApiError as exc:
+                        if exc.code == "AGENT_PAUSED":
+                            raise
                 cur_end = int(((await bot.get_state()).get("inventory") or {}).get("wood", 0))
                 if cur_end >= needed:
                     return
@@ -2637,7 +2640,7 @@ async def _ensure_raw_resource(
         # Fair-play Factorio boost: harvest nearby big-rock/huge-rock (20-50 stone in ~2s instead of 30s hand-mining!);
         # keep copper-1 off rocks during opening bootstrap (<15 stone) so it NEVER collides with iron-1's opening rock!
         if agent_id in ("iron-1", "power-1") or (agent_id == "copper-1" and needed >= 15):
-            with contextlib.suppress(FactorioApiError):
+            try:
                 st_pos = (await bot.get_state()).get("position") or {}
                 ax, ay = float(st_pos.get("x", 0.0)), float(st_pos.get("y", 0.0))
                 rocks = (await bot.scan_entities(radius=64.0, type="simple-entity", limit=20))["data"].get("entities") or []
@@ -2653,7 +2656,7 @@ async def _ensure_raw_resource(
                     if cur >= needed:
                         return
                     rpos = rock["position"]
-                    with contextlib.suppress(FactorioApiError):
+                    try:
                         await _move_to_resilient(
                             client,
                             agent_id,
@@ -2681,9 +2684,15 @@ async def _ensure_raw_resource(
                                 timeout_s=20.0,
                                 thought="Harvesting stone rock",
                             )
+                    except FactorioApiError as exc:
+                        if exc.code == "AGENT_PAUSED":
+                            raise
                 cur_after_rocks = int(((await bot.get_state()).get("inventory") or {}).get("stone", 0))
                 if cur_after_rocks >= needed:
                     return
+            except FactorioApiError as exc:
+                if exc.code == "AGENT_PAUSED":
+                    raise
 
     patch = patches.get(item_name)
     await _mine_resource_resilient(
@@ -3835,10 +3844,11 @@ class GeminiSwarmRunner:
                     state=self.state,
                 )
             except FactorioApiError as exc:
-                if exc.code == "AGENT_PAUSED":
+                if exc.code == "AGENT_PAUSED" or self.state.depot is None:
                     raise
             except Exception:
-                pass
+                if self.state.depot is None:
+                    raise
         else:
             await _safe_message_agent(
                 client,
@@ -3849,6 +3859,8 @@ class GeminiSwarmRunner:
                 state=self.state,
             )
 
+        if self.preset != "smelting" and self.state.depot is None:
+            raise RuntimeError("M0_recon cannot complete without a placed Shared Depot")
         async with self._reconcile_lock:
             self.reconciler.mark_manual_done("M0_recon")
         await self._reconcile_and_escalate(client, fresh=True, force_publish=True)
@@ -6395,16 +6407,19 @@ class GeminiSwarmRunner:
             target = asm_targets[next_slot] if next_slot < len(asm_targets) else asm_targets[-1]
             asm_rec = await self._place_science_building(client, agent_id, "assembling-machine-1", target)
             asm_rec["slot"] = next_slot
+            async with self._science_build_lock:
+                self.state.assemblers.append(asm_rec)
+                self.state.assemblers.sort(key=lambda a: int(a.get("slot", 99)))
             if recipe_for_slot is not None:
                 rec_name = recipe_for_slot(next_slot)
                 ax, ay = asm_rec["pos"]
                 await _move_to_resilient(client, agent_id, ax, ay, radius=4.5, timeout_s=20.0, thought=f"Setting {rec_name}", lock=lock)
-                with contextlib.suppress(FactorioApiError):
+                try:
                     await bot.set_recipe(recipe=rec_name, unit_number=int(asm_rec["unit_number"]), thought=_clip_thought(f"Set {rec_name}"))
                     asm_rec["recipe"] = rec_name
-            async with self._science_build_lock:
-                self.state.assemblers.append(asm_rec)
-                self.state.assemblers.sort(key=lambda a: int(a.get("slot", 99)))
+                except FactorioApiError as exc:
+                    if exc.code == "AGENT_PAUSED":
+                        raise
             await self._refresh_electric_connectivity(client)
             await self._reconcile_and_escalate(client, fresh=True, force_publish=True)
             return asm_rec
@@ -7242,50 +7257,73 @@ class GeminiSwarmRunner:
                     seen_units.add(int(eu))
                     furnace_positions.append((float(ep[0]), float(ep[1])))
 
+        candidates: list[str] = []
+        for aid in (
+            "coord-1",
+            "scout-1",
+            "power-1",
+            "iron-1",
+            "copper-1",
+            *sorted(self.state.spawned_specialists),
+        ):
+            if aid not in candidates:
+                candidates.append(aid)
+
+        scanner_idx = 0
+
+        async def _scan_with_unpaused(**scan_kwargs: Any) -> dict[str, Any] | None:
+            nonlocal scanner_idx
+            while scanner_idx < len(candidates):
+                aid = candidates[scanner_idx]
+                try:
+                    return (await client.scan_entities(aid, **scan_kwargs))["data"]
+                except FactorioApiError as exc:
+                    if exc.code in ("AGENT_PAUSED", "AGENT_NOT_FOUND"):
+                        scanner_idx += 1
+                        continue
+                    return None
+            return None
+
         # Also scan player-force stone-furnaces around known patches to be 100% comprehensive
         for patch in self.state.patches.values():
             ctr = patch.get("center") or {}
             if "x" not in ctr or "y" not in ctr:
                 continue
-            with contextlib.suppress(FactorioApiError):
-                res = (
-                    await client.scan_entities(
-                        "coord-1",
-                        radius=40.0,
-                        name="stone-furnace",
-                        force="player",
-                        x=float(ctr["x"]),
-                        y=float(ctr["y"]),
-                        limit=50,
-                    )
-                )["data"]
-                for ent in res.get("entities") or []:
-                    u = ent.get("unit_number")
-                    epos = ent.get("position") or {}
-                    if u and int(u) not in seen_units and "x" in epos and "y" in epos:
-                        seen_units.add(int(u))
-                        furnace_positions.append((float(epos["x"]), float(epos["y"])))
+            res = await _scan_with_unpaused(
+                radius=40.0,
+                name="stone-furnace",
+                force="player",
+                x=float(ctr["x"]),
+                y=float(ctr["y"]),
+                limit=50,
+            )
+            if res is None:
+                continue
+            for ent in res.get("entities") or []:
+                u = ent.get("unit_number")
+                epos = ent.get("position") or {}
+                if u and int(u) not in seen_units and "x" in epos and "y" in epos:
+                    seen_units.add(int(u))
+                    furnace_positions.append((float(epos["x"]), float(epos["y"])))
 
         on_ore = 0
         for fx, fy in furnace_positions:
-            with contextlib.suppress(FactorioApiError):
-                res = (
-                    await client.scan_entities(
-                        "coord-1",
-                        radius=2.2,
-                        type="resource",
-                        x=fx,
-                        y=fy,
-                        limit=15,
-                    )
-                )["data"]
-                overlaps = any(
-                    abs(float((e.get("position") or {}).get("x", 999.0)) - fx) < 1.5
-                    and abs(float((e.get("position") or {}).get("y", 999.0)) - fy) < 1.5
-                    for e in (res.get("entities") or [])
-                )
-                if overlaps:
-                    on_ore += 1
+            res = await _scan_with_unpaused(
+                radius=2.2,
+                type="resource",
+                x=fx,
+                y=fy,
+                limit=15,
+            )
+            if res is None:
+                continue
+            overlaps = any(
+                abs(float((e.get("position") or {}).get("x", 999.0)) - fx) < 1.5
+                and abs(float((e.get("position") or {}).get("y", 999.0)) - fy) < 1.5
+                for e in (res.get("entities") or [])
+            )
+            if overlaps:
+                on_ore += 1
         return on_ore
 
     async def _run_lab_and_red_science(self, client: FactorioAgentClient, agent_id: str) -> None:

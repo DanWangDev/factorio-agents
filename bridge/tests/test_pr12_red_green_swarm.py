@@ -756,3 +756,163 @@ async def test_worker_llm_error_attributes_lab_reuse_and_broker_agent_id_parity(
     assert placed is not None and placed["unit_number"] == 901
     assert withdrew is False
     assert crafted is False
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_run_recon_wood_gather_pause_reraises_and_leaves_m0_incomplete() -> None:
+    mod = _load_gemini_swarm_module()
+    runner = mod.GeminiSwarmRunner(preset="green_science", mode="heuristic")
+
+    class _PausedWoodScoutBot:
+        async def say(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def get_state(self) -> dict[str, Any]:
+            return {"paused": False, "position": {"x": 0.0, "y": 0.0}, "inventory": {"wood": 0}}
+
+        async def scan_resources(self, *, resource: str | None = None, **_kw: Any) -> dict[str, Any]:
+            offsets = {"coal": (10.0, 0.0), "iron-ore": (-10.0, 0.0), "copper-ore": (0.0, 10.0), "stone": (0.0, -10.0)}
+            cx, cy = offsets.get(resource or "coal", (10.0, 0.0))
+            return {
+                "data": {
+                    "patches": [
+                        {
+                            "resource": resource or "coal",
+                            "center": {"x": cx, "y": cy},
+                            "nearest_tile": {"x": cx, "y": cy},
+                            "bounds": {"min_x": cx - 2.0, "max_x": cx + 2.0, "min_y": cy - 2.0, "max_y": cy + 2.0},
+                            "tile_count": 25,
+                            "distance": 10.0,
+                            "total_amount": 50000,
+                        }
+                    ]
+                }
+            }
+
+        async def scan_buildable_area(self, **_kw: Any) -> dict[str, Any]:
+            return {"data": {"parcels": []}}
+
+        async def scan_entities(self, **_kw: Any) -> dict[str, Any]:
+            return {"data": {"entities": [{"name": "tree-01", "position": {"x": 3.0, "y": 0.0}}]}}
+
+        async def add_chart_tag(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def move_to(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def mine_nearest(self, **_kw: Any) -> dict[str, Any]:
+            raise FactorioApiError(status_code=409, code="AGENT_PAUSED", message="scout-1 paused chopping tree")
+
+    class _PausedWoodScoutClient:
+        def __init__(self) -> None:
+            self._bot = _PausedWoodScoutBot()
+
+        def agent(self, _aid: str) -> _PausedWoodScoutBot:
+            return self._bot
+
+        async def get_state(self, _aid: str) -> dict[str, Any]:
+            return await self._bot.get_state()
+
+        async def move_to(self, _aid: str, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def scan_resources(self, _aid: str, *, resource: str | None = None, **_kw: Any) -> dict[str, Any]:
+            return await self._bot.scan_resources(resource=resource, **_kw)
+
+        async def scan_water_edges(self, _aid: str, **_kw: Any) -> dict[str, Any]:
+            return {
+                "data": {
+                    "placements": [
+                        {
+                            "position": {"x": 0.0, "y": -20.0},
+                            "direction": "south",
+                            "land_position": {"x": 0.0, "y": -19.0},
+                            "output_position": {"x": 0.0, "y": -19.0},
+                            "distance": 20.0,
+                        }
+                    ]
+                }
+            }
+
+        async def create_reservation(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"reservation": {"reservation_id": "res-1"}}
+
+    with pytest.raises(FactorioApiError) as exc_info:
+        await runner._run_recon(_PausedWoodScoutClient())
+    assert exc_info.value.code == "AGENT_PAUSED"
+    assert runner.state.depot is None
+    m0 = runner.reconciler.get_node("M0_recon")
+    assert m0 is not None and m0.status != "DONE"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_claim_and_place_assembler_tracks_placement_before_recipe_pause() -> None:
+    mod = _load_gemini_swarm_module()
+    runner = mod.GeminiSwarmRunner(preset="green_science", mode="heuristic")
+    # Pre-seed slot 1 so we also verify slot-sorted insertion for slot 0
+    runner.state.assemblers = [{"unit_number": 802, "pos": (8.5, 21.5), "slot": 1, "recipe": "iron-gear-wheel"}]
+
+    async def _stub_place(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"unit_number": 801, "pos": (4.5, 21.5)}
+
+    runner._place_science_building = _stub_place  # type: ignore[method-assign]
+
+    class _PausedAfterPlaceBot:
+        async def get_state(self) -> dict[str, Any]:
+            return {"paused": False, "position": {"x": 4.5, "y": 21.5}, "inventory": {"assembling-machine-1": 1}}
+
+        async def move_to(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def set_recipe(self, **_kw: Any) -> dict[str, Any]:
+            raise FactorioApiError(status_code=409, code="AGENT_PAUSED", message="builder-1 paused setting recipe")
+
+    class _PausedAfterPlaceClient:
+        def __init__(self) -> None:
+            self._bot = _PausedAfterPlaceBot()
+
+        def agent(self, _aid: str) -> _PausedAfterPlaceBot:
+            return self._bot
+
+        async def get_state(self, _aid: str) -> dict[str, Any]:
+            return await self._bot.get_state()
+
+        async def move_to(self, _aid: str, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+    with pytest.raises(FactorioApiError) as exc_info:
+        await runner._claim_and_place_assembler(
+            _PausedAfterPlaceClient(),
+            "builder-1",
+            target_count=2,
+            recipe_for_slot=lambda slot: "copper-cable" if slot == 0 else "iron-gear-wheel",
+        )
+    assert exc_info.value.code == "AGENT_PAUSED"
+    assert [a["slot"] for a in runner.state.assemblers] == [0, 1]
+    assert runner.state.assemblers[0]["unit_number"] == 801
+    assert runner.state.assemblers[0].get("recipe") is None
+    assert 0 not in getattr(runner, "_pending_asm_slots", set())
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_count_furnaces_on_ore_falls_back_when_coord_paused() -> None:
+    mod = _load_gemini_swarm_module()
+    runner = mod.GeminiSwarmRunner(preset="green_science", mode="heuristic")
+    runner.state.sites = {"iron": {"furnace_unit": 701, "furnace_pos": (10.0, 10.0)}}
+    seen_agents: list[str] = []
+
+    class _FallbackScanClient:
+        async def scan_entities(self, agent_id: str, **_kw: Any) -> dict[str, Any]:
+            seen_agents.append(agent_id)
+            if agent_id == "coord-1":
+                raise FactorioApiError(status_code=409, code="AGENT_PAUSED", message="coord-1 paused")
+            return {"data": {"entities": [{"name": "iron-ore", "position": {"x": 10.0, "y": 10.0}}]}}
+
+    on_ore = await runner._count_furnaces_on_ore(_FallbackScanClient())
+    assert on_ore == 1
+    assert "coord-1" in seen_agents
+    assert "scout-1" in seen_agents

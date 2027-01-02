@@ -129,7 +129,7 @@ def run_verification(
             "--env-file",
             str(env_path),
         ]
-        res = subprocess.run(reset_cmd, cwd=REPO_ROOT, check=False)
+        res = subprocess.run(reset_cmd, cwd=REPO_ROOT, check=False, timeout=180.0)
         if res.returncode != 0:
             raise RuntimeError(f"scripts/reset_world.py exited with {res.returncode}")
 
