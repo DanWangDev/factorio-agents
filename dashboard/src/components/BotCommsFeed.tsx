@@ -8,6 +8,8 @@ import type {
 } from "../types/events";
 import { resolveAgentColor } from "../types/events";
 
+const NON_BOT_ACTORS = new Set(["operator", "swarm", "broadcast", "all"]);
+
 export interface CommsFeedItem {
   id: string;
   seq: number;
@@ -16,6 +18,7 @@ export interface CommsFeedItem {
   kind: "comms" | "directive" | "command";
   senderId: string;
   recipientId: string | null;
+  recipientKind: "agent" | "node" | "broadcast";
   message: string;
   statusTag?: string;
   color: string;
@@ -55,6 +58,7 @@ export function extractCommsFeedItems(
       const message = typeof payload.message === "string" ? payload.message : "";
       const sender = agentById.get(fromId);
       const recipient = toId ? agentById.get(toId) : undefined;
+      const isBroadcast = !toId || NON_BOT_ACTORS.has(toId);
       items.push({
         id: `comm-feed-${ev.seq}`,
         seq: ev.seq,
@@ -63,6 +67,7 @@ export function extractCommsFeedItems(
         kind: "comms",
         senderId: fromId,
         recipientId: toId,
+        recipientKind: isBroadcast ? "broadcast" : "agent",
         message: message || "(broadcast)",
         color: sender?.color ?? resolveAgentColor({ id: fromId }),
         fromPosition: parsePosition(payload.from_position) ?? sender?.position ?? null,
@@ -81,6 +86,7 @@ export function extractCommsFeedItems(
           kind: "directive",
           senderId: "operator",
           recipientId: target,
+          recipientKind: target && !NON_BOT_ACTORS.has(target) ? "agent" : "broadcast",
           message: text || "Directive queued",
           statusTag: payload.pause ? "QUEUED + PAUSE" : "QUEUED",
           color: "#E89B2D",
@@ -99,6 +105,7 @@ export function extractCommsFeedItems(
           kind: "directive",
           senderId: aid,
           recipientId: "operator",
+          recipientKind: "agent",
           message: note || (failed ? "Directive failed" : "Directive acknowledged"),
           statusTag: failed ? "FAILED" : "ACK",
           color: agentById.get(aid)?.color ?? resolveAgentColor({ id: aid }),
@@ -119,6 +126,14 @@ export function extractCommsFeedItems(
         const note = typeof payload.note === "string" ? payload.note : "";
         const isQueued = action === "command_queued" || action === "swarm_command_queued";
         const isFailed = action === "swarm_command_failed" || payload.status === "failed";
+        const recipientId = isQueued ? targetAgent || targetNode || "swarm" : "operator";
+        const recipientKind: CommsFeedItem["recipientKind"] = isQueued
+          ? targetAgent && !NON_BOT_ACTORS.has(targetAgent)
+            ? "agent"
+            : targetNode
+              ? "node"
+              : "broadcast"
+          : "agent";
         items.push({
           id: `cmd-${ev.seq}`,
           seq: ev.seq,
@@ -126,7 +141,8 @@ export function extractCommsFeedItems(
           tick: ev.tick,
           kind: "command",
           senderId: isQueued ? "operator" : targetAgent || "swarm",
-          recipientId: isQueued ? targetAgent || targetNode || "swarm" : "operator",
+          recipientId,
+          recipientKind,
           message: [cmd, targetNode ? `[${targetNode}]` : "", note].filter(Boolean).join(" "),
           statusTag: isQueued ? "QUEUED" : isFailed ? "FAILED" : "DONE",
           color: isQueued ? "#E89B2D" : "#58A6FF",
@@ -191,8 +207,17 @@ export function BotCommsFeed({
     const set = new Set<string>();
     for (const a of agents) set.add(a.id);
     for (const item of feedItems) {
-      if (item.senderId && item.senderId !== "swarm") set.add(item.senderId);
-      if (item.recipientId && item.recipientId !== "swarm") set.add(item.recipientId);
+      if (item.senderId && item.senderId !== "swarm" && item.senderId !== "broadcast") {
+        set.add(item.senderId);
+      }
+      if (
+        item.recipientKind === "agent" &&
+        item.recipientId &&
+        item.recipientId !== "swarm" &&
+        item.recipientId !== "broadcast"
+      ) {
+        set.add(item.recipientId);
+      }
     }
     return Array.from(set).sort((a, b) => {
       if (a === "operator") return -1;
@@ -205,8 +230,14 @@ export function BotCommsFeed({
     const ids = new Set<string>();
     for (const a of agents) ids.add(a.id);
     for (const item of feedItems) {
-      if (item.senderId !== "operator" && item.senderId !== "swarm") ids.add(item.senderId);
-      if (item.recipientId && item.recipientId !== "operator" && item.recipientId !== "swarm") {
+      if (item.senderId && !NON_BOT_ACTORS.has(item.senderId)) {
+        ids.add(item.senderId);
+      }
+      if (
+        item.recipientKind === "agent" &&
+        item.recipientId &&
+        !NON_BOT_ACTORS.has(item.recipientId)
+      ) {
         ids.add(item.recipientId);
       }
     }
@@ -214,7 +245,13 @@ export function BotCommsFeed({
   }, [agents, feedItems]);
 
   useEffect(() => {
-    if (!targetAgentId && botTargets.length > 0) {
+    if (botTargets.length === 0) {
+      if (targetAgentId !== "") {
+        setTargetAgentId("");
+      }
+      return;
+    }
+    if (!targetAgentId || !botTargets.includes(targetAgentId)) {
       setTargetAgentId(botTargets[0]);
     }
   }, [botTargets, targetAgentId]);
@@ -254,9 +291,11 @@ export function BotCommsFeed({
 
   const handleReply = (item: CommsFeedItem) => {
     const replyTarget =
-      item.senderId !== "operator" && item.senderId !== "swarm"
+      item.senderId && !NON_BOT_ACTORS.has(item.senderId)
         ? item.senderId
-        : item.recipientId && item.recipientId !== "operator"
+        : item.recipientKind === "agent" &&
+            item.recipientId &&
+            !NON_BOT_ACTORS.has(item.recipientId)
           ? item.recipientId
           : botTargets[0] || "";
     if (replyTarget) {
@@ -325,8 +364,15 @@ export function BotCommsFeed({
                     <button
                       type="button"
                       className="comms-actor-btn"
-                      style={{ color: item.color }}
-                      onClick={() => item.senderId !== "operator" && onSelectAgent(item.senderId)}
+                      style={{
+                        color: item.color,
+                        cursor: NON_BOT_ACTORS.has(item.senderId) ? "default" : undefined,
+                      }}
+                      onClick={() => {
+                        if (!NON_BOT_ACTORS.has(item.senderId)) {
+                          onSelectAgent(item.senderId);
+                        }
+                      }}
                     >
                       @{item.senderId}
                     </button>

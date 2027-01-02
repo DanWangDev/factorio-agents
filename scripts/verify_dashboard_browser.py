@@ -945,8 +945,8 @@ async def run_verification() -> dict[str, Any]:
             ],
             cwd=str(REPO_ROOT / "dashboard"),
             env=vite_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         await _wait_for_http(f"http://127.0.0.1:{vite_port}/", timeout_s=25.0)
 
@@ -1115,7 +1115,7 @@ async def run_verification() -> dict[str, Any]:
                     pauseAllHidden: !headerText.includes('Pause All'),
                     overlayHidden: !headerText.includes('Overlay:'),
                     greenLivePillHidden: !document.querySelector('.control-bar .health-pill.health-live'),
-                    composerLocked: composerInput ? composerInput.disabled : true,
+                    composerLocked: Boolean(composerInput && composerInput.disabled),
                     blockedHasNoRetry: !blockedText.includes('Retry Node'),
                   };
                 })()

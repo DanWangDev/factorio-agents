@@ -176,10 +176,12 @@ export function DagGraphView({
     }
   }, [fitGraph, layout.nodes.length]);
 
+  const hasGraph = Boolean(dagSnapshot && layout.nodes.length > 0);
+
   // Non-passive wheel zoom around pointer
   useEffect(() => {
     const svg = svgRef.current;
-    if (!svg) return;
+    if (!hasGraph || !svg) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       if (e.deltaY === 0) return;
@@ -199,7 +201,7 @@ export function DagGraphView({
     };
     svg.addEventListener("wheel", onWheel, { passive: false });
     return () => svg.removeEventListener("wheel", onWheel);
-  }, []);
+  }, [hasGraph]);
 
   const handlePointerDown = (e: React.MouseEvent<SVGSVGElement>) => {
     if (e.button !== 0) return;
@@ -346,7 +348,7 @@ export function DagGraphView({
 
       <div className="dag-workspace-body">
         <div className="dag-canvas-stage" ref={stageRef}>
-          {!dagSnapshot || layout.nodes.length === 0 ? (
+          {!hasGraph ? (
             <div className="empty-state-box" role="status" style={{ margin: "24px" }}>
               <strong>No Milestone DAG active yet</strong>
               <p style={{ margin: "6px 0 0" }}>

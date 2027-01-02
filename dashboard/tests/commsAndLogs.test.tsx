@@ -171,4 +171,89 @@ describe("BotCommsFeed & LiveLogsPanel QA fixes", () => {
     fireEvent.click(screen.getByRole("button", { name: "landmark" }));
     expect(screen.getByText("resource_patch_discovered: iron-ore")).toBeInTheDocument();
   });
+
+  it("excludes node IDs from botTargets, updates stale targetAgentId on run reset, and ignores clicks on @swarm/@broadcast", () => {
+    const onSelectAgent = vi.fn();
+    const eventsWithNodeAndSwarm: EventEnvelope[] = [
+      {
+        seq: 10,
+        ts_ms: 1_700_000_010_000,
+        tick: 300,
+        kind: "control",
+        agent_id: null,
+        parent_agent_id: null,
+        payload: {
+          action: "swarm_command_queued",
+          command: "retry_node",
+          node_id: "M1_power",
+          note: "Retry power node",
+        },
+      },
+      {
+        seq: 11,
+        ts_ms: 1_700_000_011_000,
+        tick: 310,
+        kind: "control",
+        agent_id: null,
+        parent_agent_id: null,
+        payload: {
+          action: "swarm_command_acknowledged",
+          command: "force_replan",
+          note: "Replan complete",
+        },
+      },
+      {
+        seq: 12,
+        ts_ms: 1_700_000_012_000,
+        tick: 320,
+        kind: "comms",
+        agent_id: "broadcast",
+        parent_agent_id: null,
+        payload: {
+          from_agent_id: "broadcast",
+          to_agent_id: null,
+          message: "Global alert",
+        },
+      },
+    ];
+
+    const { rerender } = render(
+      <BotCommsFeed
+        mode="live"
+        events={eventsWithNodeAndSwarm}
+        agents={[normalizeAgentSummary({ id: "iron-1", position: { x: 0, y: 0 } })]}
+        clockMs={1_700_000_020_000}
+        liveMutationsAllowed={true}
+        onSendDirective={vi.fn().mockResolvedValue(true)}
+        onFocusCommOnMap={vi.fn()}
+        onSelectAgent={onSelectAgent}
+      />,
+    );
+
+    const select = screen.getByLabelText("Target bot for directive") as HTMLSelectElement;
+    const optionValues = Array.from(select.options).map((o) => o.value);
+    expect(optionValues).toEqual(["iron-1"]);
+    expect(optionValues).not.toContain("M1_power");
+    expect(select.value).toBe("iron-1");
+
+    // Clicking @swarm or @broadcast must NOT call onSelectAgent
+    fireEvent.click(screen.getByRole("button", { name: "@swarm" }));
+    fireEvent.click(screen.getByRole("button", { name: "@broadcast" }));
+    expect(onSelectAgent).not.toHaveBeenCalled();
+
+    // Run reset / switch replaces active bots -> stale "iron-1" updates automatically to "copper-2"
+    rerender(
+      <BotCommsFeed
+        mode="live"
+        events={[]}
+        agents={[normalizeAgentSummary({ id: "copper-2", position: { x: 5, y: 5 } })]}
+        clockMs={1_700_000_030_000}
+        liveMutationsAllowed={true}
+        onSendDirective={vi.fn().mockResolvedValue(true)}
+        onFocusCommOnMap={vi.fn()}
+        onSelectAgent={onSelectAgent}
+      />,
+    );
+    expect(screen.getByLabelText("Target bot for directive")).toHaveValue("copper-2");
+  });
 });

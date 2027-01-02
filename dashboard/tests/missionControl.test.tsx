@@ -64,7 +64,7 @@ describe("MissionControlModal & PR-11 broker mutation guards", () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it("derives honest Effective Mode badges (Gemini / Heuristic / LLM ERR -> Heuristic / FROZEN)", () => {
+  it("derives honest Effective Mode badges (Gemini / Heuristic / LLM ERR -> Heuristic / FROZEN) including Replay fallback mode", () => {
     expect(deriveEffectiveModeDisplay(baseControl({ llm_frozen: true }), null).label).toBe(
       "FROZEN",
     );
@@ -83,6 +83,227 @@ describe("MissionControlModal & PR-11 broker mutation guards", () => {
         null,
       ).label,
     ).toBe("Heuristic");
+
+    // Replay mode (swarmControl = null): derives from dagSnapshot/runMetadata mode & llmSummary
+    expect(deriveEffectiveModeDisplay(null, null, "gemini").label).toBe("Gemini");
+    expect(deriveEffectiveModeDisplay(null, null, "heuristic").label).toBe("Heuristic");
+    expect(
+      deriveEffectiveModeDisplay(
+        null,
+        {
+          total_calls: 2,
+          error_calls: 2,
+          rate_limited_calls: 0,
+          total_input_tokens: 0,
+          total_output_tokens: 0,
+          total_cached_tokens: 0,
+          total_est_cost_usd: 0,
+          avg_latency_ms: 0,
+          calls_last_minute: 2,
+          by_agent: {},
+          by_model: {},
+          recent_calls: [],
+        },
+        "gemini",
+      ).label,
+    ).toBe("LLM ERR → Heuristic");
+  });
+
+  it("preserves explicit numeric 0 for duration_s and budget_cap_usd across Launch, Macro, and Save Limits", async () => {
+    const onLaunchSwarm = vi.fn().mockResolvedValue(true);
+    const onStartMacro = vi.fn().mockResolvedValue(true);
+    const onUpdateSwarmControl = vi.fn().mockResolvedValue(true);
+
+    render(
+      <MissionControlModal
+        open={true}
+        onClose={() => {}}
+        mode="live"
+        liveMutationsAllowed={true}
+        activeRunId="run-zero"
+        activeMapSeed={123}
+        swarmControl={baseControl()}
+        swarmRunner={null}
+        activeMacro={null}
+        llmSummary={null}
+        runMetadata={null}
+        activeGoalText="Build Green Science"
+        preFreezePolicyMode="gemini"
+        onUpdateGoal={vi.fn().mockResolvedValue(true)}
+        onUpdateSwarmControl={onUpdateSwarmControl}
+        onToggleFreezeLlm={vi.fn().mockResolvedValue(true)}
+        onForceReplan={vi.fn().mockResolvedValue(true)}
+        onSaveCheckpoint={vi.fn().mockResolvedValue(true)}
+        onTriggerDrill={vi.fn().mockResolvedValue(true)}
+        onResetWorld={vi.fn().mockResolvedValue(true)}
+        onLaunchSwarm={onLaunchSwarm}
+        onStopSwarm={vi.fn().mockResolvedValue(true)}
+        onStartResetAndRunMacro={onStartMacro}
+        onUpdateRunMetadata={vi.fn().mockResolvedValue(true)}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("Swarm duration seconds"), { target: { value: "0" } });
+    fireEvent.change(screen.getByLabelText("LLM budget cap USD"), { target: { value: "0" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Launch Swarm" }));
+    await waitFor(() => {
+      expect(onLaunchSwarm).toHaveBeenCalledWith(
+        expect.objectContaining({
+          duration_s: 0,
+          budget_cap_usd: 0,
+        }),
+      );
+    });
+
+    const macroBtn = screen.getByRole("button", {
+      name: "Reset World + Set Goal + Start Swarm",
+    });
+    await waitFor(() => expect(macroBtn).not.toBeDisabled());
+    fireEvent.click(macroBtn);
+    await waitFor(() => {
+      expect(onStartMacro).toHaveBeenCalledWith(
+        expect.objectContaining({
+          duration_s: 0,
+          budget_cap_usd: 0,
+        }),
+      );
+    });
+
+    const saveLimitsBtn = screen.getByRole("button", { name: "Save Limits" });
+    await waitFor(() => expect(saveLimitsBtn).not.toBeDisabled());
+    fireEvent.click(saveLimitsBtn);
+    await waitFor(() => {
+      expect(onUpdateSwarmControl).toHaveBeenCalledWith(
+        expect.objectContaining({
+          budget_cap_usd: 0,
+        }),
+      );
+    });
+  });
+
+  it("hydrates preset/budgetCapUsd/maxRpm/autoExpandPhases asynchronously without overwriting dirty user input", () => {
+    const commonProps = {
+      open: true,
+      onClose: () => {},
+      mode: "live" as const,
+      liveMutationsAllowed: true,
+      activeRunId: "run-hydrate",
+      activeMapSeed: 77,
+      swarmRunner: null,
+      activeMacro: null,
+      llmSummary: null,
+      runMetadata: null,
+      activeGoalText: "",
+      preFreezePolicyMode: "gemini" as const,
+      onUpdateGoal: vi.fn().mockResolvedValue(true),
+      onUpdateSwarmControl: vi.fn().mockResolvedValue(true),
+      onToggleFreezeLlm: vi.fn().mockResolvedValue(true),
+      onForceReplan: vi.fn().mockResolvedValue(true),
+      onSaveCheckpoint: vi.fn().mockResolvedValue(true),
+      onTriggerDrill: vi.fn().mockResolvedValue(true),
+      onResetWorld: vi.fn().mockResolvedValue(true),
+      onLaunchSwarm: vi.fn().mockResolvedValue(true),
+      onStopSwarm: vi.fn().mockResolvedValue(true),
+      onStartResetAndRunMacro: vi.fn().mockResolvedValue(true),
+      onUpdateRunMetadata: vi.fn().mockResolvedValue(true),
+    };
+
+    // Start with swarmControl = null (before async fetch finishes)
+    const { rerender } = render(<MissionControlModal {...commonProps} swarmControl={null} />);
+
+    // User edits maxRpm before async control-plane arrives (dirty field)
+    fireEvent.change(screen.getByLabelText("Max LLM requests per minute"), {
+      target: { value: "55" },
+    });
+
+    // Server swarmControl hydrates asynchronously with different values
+    rerender(
+      <MissionControlModal
+        {...commonProps}
+        swarmControl={baseControl({
+          preset: "steam_power",
+          budget_cap_usd: 12.5,
+          max_rpm: 15,
+          auto_expand_phases: false,
+        })}
+      />,
+    );
+
+    // Clean fields hydrate from server; dirty field (maxRpm) stays preserved
+    expect(screen.getByLabelText("Swarm preset")).toHaveValue("steam_power");
+    expect(screen.getByLabelText("LLM budget cap USD")).toHaveValue(12.5);
+    expect(screen.getByLabelText("Max LLM requests per minute")).toHaveValue(55);
+    expect(screen.getByLabelText("auto_expand_phases")).not.toBeChecked();
+  });
+
+  it("preserves user goal and notes drafts when onUpdateGoal / onUpdateRunMetadata fail", async () => {
+    const onUpdateGoal = vi.fn().mockResolvedValue(false);
+    const onUpdateRunMetadata = vi.fn().mockResolvedValue(false);
+
+    const commonProps = {
+      open: true,
+      onClose: () => {},
+      mode: "live" as const,
+      liveMutationsAllowed: true,
+      activeRunId: "run-fail",
+      activeMapSeed: 77,
+      swarmControl: baseControl({ goal: "Server Goal v1" }),
+      swarmRunner: null,
+      activeMacro: null,
+      llmSummary: null,
+      runMetadata: {
+        run_id: "run-fail",
+        started_ts_ms: 1,
+        goal: "Server Goal v1",
+        mode: "gemini",
+        worker_model: "",
+        coordinator_model: "",
+        checkpoint_name: "",
+        tags: [],
+        notes: "Old server notes",
+        updated_ts_ms: 1,
+      },
+      activeGoalText: "Server Goal v1",
+      preFreezePolicyMode: "gemini" as const,
+      onUpdateGoal,
+      onUpdateSwarmControl: vi.fn().mockResolvedValue(true),
+      onToggleFreezeLlm: vi.fn().mockResolvedValue(true),
+      onForceReplan: vi.fn().mockResolvedValue(true),
+      onSaveCheckpoint: vi.fn().mockResolvedValue(true),
+      onTriggerDrill: vi.fn().mockResolvedValue(true),
+      onResetWorld: vi.fn().mockResolvedValue(true),
+      onLaunchSwarm: vi.fn().mockResolvedValue(true),
+      onStopSwarm: vi.fn().mockResolvedValue(true),
+      onStartResetAndRunMacro: vi.fn().mockResolvedValue(true),
+      onUpdateRunMetadata,
+    };
+
+    const { rerender } = render(<MissionControlModal {...commonProps} />);
+
+    const goalInput = screen.getByLabelText(/Active Goal/i);
+    fireEvent.change(goalInput, { target: { value: "My unsaved goal draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Goal" }));
+    await waitFor(() => expect(onUpdateGoal).toHaveBeenCalledTimes(1));
+
+    const notesInput = screen.getByLabelText(/Run Metadata Notes/i);
+    fireEvent.change(notesInput, { target: { value: "My unsaved notes draft" } });
+    const saveNotesBtn = screen.getByRole("button", { name: "Save Notes" });
+    await waitFor(() => expect(saveNotesBtn).not.toBeDisabled());
+    fireEvent.click(saveNotesBtn);
+    await waitFor(() => expect(onUpdateRunMetadata).toHaveBeenCalledTimes(1));
+
+    // Even after a subsequent poll updates swarmControl/runMetadata, drafts remain intact!
+    rerender(
+      <MissionControlModal
+        {...commonProps}
+        swarmControl={baseControl({ goal: "Server Goal v2" })}
+        runMetadata={{ ...commonProps.runMetadata, notes: "Updated server notes" }}
+      />,
+    );
+
+    expect(screen.getByLabelText(/Active Goal/i)).toHaveValue("My unsaved goal draft");
+    expect(screen.getByLabelText(/Run Metadata Notes/i)).toHaveValue("My unsaved notes draft");
   });
 
   it("renders CLI params, requires 2-click confirm on Reset World, renders 5-step Macro stepper, and restores preFreezePolicyMode on unfreeze", async () => {

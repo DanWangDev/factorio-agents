@@ -167,6 +167,46 @@ describe("DagGraphView & BlockedQueuePanel interactive tests", () => {
     expect(screen.getByText("prioritize M1_power")).toBeInTheDocument();
   });
 
+  it("attaches non-passive wheel zoom when SVG mounts after initial empty state", () => {
+    const { container, rerender } = render(
+      <DagGraphView
+        mode="live"
+        dagSnapshot={null}
+        agents={[]}
+        selectedAgentId={null}
+        onSelectAgent={() => {}}
+        onFocusMap={() => {}}
+        liveMutationsAllowed={true}
+      />,
+    );
+
+    expect(container.querySelector("svg.dag-svg")).toBeNull();
+
+    // Now DAG arrives asynchronously and <svg> mounts
+    rerender(
+      <DagGraphView
+        mode="live"
+        dagSnapshot={SAMPLE_DAG}
+        agents={[]}
+        selectedAgentId={null}
+        onSelectAgent={() => {}}
+        onFocusMap={() => {}}
+        liveMutationsAllowed={true}
+      />,
+    );
+
+    const svg = container.querySelector("svg.dag-svg") as SVGSVGElement | null;
+    expect(svg).not.toBeNull();
+    const zoomLabel = () =>
+      container.querySelector(".dag-workspace-toolbar .panel-subtitle.mono")?.textContent ?? "";
+    const before = zoomLabel();
+
+    const wheelEv = new WheelEvent("wheel", { deltaY: -120, cancelable: true, bubbles: true });
+    fireEvent(svg!, wheelEv);
+    expect(wheelEv.defaultPrevented).toBe(true);
+    expect(zoomLabel()).not.toBe(before);
+  });
+
   it("switches top-level workspace mode between 2D Map, DAG Graph, and Split in App", async () => {
     const mockFetch = vi.fn().mockImplementation(async (input: string) => {
       if (input.startsWith("/api/health")) {

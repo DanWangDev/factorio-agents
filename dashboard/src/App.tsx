@@ -310,9 +310,13 @@ export function App() {
   const effectiveMode = deriveEffectiveModeDisplay(
     mode === "live" ? stream.swarmControl : null,
     stream.llmSummary,
+    dagSnapshot?.mode || stream.runMetadata?.mode || null,
   );
   const activeMapSeed =
-    snapshot?.map_seed ?? dagSnapshot?.map_seed ?? stream.health?.map_seed ?? null;
+    snapshot?.map_seed ??
+    dagSnapshot?.map_seed ??
+    (mode === "live" ? stream.health?.map_seed : null) ??
+    null;
   const runnerStatus = (
     (mode === "live" ? stream.swarmRunner?.state : null) ??
     (mode === "live" ? stream.swarmControl?.runner_state : null) ??
@@ -660,11 +664,12 @@ export function App() {
         liveMutationsAllowed={stream.liveMutationsAllowed}
         activeRunId={stream.activeRunId}
         activeMapSeed={activeMapSeed}
-        swarmControl={stream.swarmControl}
-        swarmRunner={stream.swarmRunner}
-        activeMacro={stream.activeMacro}
+        swarmControl={mode === "live" ? stream.swarmControl : null}
+        swarmRunner={mode === "live" ? stream.swarmRunner : null}
+        activeMacro={mode === "live" ? stream.activeMacro : null}
         llmSummary={stream.llmSummary}
         runMetadata={stream.runMetadata}
+        dagSnapshot={dagSnapshot}
         activeGoalText={honestGoal}
         preFreezePolicyMode={stream.preFreezePolicyMode}
         onUpdateGoal={stream.onUpdateGoal}

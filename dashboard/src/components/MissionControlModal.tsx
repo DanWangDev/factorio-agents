@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type {
+  DagSnapshot,
   DashboardMode,
   DrillKind,
   LlmSummary,
@@ -49,14 +50,42 @@ export interface EffectiveModeDisplay {
   badgeClass: string;
 }
 
+function parseNonNegative(raw: string, fallback: number): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? Math.max(0, n) : fallback;
+}
+
+function parsePositiveInt(raw: string, fallback: number): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? Math.max(1, Math.round(n)) : fallback;
+}
+
 export function deriveEffectiveModeDisplay(
   swarmControl: SwarmControlState | null,
   llmSummary: LlmSummary | null,
+  fallbackMode?: string | null,
 ): EffectiveModeDisplay {
   if (swarmControl?.llm_frozen) {
     return { label: "FROZEN", badgeClass: "llm-status-badge is-frozen" };
   }
-  const requested = swarmControl?.policy_mode ?? swarmControl?.mode ?? "heuristic";
+  const normalizedFallback = fallbackMode?.trim().toLowerCase() || null;
+  const inferredFromLlm =
+    !swarmControl &&
+    (!normalizedFallback || normalizedFallback === "auto") &&
+    llmSummary &&
+    llmSummary.total_calls > 0
+      ? "gemini"
+      : null;
+  const requested =
+    swarmControl?.policy_mode ??
+    swarmControl?.mode ??
+    (normalizedFallback && normalizedFallback !== "auto" ? normalizedFallback : null) ??
+    inferredFromLlm ??
+    "heuristic";
   const effective = swarmControl?.effective_policy_mode ?? requested;
   if (
     (requested === "gemini" && effective === "heuristic") ||
@@ -93,6 +122,7 @@ interface MissionControlModalProps {
   activeMacro: MacroStatus | null;
   llmSummary: LlmSummary | null;
   runMetadata: RunMetadataRecord | null;
+  dagSnapshot?: DagSnapshot | null;
   activeGoalText: string;
   preFreezePolicyMode: "gemini" | "heuristic";
   onUpdateGoal: (
@@ -124,6 +154,7 @@ export function MissionControlModal({
   activeMacro,
   llmSummary,
   runMetadata,
+  dagSnapshot = null,
   activeGoalText,
   preFreezePolicyMode,
   onUpdateGoal,
@@ -142,10 +173,13 @@ export function MissionControlModal({
   const [goalDraft, setGoalDraft] = useState(serverGoal);
   const [goalDirty, setGoalDirty] = useState(false);
 
+  const serverPreset =
+    PRESET_GOALS.find((p) => p.preset === (swarmControl?.preset || dagSnapshot?.preset))?.preset ??
+    null;
   const [preset, setPreset] = useState<SwarmPreset>(
-    (PRESET_GOALS.find((p) => p.preset === swarmControl?.preset)?.preset ??
-      "green_science") as SwarmPreset,
+    (serverPreset ?? "green_science") as SwarmPreset,
   );
+  const [presetDirty, setPresetDirty] = useState(false);
   const [swarmMode, setSwarmMode] = useState<SwarmMode>("auto");
   const [strategy, setStrategy] = useState<"replan_tail" | "append">("replan_tail");
   const [seedInput, setSeedInput] = useState("");
@@ -153,11 +187,14 @@ export function MissionControlModal({
   const [budgetCapUsd, setBudgetCapUsd] = useState(
     String(swarmControl?.budget_cap_usd ?? 5.0),
   );
+  const [budgetCapDirty, setBudgetCapDirty] = useState(false);
   const [maxRpm, setMaxRpm] = useState(String(swarmControl?.max_rpm ?? 30));
+  const [maxRpmDirty, setMaxRpmDirty] = useState(false);
   const [injectFault, setInjectFault] = useState(false);
   const [autoExpandPhases, setAutoExpandPhases] = useState(
     swarmControl?.auto_expand_phases ?? true,
   );
+  const [autoExpandDirty, setAutoExpandDirty] = useState(false);
   const [checkpointDraft, setCheckpointDraft] = useState("ops-checkpoint");
   const [notesDraft, setNotesDraft] = useState(runMetadata?.notes ?? "");
   const [notesDirty, setNotesDirty] = useState(false);
@@ -166,12 +203,36 @@ export function MissionControlModal({
   const [confirmAction, setConfirmAction] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Dirty-draft guard: only sync goalDraft from server when user hasn't edited it
+  // Dirty-draft guards: sync from server control-plane when user hasn't edited locally
   useEffect(() => {
     if (!goalDirty) {
       setGoalDraft(serverGoal);
     }
   }, [goalDirty, serverGoal]);
+
+  useEffect(() => {
+    if (!presetDirty && serverPreset) {
+      setPreset(serverPreset);
+    }
+  }, [presetDirty, serverPreset]);
+
+  useEffect(() => {
+    if (!budgetCapDirty && swarmControl?.budget_cap_usd !== undefined) {
+      setBudgetCapUsd(String(swarmControl.budget_cap_usd));
+    }
+  }, [budgetCapDirty, swarmControl?.budget_cap_usd]);
+
+  useEffect(() => {
+    if (!maxRpmDirty && swarmControl?.max_rpm !== undefined) {
+      setMaxRpm(String(swarmControl.max_rpm));
+    }
+  }, [maxRpmDirty, swarmControl?.max_rpm]);
+
+  useEffect(() => {
+    if (!autoExpandDirty && swarmControl?.auto_expand_phases !== undefined) {
+      setAutoExpandPhases(swarmControl.auto_expand_phases);
+    }
+  }, [autoExpandDirty, swarmControl?.auto_expand_phases]);
 
   useEffect(() => {
     if (!notesDirty) {
@@ -197,8 +258,13 @@ export function MissionControlModal({
 
   const llmFrozen = Boolean(swarmControl?.llm_frozen);
   const policyMode = swarmControl?.policy_mode ?? "heuristic";
-  const effectiveMode = deriveEffectiveModeDisplay(swarmControl, llmSummary);
-  const runnerState = swarmRunner?.state ?? swarmControl?.runner_state ?? "idle";
+  const effectiveMode = deriveEffectiveModeDisplay(
+    swarmControl,
+    llmSummary,
+    dagSnapshot?.mode || runMetadata?.mode || null,
+  );
+  const runnerState =
+    swarmRunner?.state ?? swarmControl?.runner_state ?? dagSnapshot?.runner_state ?? "idle";
   const runnerRunning = runnerState === "running" || runnerState === "starting";
 
   const parsedSeed = (): number | null => {
@@ -230,10 +296,10 @@ export function MissionControlModal({
     mode: swarmMode,
     preset,
     goal: goalDraft.trim() || undefined,
-    duration_s: Math.max(0, Number(durationS) || 180),
+    duration_s: parseNonNegative(durationS, 180),
     inject_fault: injectFault,
-    budget_cap_usd: Math.max(0, Number(budgetCapUsd) || 5.0),
-    max_rpm: Math.max(1, Math.round(Number(maxRpm) || 30)),
+    budget_cap_usd: parseNonNegative(budgetCapUsd, 5.0),
+    max_rpm: parsePositiveInt(maxRpm, 30),
   });
 
   const buildMacroPayload = (): ResetAndRunMacroRequest => ({
@@ -241,10 +307,10 @@ export function MissionControlModal({
     mode: swarmMode,
     preset,
     goal: goalDraft.trim() || undefined,
-    duration_s: Math.max(0, Number(durationS) || 180),
+    duration_s: parseNonNegative(durationS, 180),
     inject_fault: injectFault,
-    budget_cap_usd: Math.max(0, Number(budgetCapUsd) || 5.0),
-    max_rpm: Math.max(1, Math.round(Number(maxRpm) || 30)),
+    budget_cap_usd: parseNonNegative(budgetCapUsd, 5.0),
+    max_rpm: parsePositiveInt(maxRpm, 30),
     auto_expand_phases: autoExpandPhases,
   });
 
@@ -376,8 +442,14 @@ export function MissionControlModal({
                 disabled={!canCommand || goalDraft.trim().length === 0}
                 title={disabledTip || "Apply live goal update"}
                 onClick={() => {
-                  setGoalDirty(false);
-                  void runBusy(() => onUpdateGoal(goalDraft.trim(), preset, strategy));
+                  void runBusy(async () => {
+                    const ok = await onUpdateGoal(goalDraft.trim(), preset, strategy);
+                    if (ok) {
+                      setGoalDirty(false);
+                      setPresetDirty(false);
+                    }
+                    return ok;
+                  });
                 }}
               >
                 Apply Goal
@@ -394,8 +466,9 @@ export function MissionControlModal({
                   title={disabledTip || item.goal}
                   onClick={() => {
                     setPreset(item.preset);
+                    setPresetDirty(true);
                     setGoalDraft(item.goal);
-                    setGoalDirty(false);
+                    setGoalDirty(true);
                   }}
                 >
                   {item.label}
@@ -418,6 +491,7 @@ export function MissionControlModal({
                   onChange={(e) => {
                     const nextPreset = e.target.value as SwarmPreset;
                     setPreset(nextPreset);
+                    setPresetDirty(true);
                     const found = PRESET_GOALS.find((p) => p.preset === nextPreset);
                     if (found && !goalDirty) {
                       setGoalDraft(found.goal);
@@ -484,7 +558,10 @@ export function MissionControlModal({
                   min={0}
                   value={budgetCapUsd}
                   disabled={!canCommand}
-                  onChange={(e) => setBudgetCapUsd(e.target.value)}
+                  onChange={(e) => {
+                    setBudgetCapUsd(e.target.value);
+                    setBudgetCapDirty(true);
+                  }}
                 />
               </label>
 
@@ -498,7 +575,10 @@ export function MissionControlModal({
                   max={1000}
                   value={maxRpm}
                   disabled={!canCommand}
-                  onChange={(e) => setMaxRpm(e.target.value)}
+                  onChange={(e) => {
+                    setMaxRpm(e.target.value);
+                    setMaxRpmDirty(true);
+                  }}
                 />
               </label>
             </div>
@@ -519,7 +599,10 @@ export function MissionControlModal({
                     type="checkbox"
                     checked={autoExpandPhases}
                     disabled={!canCommand}
-                    onChange={(e) => setAutoExpandPhases(e.target.checked)}
+                    onChange={(e) => {
+                      setAutoExpandPhases(e.target.checked);
+                      setAutoExpandDirty(true);
+                    }}
                   />
                   auto_expand_phases
                 </label>
@@ -530,14 +613,21 @@ export function MissionControlModal({
                   type="button"
                   disabled={!canCommand}
                   onClick={() =>
-                    void runBusy(() =>
-                      onUpdateSwarmControl({
-                        budget_cap_usd: Math.max(0, Number(budgetCapUsd) || 5.0),
-                        max_rpm: Math.max(1, Math.round(Number(maxRpm) || 30)),
+                    void runBusy(async () => {
+                      const ok = await onUpdateSwarmControl({
+                        budget_cap_usd: parseNonNegative(budgetCapUsd, 5.0),
+                        max_rpm: parsePositiveInt(maxRpm, 30),
                         auto_expand_phases: autoExpandPhases,
                         preset,
-                      }),
-                    )
+                      });
+                      if (ok) {
+                        setBudgetCapDirty(false);
+                        setMaxRpmDirty(false);
+                        setAutoExpandDirty(false);
+                        setPresetDirty(false);
+                      }
+                      return ok;
+                    })
                   }
                 >
                   Save Limits
@@ -712,14 +802,17 @@ export function MissionControlModal({
                   type="button"
                   disabled={!canCommand}
                   onClick={() => {
-                    setNotesDirty(false);
-                    void runBusy(() =>
-                      onUpdateRunMetadata(activeRunId, {
+                    void runBusy(async () => {
+                      const ok = await onUpdateRunMetadata(activeRunId, {
                         notes: notesDraft,
                         goal: goalDraft.trim() || undefined,
                         mode: swarmMode,
-                      }),
-                    );
+                      });
+                      if (ok) {
+                        setNotesDirty(false);
+                      }
+                      return ok;
+                    });
                   }}
                 >
                   Save Notes

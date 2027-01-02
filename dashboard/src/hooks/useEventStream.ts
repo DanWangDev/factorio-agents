@@ -198,6 +198,7 @@ export function useEventStream() {
     return () => {
       if (hydrateDebounceTimerRef.current !== null) {
         window.clearTimeout(hydrateDebounceTimerRef.current);
+        hydrateDebounceTimerRef.current = null;
       }
     };
   }, []);
