@@ -32,7 +32,7 @@ import re
 import sys
 import time
 import traceback
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -275,6 +275,20 @@ async def _safe_message_agent(
         return False
 
 
+@contextlib.contextmanager
+def _suppress_non_pause(*exceptions: type[BaseException]) -> Iterator[None]:
+    """Suppress `exceptions`, while ALWAYS re-raising FactorioApiError(code='AGENT_PAUSED')."""
+    try:
+        yield
+    except FactorioApiError as exc:
+        if exc.code == "AGENT_PAUSED":
+            raise
+        if not any(isinstance(exc, exc_type) for exc_type in exceptions):
+            raise
+    except exceptions:
+        pass
+
+
 async def craft_tree(
     handle: Any,
     recipe_name: str,
@@ -295,7 +309,7 @@ async def craft_tree(
         if name in live_cache:
             return live_cache[name]
         if hasattr(handle, "get_recipes"):
-            with contextlib.suppress(Exception):
+            with _suppress_non_pause(Exception):
                 resp = await handle.get_recipes(search=name, limit=30)
                 data = resp.get("data") if isinstance(resp, Mapping) else {}
                 for rec in (data.get("recipes") or []) if isinstance(data, Mapping) else []:
@@ -2044,6 +2058,8 @@ class SwarmRuntimeState:
     dispatched_comms: set[tuple[str, str]] = field(default_factory=set)
     reservations: dict[str, str] = field(default_factory=dict)
     district_reservations: list[str] = field(default_factory=list)
+    reserved_districts: dict[str, str] = field(default_factory=dict)
+    tagged_districts: set[str] = field(default_factory=set)
     last_district_renew_mono: float = 0.0
     active_alerts: list[dict[str, Any]] = field(default_factory=list)
     seen_alert_keys: set[tuple[Any, ...]] = field(default_factory=set)
@@ -2122,7 +2138,7 @@ async def _find_water_edges(
         (-56.0, -56.0),
     )
     for cx, cy in centers:
-        with contextlib.suppress(FactorioApiError):
+        with _suppress_non_pause(FactorioApiError):
             res = await client.scan_water_edges(
                 agent_id,
                 radius=64.0,
@@ -2316,7 +2332,7 @@ async def _move_to_resilient(
             last_exc = exc
 
     # 3. Clear an obstructing tree near the character and stage via a clear waypoint toward origin (0, 0)
-    with contextlib.suppress(FactorioApiError):
+    with _suppress_non_pause(FactorioApiError):
         if lock is not None:
             async with lock:
                 await bot.mine_nearest(
@@ -2334,7 +2350,7 @@ async def _move_to_resilient(
                 timeout_s=15.0,
                 thought="Clearing obstructing tree",
             )
-    with contextlib.suppress(FactorioApiError):
+    with _suppress_non_pause(FactorioApiError):
         st = await bot.get_state()
         pos = st.get("position") or {}
         cx = float(pos.get("x", 0.0))
@@ -2344,7 +2360,9 @@ async def _move_to_resilient(
             try:
                 await _do_move(wx, wy, wr, 25.0, "Staging to clear path")
                 break
-            except FactorioApiError:
+            except FactorioApiError as exc:
+                if exc.code == "AGENT_PAUSED":
+                    raise
                 continue
 
     # 4. Final attempt from cleared staging point with generous arrival radius
@@ -2388,7 +2406,7 @@ async def _clear_obstacles_at(
     for etype in ("tree", "simple-entity"):
         if cleared >= max_clears:
             break
-        with contextlib.suppress(FactorioApiError):
+        with _suppress_non_pause(FactorioApiError):
             ents = (
                 await bot.scan_entities(radius=radius, type=etype, x=x, y=y, limit=max_clears)
             )["data"].get("entities") or []
@@ -2399,7 +2417,7 @@ async def _clear_obstacles_at(
                 ex, ey = float(epos.get("x", x)), float(epos.get("y", y))
                 if math.hypot(ex - x, ey - y) > radius:
                     continue
-                with contextlib.suppress(FactorioApiError):
+                with _suppress_non_pause(FactorioApiError):
                     await _move_to_resilient(
                         client,
                         agent_id,
@@ -2448,7 +2466,7 @@ async def _is_tile_off_ore(
             if furnace_overlaps_ore(pos, PatchBounds.model_validate(bounds_raw)):
                 return False
     bot = client.agent(agent_id)
-    with contextlib.suppress(FactorioApiError):
+    with _suppress_non_pause(FactorioApiError):
         res = (await bot.scan_entities(radius=2.2, type="resource", x=fx, y=fy, limit=15))["data"]
         for ent in res.get("entities") or []:
             epos = ent.get("position") or {}
@@ -2511,7 +2529,7 @@ async def _mine_resource_resilient(
         candidates.extend(_patch_candidate_points(primary_patch))
 
     # Also scan around the agent's current position for closer reachable patches
-    with contextlib.suppress(FactorioApiError):
+    with _suppress_non_pause(FactorioApiError):
         scan_res = await bot.scan_resources(radius=64.0, resource=resource, limit=5)
         for p in (scan_res.get("data") or {}).get("patches") or []:
             if isinstance(p, Mapping):
@@ -3636,14 +3654,14 @@ class GeminiSwarmRunner:
         iron_patch = await _find_resource_patch(client, "scout-1", "iron-ore")
         copper_patch = await _find_resource_patch(client, "scout-1", "copper-ore")
         stone_patch: dict[str, Any] | None = None
-        with contextlib.suppress(RuntimeError, FactorioApiError):
+        with _suppress_non_pause(RuntimeError, FactorioApiError):
             stone_patch = await _find_resource_patch(client, "scout-1", "stone")
         water_edges = await _find_water_edges(client, "scout-1")
 
         # Scan buildable parcels for Science & Assembly (16x14 within scan_buildable_area max width=16) and Shared Depot (6x6)
         parcels: list[dict[str, Any]] = []
         for rad, w, h in ((40.0, 16, 14), (32.0, 6, 6)):
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 bres = await scout.scan_buildable_area(
                     radius=rad,
                     width=w,
@@ -3683,28 +3701,38 @@ class GeminiSwarmRunner:
             ("power", "District: Steam Strip", "steam-engine"),
             ("science", "District: Science & Assembly", "lab"),
         )
-        if not self.state.district_reservations:
-            for dkey, label, icon in district_specs:
-                dplan = plan.districts[dkey]
-                with contextlib.suppress(FactorioApiError):
-                    rres = await client.create_reservation(
-                        "coord-1",
-                        label=label,
-                        area=dplan.area.model_dump(),
-                        task_key=f"district:{dkey}",
-                        strict=False,
-                        ttl_s=600.0,
-                    )
-                    rid = str(rres["reservation"]["reservation_id"])
-                    self.state.district_reservations.append(rid)
-                with contextlib.suppress(FactorioApiError):
-                    await scout.add_chart_tag(
-                        dplan.center.x,
-                        dplan.center.y,
-                        text=label,
-                        icon=icon,
-                        thought=_clip_thought(f"Tagged {label}"),
-                    )
+        # Tag all 5 districts first (re-raising AGENT_PAUSED and tracking tagged_districts so retries
+        # tag any untagged districts), then commit district_reservations once all recon scans & tags succeed.
+        for dkey, label, icon in district_specs:
+            if dkey in self.state.tagged_districts:
+                continue
+            dplan = plan.districts[dkey]
+            with _suppress_non_pause(FactorioApiError):
+                await scout.add_chart_tag(
+                    dplan.center.x,
+                    dplan.center.y,
+                    text=label,
+                    icon=icon,
+                    thought=_clip_thought(f"Tagged {label}"),
+                )
+                self.state.tagged_districts.add(dkey)
+
+        for dkey, label, _icon in district_specs:
+            if dkey in self.state.reserved_districts:
+                continue
+            dplan = plan.districts[dkey]
+            with _suppress_non_pause(FactorioApiError):
+                rres = await client.create_reservation(
+                    "coord-1",
+                    label=label,
+                    area=dplan.area.model_dump(),
+                    task_key=f"district:{dkey}",
+                    strict=False,
+                    ttl_s=600.0,
+                )
+                rid = str(rres["reservation"]["reservation_id"])
+                self.state.reserved_districts[dkey] = rid
+                self.state.district_reservations.append(rid)
         if self.state.district_reservations:
             self.state.last_district_renew_mono = time.monotonic()
 
@@ -3882,7 +3910,9 @@ class GeminiSwarmRunner:
             try:
                 await client.renew_reservation(existing_id, ttl_s=ttl_s)
                 return existing_id
-            except FactorioApiError:
+            except FactorioApiError as exc:
+                if exc.code == "AGENT_PAUSED":
+                    raise
                 self.state.reservations.pop(agent_id, None)
 
         bot = client.agent(agent_id)
@@ -3897,7 +3927,9 @@ class GeminiSwarmRunner:
             rid = str(res["reservation"]["reservation_id"])
             self.state.reservations[agent_id] = rid
             return rid
-        except FactorioApiError:
+        except FactorioApiError as exc:
+            if exc.code == "AGENT_PAUSED":
+                raise
             return None
 
     async def _deposit_plates_to_depot(
@@ -3933,6 +3965,8 @@ class GeminiSwarmRunner:
                     if taken < 100:
                         break
                 except FactorioApiError as exc:
+                    if exc.code == "AGENT_PAUSED":
+                        raise
                     if exc.code == "OUT_OF_REACH" and f_pos is not None:
                         await _move_to_resilient(
                             client,
@@ -3969,7 +4003,7 @@ class GeminiSwarmRunner:
             )
             deposited_parts: list[str] = []
             for item, qty in to_deposit:
-                with contextlib.suppress(FactorioApiError):
+                with _suppress_non_pause(FactorioApiError):
                     await bot.insert_items(
                         item,
                         count=qty,
@@ -4013,12 +4047,12 @@ class GeminiSwarmRunner:
         if self.state.depot:
             d_unit = int(self.state.depot["unit_number"])
             depot_coal = 0
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 d_info = (await bot.inspect_entity(unit_number=d_unit))["data"]
                 depot_coal = int(((d_info.get("inventories") or {}).get("chest") or {}).get("coal", 0))
             if depot_coal > 0:
                 dx, dy = self.state.depot["position"]
-                with contextlib.suppress(FactorioApiError):
+                with _suppress_non_pause(FactorioApiError):
                     await _move_to_resilient(client, agent_id, dx, dy, radius=4.0, timeout_s=25.0, thought="Grabbing coal from Depot", lock=lock)
                     await bot.take_items(
                         "coal",
@@ -4033,7 +4067,7 @@ class GeminiSwarmRunner:
                         return
         if self.state.coal_ring and self.state.coal_ring.get("drill_units"):
             rcx, rcy = self.state.coal_ring["center"]
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 await _move_to_resilient(client, agent_id, rcx, rcy, radius=4.5, timeout_s=30.0, thought="Collecting coal from ring", lock=lock)
                 for d_unit in self.state.coal_ring["drill_units"]:
                     if have >= needed_total:
@@ -4055,7 +4089,7 @@ class GeminiSwarmRunner:
                     return
         # Check for huge-rock nearby (drops 24-50 coal AND stone in ~3s!); skip copper-1 to avoid iron-1 rock race!
         if agent_id != "copper-1":
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 rocks = (await bot.scan_entities(radius=56.0, type="simple-entity", limit=15))["data"].get("entities") or []
                 for rock in rocks:
                     if "huge-rock" not in str(rock.get("name") or "").lower():
@@ -4098,12 +4132,12 @@ class GeminiSwarmRunner:
         if self.state.depot:
             d_unit = int(self.state.depot["unit_number"])
             depot_stone = 0
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 d_info = (await bot.inspect_entity(unit_number=d_unit))["data"]
                 depot_stone = int(((d_info.get("inventories") or {}).get("chest") or {}).get("stone", 0))
             if depot_stone > 0:
                 dx, dy = self.state.depot["position"]
-                with contextlib.suppress(FactorioApiError):
+                with _suppress_non_pause(FactorioApiError):
                     await _move_to_resilient(client, agent_id, dx, dy, radius=4.0, timeout_s=25.0, thought="Grabbing stone from Depot", lock=lock)
                     await bot.take_items(
                         "stone",
@@ -4159,7 +4193,7 @@ class GeminiSwarmRunner:
 
         low_targets: list[tuple[int, tuple[float, float] | None, str]] = []
         for unit, pos, kind in targets:
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 info = (await bot.inspect_entity(unit_number=unit))["data"]
                 fuel_map = (info.get("inventories") or {}).get("fuel") or {}
                 if sum(int(v) for v in fuel_map.values()) < min_fuel:
@@ -4214,6 +4248,8 @@ class GeminiSwarmRunner:
                     thought=_clip_thought(f"Refueling {kind}"),
                 )
             except FactorioApiError as exc:
+                if exc.code == "AGENT_PAUSED":
+                    raise
                 if exc.code == "OUT_OF_REACH" and pos is not None:
                     wx, wy = self._outside_row_pos(pos, row_side)
                     await _move_to_resilient(
@@ -4227,7 +4263,7 @@ class GeminiSwarmRunner:
                         lock=lock,
                     )
                     cur_x, cur_y = wx, wy
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         await bot.insert_items(
                             "coal",
                             count=amt,
@@ -4419,7 +4455,7 @@ class GeminiSwarmRunner:
                 if self.state.depot:
                     d_unit = int(self.state.depot["unit_number"])
                     depot_avail = 0
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         d_info = (await bot.inspect_entity(unit_number=d_unit))["data"]
                         depot_avail = int(((d_info.get("inventories") or {}).get("chest") or {}).get(item_name, 0))
                     if depot_avail > 0:
@@ -4434,7 +4470,7 @@ class GeminiSwarmRunner:
                             thought="Withdrawing from Depot",
                             lock=lock,
                         )
-                        with contextlib.suppress(FactorioApiError):
+                        with _suppress_non_pause(FactorioApiError):
                             res = await bot.take_items(
                                 item_name,
                                 count=want,
@@ -4461,7 +4497,7 @@ class GeminiSwarmRunner:
                         furnace_list.append((int(extra["unit_number"]), extra["pos"]))
                     ready_furnaces: list[tuple[int, tuple[float, float], int]] = []
                     for f_unit, fpos in furnace_list:
-                        with contextlib.suppress(FactorioApiError):
+                        with _suppress_non_pause(FactorioApiError):
                             f_info = (await bot.inspect_entity(unit_number=f_unit))["data"]
                             avail = int(((f_info.get("inventories") or {}).get("output") or {}).get(item_name, 0))
                             if avail >= 3:
@@ -4483,7 +4519,7 @@ class GeminiSwarmRunner:
                                 thought=_clip_thought(f"Fetching {item_name}"),
                                 lock=lock,
                             )
-                            with contextlib.suppress(FactorioApiError):
+                            with _suppress_non_pause(FactorioApiError):
                                 res = await bot.take_items(
                                     item_name,
                                     count=target_qty - have,
@@ -4526,7 +4562,7 @@ class GeminiSwarmRunner:
             if all(v <= 0 for v in needs.values()):
                 return taken_totals
             depot_inv: dict[str, int] = {}
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 d_info = (await bot.inspect_entity(unit_number=d_unit))["data"]
                 depot_inv = ((d_info.get("inventories") or {}).get("chest") or {})
             grabbable: dict[str, int] = {}
@@ -4548,7 +4584,7 @@ class GeminiSwarmRunner:
                     lock=lock,
                 )
                 for iname, qty in grabbable.items():
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         res = await bot.take_items(
                             iname,
                             count=qty,
@@ -4618,7 +4654,7 @@ class GeminiSwarmRunner:
                 cu_iron0 = int((st_cu0.get("inventory") or {}).get("iron-plate", 0))
                 if cu_iron0 >= 2:
                     dx_d, dy_d = self.state.depot["position"]
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         await _move_to_resilient(client, agent_id, dx_d, dy_d, radius=4.0, timeout_s=15.0, thought="Sharing starter iron", lock=lock)
                         await bot.insert_items("iron-plate", count=cu_iron0, unit_number=int(self.state.depot["unit_number"]), inventory="chest", thought="Shared starter iron")
             # Build 4 off-ore furnaces for iron (high demand) and 2 for copper bootstrap (scales to 4 after M3 withdraws!)
@@ -4749,7 +4785,7 @@ class GeminiSwarmRunner:
                 await bot.insert_items("coal", count=min(4, coal_d), unit_number=drill_unit, inventory="fuel", thought="Fueling drill")
 
             if drill_chest_pos is not None:
-                with contextlib.suppress(FactorioApiError):
+                with _suppress_non_pause(FactorioApiError):
                     ch_data = (
                         await bot.place_entity(
                             "wooden-chest",
@@ -4785,66 +4821,72 @@ class GeminiSwarmRunner:
                 ordered_slots.insert(0, direct_furnace_slot)
 
             placed_furnaces: list[dict[str, Any]] = []
-            for fx, fy in ordered_slots:
-                st_cur = await bot.get_state()
-                if int((st_cur.get("inventory") or {}).get("stone-furnace", 0)) < 1:
-                    break
-                wx, wy = self._outside_row_pos((fx, fy), preferred_side)
-                await _move_to_resilient(
-                    client,
-                    agent_id,
-                    wx,
-                    wy,
-                    radius=1.5,
-                    timeout_s=25.0,
-                    thought=f"Placing off-ore {plate_name} furnace",
-                    lock=lock,
-                )
-                try:
-                    fdata = (
-                        await bot.place_entity(
-                            "stone-furnace",
-                            fx,
-                            fy,
-                            direction="north",
-                            thought=_clip_thought(f"Off-ore {plate_name} furnace"),
-                        )
-                    )["data"]
-                except FactorioApiError:
-                    continue
-                funit = int(fdata["unit_number"])
-                with contextlib.suppress(FactorioApiError):
-                    st_cf = await bot.get_state()
-                    coal_f = int((st_cf.get("inventory") or {}).get("coal", 0))
-                    if coal_f > 0:
-                        await bot.insert_items("coal", count=min(4, coal_f), unit_number=funit, inventory="fuel", thought="Fueling furnace")
-                placed_furnaces.append({"unit_number": funit, "pos": (fx, fy)})
+            try:
+                for fx, fy in ordered_slots:
+                    st_cur = await bot.get_state()
+                    if int((st_cur.get("inventory") or {}).get("stone-furnace", 0)) < 1:
+                        break
+                    wx, wy = self._outside_row_pos((fx, fy), preferred_side)
+                    await _move_to_resilient(
+                        client,
+                        agent_id,
+                        wx,
+                        wy,
+                        radius=1.5,
+                        timeout_s=25.0,
+                        thought=f"Placing off-ore {plate_name} furnace",
+                        lock=lock,
+                    )
+                    try:
+                        fdata = (
+                            await bot.place_entity(
+                                "stone-furnace",
+                                fx,
+                                fy,
+                                direction="north",
+                                thought=_clip_thought(f"Off-ore {plate_name} furnace"),
+                            )
+                        )["data"]
+                    except FactorioApiError as exc:
+                        if exc.code == "AGENT_PAUSED":
+                            raise
+                        continue
+                    funit = int(fdata["unit_number"])
+                    placed_furnaces.append({"unit_number": funit, "pos": (fx, fy)})
+                    with _suppress_non_pause(FactorioApiError):
+                        st_cf = await bot.get_state()
+                        coal_f = int((st_cf.get("inventory") or {}).get("coal", 0))
+                        if coal_f > 0:
+                            await bot.insert_items("coal", count=min(4, coal_f), unit_number=funit, inventory="fuel", thought="Fueling furnace")
+            finally:
+                if placed_furnaces and agent_id not in self.state.sites:
+                    furnace_unit = int(placed_furnaces[0]["unit_number"])
+                    furnace_pos = placed_furnaces[0]["pos"]
+                    extra_furnaces = placed_furnaces[1:]
+                    drill_chests: list[dict[str, Any]] = []
+                    if drill_chest_unit is not None and drill_chest_pos is not None:
+                        drill_chests.append({"unit_number": drill_chest_unit, "pos": drill_chest_pos})
+                    self.state.sites[agent_id] = {
+                        "ore_name": ore_name,
+                        "plate_name": plate_name,
+                        "side": preferred_side,
+                        "drill_unit": drill_unit,
+                        "drill_pos": drill_pos,
+                        "drill_dir": drill_dir,
+                        "extra_drills": [],
+                        "drill_chests": drill_chests,
+                        "direct_insert": direct_furnace_slot is not None,
+                        "direct_furnace_positions": {furnace_pos} if direct_furnace_slot is not None else set(),
+                        "furnace_unit": furnace_unit,
+                        "furnace_pos": furnace_pos,
+                        "extra_furnaces": extra_furnaces,
+                    }
 
             if not placed_furnaces:
                 raise RuntimeError(f"{agent_id}: failed to place any off-ore stone-furnace")
 
             furnace_unit = int(placed_furnaces[0]["unit_number"])
-            furnace_pos = placed_furnaces[0]["pos"]
             extra_furnaces = placed_furnaces[1:]
-            drill_chests: list[dict[str, Any]] = []
-            if drill_chest_unit is not None and drill_chest_pos is not None:
-                drill_chests.append({"unit_number": drill_chest_unit, "pos": drill_chest_pos})
-
-            self.state.sites[agent_id] = {
-                "ore_name": ore_name,
-                "plate_name": plate_name,
-                "side": preferred_side,
-                "drill_unit": drill_unit,
-                "drill_pos": drill_pos,
-                "drill_dir": drill_dir,
-                "extra_drills": [],
-                "drill_chests": drill_chests,
-                "direct_insert": direct_furnace_slot is not None,
-                "direct_furnace_positions": {furnace_pos} if direct_furnace_slot is not None else set(),
-                "furnace_unit": furnace_unit,
-                "furnace_pos": furnace_pos,
-                "extra_furnaces": extra_furnaces,
-            }
             await _safe_message_agent(
                 client,
                 agent_id,
@@ -4879,7 +4921,7 @@ class GeminiSwarmRunner:
                 and last_delta >= 2
                 and (1 + len(site_now.get("extra_drills") or [])) < 2
             ):
-                with contextlib.suppress(Exception):
+                with _suppress_non_pause(Exception):
                     await self._scale_smelting_row(
                         client,
                         agent_id,
@@ -4900,7 +4942,7 @@ class GeminiSwarmRunner:
             if feed_furnaces and (target_plates - last_delta) > 2:
                 # 1. Pull mined ore from drill output chests first (instant!) — approach from safe row side!
                 for dc in site_now.get("drill_chests") or []:
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         cpos = dc["pos"]
                         await _move_to_resilient(client, agent_id, cpos[0], cpos[1], radius=1.8, timeout_s=15.0, thought="Collecting drill ore", lock=lock)
                         await bot.take_items(ore_name, count=100, unit_number=int(dc["unit_number"]), inventory="chest", thought=f"Taking {ore_name}")
@@ -4920,7 +4962,9 @@ class GeminiSwarmRunner:
                             thought=_clip_thought(f"Mining {ore_name}"),
                             lock=lock,
                         )
-                    except FactorioApiError:
+                    except FactorioApiError as exc:
+                        if exc.code == "AGENT_PAUSED":
+                            raise
                         await bot.wait_ticks(ticks=60, timeout_s=10.0, thought=_clip_thought(f"Smelting {plate_name}"))
 
                 st_ore = await bot.get_state()
@@ -4947,11 +4991,13 @@ class GeminiSwarmRunner:
                                 thought=_clip_thought(f"Feeding {ore_name}"),
                             )
                         except FactorioApiError as exc:
+                            if exc.code == "AGENT_PAUSED":
+                                raise
                             if exc.code == "OUT_OF_REACH" and fpos is not None:
                                 wx, wy = self._outside_row_pos(fpos, preferred_side)
                                 await _move_to_resilient(client, agent_id, wx, wy, radius=1.5, timeout_s=15.0, lock=lock)
                                 cur_x, cur_y = wx, wy
-                                with contextlib.suppress(FactorioApiError):
+                                with _suppress_non_pause(FactorioApiError):
                                     await bot.insert_items(
                                         ore_name,
                                         count=amt,
@@ -5026,7 +5072,7 @@ class GeminiSwarmRunner:
         # For copper-1, flush finished copper plates to Shared Depot BEFORE spending 30-50s scaling furnaces/drills
         # (iron-1 keeps its own furnace iron during scaling so it can craft drills #3..#10 right away!)
         if ore_name != "iron-ore" and self.state.depot and self.state.power_iron_withdrawn:
-            with contextlib.suppress(Exception):
+            with _suppress_non_pause(Exception):
                 all_f_pre = [{"unit_number": int(site["furnace_unit"]), "pos": site["furnace_pos"]}] + list(site.get("extra_furnaces") or [])
                 for ef in all_f_pre:
                     f_unit = int(ef["unit_number"])
@@ -5047,7 +5093,7 @@ class GeminiSwarmRunner:
 
         # Build furnaces FIRST (pull pre-stocked stone from Shared Depot in 1s instead of 40s hand-mining!)
         if need_f > 0:
-            with contextlib.suppress(Exception):
+            with _suppress_non_pause(Exception):
                 st_s = await bot.get_state()
                 if int((st_s.get("inventory") or {}).get("stone", 0)) < need_f * 5:
                     await self._get_stone_for_agent(client, agent_id, need_f * 5)
@@ -5065,7 +5111,7 @@ class GeminiSwarmRunner:
                     for fx, fy in slots:
                         wx, wy = self._outside_row_pos((fx, fy), preferred_side)
                         await _move_to_resilient(client, agent_id, wx, wy, radius=1.5, timeout_s=20.0, thought="Placing off-ore furnace", lock=lock)
-                        with contextlib.suppress(FactorioApiError):
+                        with _suppress_non_pause(FactorioApiError):
                             ef = (await bot.place_entity("stone-furnace", fx, fy, direction="north", thought="Scaled off-ore furnace"))["data"]
                             eunit = int(ef["unit_number"])
                             site.setdefault("extra_furnaces", []).append({"unit_number": eunit, "pos": (fx, fy)})
@@ -5073,7 +5119,7 @@ class GeminiSwarmRunner:
 
         if need_d > 0:
             # Craft extra burner-mining-drills (each = 9 iron-plate + 5 stone) and place on patch!
-            with contextlib.suppress(Exception):
+            with _suppress_non_pause(Exception):
                 iron_need = need_d * 9
                 # Collect iron-plate from our own furnaces (if iron site) or Shared Depot (inspect remotely first!)
                 if ore_name == "iron-ore":
@@ -5088,7 +5134,7 @@ class GeminiSwarmRunner:
                         if int(((f_info.get("inventories") or {}).get("output") or {}).get("iron-plate", 0)) > 0:
                             wx, wy = self._outside_row_pos(f_pos, preferred_side)
                             await _move_to_resilient(client, agent_id, wx, wy, radius=1.5, timeout_s=20.0, lock=lock)
-                            with contextlib.suppress(FactorioApiError):
+                            with _suppress_non_pause(FactorioApiError):
                                 await bot.take_items("iron-plate", count=iron_need, unit_number=f_unit, inventory="output")
                 st = await bot.get_state()
                 # NEVER steal iron-plate BACK from Shared Depot if we are iron-1 (iron-1 pulls from its own furnaces only!).
@@ -5101,7 +5147,7 @@ class GeminiSwarmRunner:
                     if depot_iron > min_reserve:
                         dx, dy = self.state.depot["position"]
                         await _move_to_resilient(client, agent_id, dx, dy, radius=4.0, timeout_s=25.0, lock=lock)
-                        with contextlib.suppress(FactorioApiError):
+                        with _suppress_non_pause(FactorioApiError):
                             await bot.take_items("iron-plate", count=min(iron_need, depot_iron - min_reserve), unit_number=d_unit, inventory="chest")
 
                 st = await bot.get_state()
@@ -5133,7 +5179,7 @@ class GeminiSwarmRunner:
                             continue
                         wx, wy = self._outside_row_pos((fx, fy), preferred_side)
                         await _move_to_resilient(client, agent_id, wx, wy, radius=1.5, timeout_s=20.0, thought="Placing direct-insert drill", lock=lock)
-                        with contextlib.suppress(FactorioApiError):
+                        with _suppress_non_pause(FactorioApiError):
                             ddata = (
                                 await bot.place_entity("burner-mining-drill", cand_dx, cand_dy, direction=preferred_side, thought="Direct-insert ore drill")  # type: ignore[arg-type]
                             )["data"]
@@ -5146,7 +5192,7 @@ class GeminiSwarmRunner:
                     # 2. For any remaining crafted drills, pair with a wooden-chest on the patch so they mine continuously!
                     rem_d = craftable_d - placed_d
                     if rem_d > 0:
-                        with contextlib.suppress(Exception):
+                        with _suppress_non_pause(Exception):
                             await _ensure_raw_resource(client, agent_id, "wood", rem_d * 2, self.state.patches, lock=lock)
                             await craft_tree(bot, "wooden-chest", rem_d)
                         failed_positions: list[tuple[float, float]] = []
@@ -5168,7 +5214,9 @@ class GeminiSwarmRunner:
                             await _move_to_resilient(client, agent_id, wx, wy, radius=4.5, timeout_s=20.0, lock=lock)
                             try:
                                 ddata = (await bot.place_entity("burner-mining-drill", dx, dy, direction=ddir, thought="Scaled ore drill"))["data"]  # type: ignore[arg-type]
-                            except FactorioApiError:
+                            except FactorioApiError as exc:
+                                if exc.code == "AGENT_PAUSED":
+                                    raise
                                 failed_positions.append((dx, dy))
                                 continue
                             dunit = int(ddata["unit_number"])
@@ -5176,7 +5224,7 @@ class GeminiSwarmRunner:
                             existing_d_positions.append((dx, dy))
                             placed_d += 1
                             if cpos is not None:
-                                with contextlib.suppress(FactorioApiError):
+                                with _suppress_non_pause(FactorioApiError):
                                     cdata = (await bot.place_entity("wooden-chest", cpos[0], cpos[1], thought="Drill chest"))["data"]
                                     site.setdefault("drill_chests", []).append({"unit_number": int(cdata["unit_number"]), "pos": cpos})
 
@@ -5188,7 +5236,7 @@ class GeminiSwarmRunner:
         # (prevents any post-M3 iron blackout while science-1 is building Lab #1!)
         ready_to_flush = (ore_name != "iron-ore") or len(existing_d_positions) >= 4 or fully_scaled
         if self.state.depot and self.state.power_iron_withdrawn and ready_to_flush:
-            with contextlib.suppress(Exception):
+            with _suppress_non_pause(Exception):
                 all_f_quick = [{"unit_number": int(site["furnace_unit"]), "pos": site["furnace_pos"]}] + list(site.get("extra_furnaces") or [])
                 for ef in all_f_quick:
                     f_unit = int(ef["unit_number"])
@@ -5254,7 +5302,7 @@ class GeminiSwarmRunner:
         # (prevents iron/copper delivery blackouts while science-1 / builder-1 are pulling from Depot!)
         if self.state.depot and self.state.power_iron_withdrawn and not hold_iron_for_drills:
             pre_thresh = 26 if plate_name == "iron-plate" else 12
-            with contextlib.suppress(Exception):
+            with _suppress_non_pause(Exception):
                 all_f_quick = [{"unit_number": int(site["furnace_unit"]), "pos": site["furnace_pos"]}] + list(site.get("extra_furnaces") or [])
                 for ef in all_f_quick:
                     f_unit = int(ef["unit_number"])
@@ -5282,7 +5330,7 @@ class GeminiSwarmRunner:
 
         # Collect ore from drill output chests (inspect remotely first so we NEVER walk to empty chests or trigger ITEM_NOT_FOUND!)
         for dc in site.get("drill_chests") or []:
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 c_unit = int(dc["unit_number"])
                 c_info = (await bot.inspect_entity(unit_number=c_unit))["data"]
                 avail_ore = int(((c_info.get("inventories") or {}).get("chest") or {}).get(ore_name, 0))
@@ -5307,7 +5355,7 @@ class GeminiSwarmRunner:
         # With 1-3 drills, hand-mine a fast 12-ore top-up so all 4-8 furnaces run at full speed!
         if feed_furnaces and total_drills < 4 and ore_have < min(12, len(feed_furnaces) * 3):
             want_mine = min(12, len(feed_furnaces) * 3)
-            with contextlib.suppress(Exception):
+            with _suppress_non_pause(Exception):
                 await _mine_resource_resilient(
                     client,
                     agent_id,
@@ -5336,11 +5384,13 @@ class GeminiSwarmRunner:
                 try:
                     await bot.insert_items(ore_name, count=amt, unit_number=int(ef["unit_number"]), inventory="input", thought=f"Feeding {ore_name}")
                 except FactorioApiError as exc:
+                    if exc.code == "AGENT_PAUSED":
+                        raise
                     if exc.code == "OUT_OF_REACH" and fpos is not None:
                         wx, wy = self._outside_row_pos(fpos, site_side)
                         await _move_to_resilient(client, agent_id, wx, wy, radius=1.5, timeout_s=15.0, lock=lock)
                         fx_cur, fy_cur = wx, wy
-                        with contextlib.suppress(FactorioApiError):
+                        with _suppress_non_pause(FactorioApiError):
                             await bot.insert_items(ore_name, count=amt, unit_number=int(ef["unit_number"]), inventory="input", thought=f"Feeding {ore_name}")
                 ore_have -= amt
 
@@ -5353,7 +5403,7 @@ class GeminiSwarmRunner:
             f_unit = int(ef["unit_number"])
             f_pos = ef.get("pos")
             avail_out = 0
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 f_info = (await bot.inspect_entity(unit_number=f_unit))["data"]
                 avail_out = int(((f_info.get("inventories") or {}).get("output") or {}).get(plate_name, 0))
             if avail_out <= 0:
@@ -5365,11 +5415,13 @@ class GeminiSwarmRunner:
             try:
                 await bot.take_items(plate_name, count=100, unit_number=f_unit, inventory="output", thought=f"Collecting {plate_name}")
             except FactorioApiError as exc:
+                if exc.code == "AGENT_PAUSED":
+                    raise
                 if exc.code == "OUT_OF_REACH" and f_pos is not None:
                     wx, wy = self._outside_row_pos(f_pos, row_side)
                     await _move_to_resilient(client, agent_id, wx, wy, radius=3.0, timeout_s=15.0, lock=lock)
                     cur_x, cur_y = wx, wy
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         await bot.take_items(plate_name, count=100, unit_number=f_unit, inventory="output", thought=f"Collecting {plate_name}")
 
         st_p = await bot.get_state()
@@ -5379,7 +5431,7 @@ class GeminiSwarmRunner:
         if plates_held >= haul_thresh and self.state.depot and not hold_iron_for_drills:
             dx, dy = self.state.depot["position"]
             await _move_to_resilient(client, agent_id, dx, dy, radius=4.0, timeout_s=30.0, thought=f"Hauling {plates_held} {plate_name}", lock=lock)
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 await bot.insert_items(
                     plate_name,
                     count=plates_held,
@@ -5424,13 +5476,13 @@ class GeminiSwarmRunner:
                 if need_iron > 0 and self.state.depot:
                     d_unit = int(self.state.depot["unit_number"])
                     depot_iron = 0
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         d_inv = ((await scout.inspect_entity(unit_number=d_unit))["data"].get("inventories") or {}).get("chest") or {}
                         depot_iron = int(d_inv.get("iron-plate", 0))
                     if depot_iron >= need_iron:
                         dx, dy = self.state.depot["position"]
                         await _move_to_resilient(client, "scout-1", dx, dy, radius=4.0, timeout_s=20.0, thought="Grabbing iron for coal loop", lock=lock)
-                        with contextlib.suppress(FactorioApiError):
+                        with _suppress_non_pause(FactorioApiError):
                             await scout.take_items("iron-plate", count=need_iron, unit_number=d_unit, inventory="chest", thought="Took iron for coal loop")
                 st2 = await scout.get_state()
                 inv2 = st2.get("inventory") or {}
@@ -5491,14 +5543,15 @@ class GeminiSwarmRunner:
                     )["data"]
                     dunit = int(ddata["unit_number"])
                     drill_units.append(dunit)
-                    with contextlib.suppress(FactorioApiError):
-                        await scout.insert_items("coal", count=2, unit_number=dunit, inventory="fuel", thought="Kickstarting coal loop")
                 self.state.coal_ring = {
                     "anchor": (rx, ry),
                     "center": stand_pos,
                     "drill_units": drill_units,
                     "expanded": False,
                 }
+                for dunit in drill_units:
+                    with _suppress_non_pause(FactorioApiError):
+                        await scout.insert_items("coal", count=2, unit_number=dunit, inventory="fuel", thought="Kickstarting coal loop")
                 await _safe_message_agent(
                     client,
                     "scout-1",
@@ -5521,14 +5574,14 @@ class GeminiSwarmRunner:
                 if need_iron > 0 and self.state.depot:
                     d_unit = int(self.state.depot["unit_number"])
                     depot_iron = 0
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         d_info = (await scout.inspect_entity(unit_number=d_unit))["data"]
                         depot_iron = int(((d_info.get("inventories") or {}).get("chest") or {}).get("iron-plate", 0))
                     can_expand = (len(self.state.labs) >= 1 and depot_iron >= need_iron) or depot_iron >= (need_iron + 45)
                     if can_expand and depot_iron >= need_iron:
                         dx, dy = self.state.depot["position"]
                         await _move_to_resilient(client, "scout-1", dx, dy, radius=4.0, timeout_s=25.0, thought="Getting iron for 4-drill ring", lock=lock)
-                        with contextlib.suppress(FactorioApiError):
+                        with _suppress_non_pause(FactorioApiError):
                             await scout.take_items("iron-plate", count=need_iron, unit_number=d_unit, inventory="chest", thought="Taking iron for ring")
                 st2 = await scout.get_state()
                 inv2 = st2.get("inventory") or {}
@@ -5546,16 +5599,16 @@ class GeminiSwarmRunner:
                 await _move_to_resilient(client, "scout-1", stand_pos[0], stand_pos[1], radius=1.5, timeout_s=25.0, thought="Expanding to 4-drill coal ring", lock=lock)
                 # Rotate drill #2 at (rx+2, ry) from west -> south to close the E -> S -> W -> N cycle!
                 d2_unit = int(self.state.coal_ring["drill_units"][1])
-                with contextlib.suppress(FactorioApiError):
+                with _suppress_non_pause(FactorioApiError):
                     await scout.rotate_entity(unit_number=d2_unit, direction="south", thought="Closing coal ring cycle")
                 for px, py, pdir in ((rx + 2.0, ry + 2.0, "west"), (rx, ry + 2.0, "north")):
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         ddata = (
                             await scout.place_entity("burner-mining-drill", px, py, direction=pdir, thought="Placing coal ring drill")  # type: ignore[arg-type]
                         )["data"]
                         dunit = int(ddata["unit_number"])
                         self.state.coal_ring["drill_units"].append(dunit)
-                        with contextlib.suppress(FactorioApiError):
+                        with _suppress_non_pause(FactorioApiError):
                             await scout.insert_items("coal", count=2, unit_number=dunit, inventory="fuel", thought="Kickstarting coal ring")
                 self.state.coal_ring["expanded"] = True
                 await scout.say("4-drill self-feeding coal ring online (1.0 coal/s)!", thought="Coal ring online!")
@@ -5572,7 +5625,7 @@ class GeminiSwarmRunner:
         # 3. Harvest northern boulders around the coal patch (80 tiles north of iron/copper -> ZERO rock collision!)
         #    and stock 70+ stone & bonus coal into Shared Depot at t=60s so iron-1 & copper-1 scale in 15s instead of 90s!
         if "power_stone" not in self.state.depot_stocked and self.state.depot:
-            with contextlib.suppress(Exception):
+            with _suppress_non_pause(Exception):
                 st_pos = (await scout.get_state()).get("position") or {}
                 ax, ay = float(st_pos.get("x", 0.0)), float(st_pos.get("y", 0.0))
                 rocks = (await scout.scan_entities(radius=64.0, type="simple-entity", limit=25))["data"].get("entities") or []
@@ -5588,7 +5641,7 @@ class GeminiSwarmRunner:
                     if cur_st >= 75:
                         break
                     rpos = rock["position"]
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         await _move_to_resilient(
                             client,
                             "scout-1",
@@ -5638,7 +5691,7 @@ class GeminiSwarmRunner:
             await _move_to_resilient(client, "scout-1", rcx, rcy, radius=4.5, timeout_s=30.0, thought="Harvesting coal ring", lock=lock)
             total_taken = 0
             for dunit in self.state.coal_ring["drill_units"]:
-                with contextlib.suppress(FactorioApiError):
+                with _suppress_non_pause(FactorioApiError):
                     info = (await scout.inspect_entity(unit_number=int(dunit)))["data"]
                     fuel_coal = int(((info.get("inventories") or {}).get("fuel") or {}).get("coal", 0))
                     if fuel_coal < 2:
@@ -5656,14 +5709,14 @@ class GeminiSwarmRunner:
                     b_chest = int(self.state.power_site["coal_chest_unit"])
                     bx, by = self.state.power_site["coal_chest_pos"]
                     boiler_chest_coal = 0
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         b_info = (await scout.inspect_entity(unit_number=b_chest))["data"]
                         boiler_chest_coal = int(((b_info.get("inventories") or {}).get("chest") or {}).get("coal", 0))
                     if boiler_chest_coal < 10:
                         boiler_amt = min(25 - boiler_chest_coal, max(10, coal_held // 2), coal_held)
                         if boiler_amt > 0:
                             await _move_to_resilient(client, "scout-1", bx, by, radius=4.5, timeout_s=30.0, thought="Stocking boiler coal chest", lock=lock)
-                            with contextlib.suppress(FactorioApiError):
+                            with _suppress_non_pause(FactorioApiError):
                                 await scout.insert_items("coal", count=boiler_amt, unit_number=b_chest, inventory="chest", thought=f"Stocked {boiler_amt} boiler coal")
                                 coal_held -= boiler_amt
                                 await _safe_message_agent(
@@ -5677,37 +5730,44 @@ class GeminiSwarmRunner:
                 if coal_held > 0 and self.state.depot:
                     dx, dy = self.state.depot["position"]
                     await _move_to_resilient(client, "scout-1", dx, dy, radius=4.0, timeout_s=30.0, thought="Stocking Depot coal", lock=lock)
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         await scout.insert_items("coal", count=coal_held, unit_number=int(self.state.depot["unit_number"]), inventory="chest", thought=f"Stocked {coal_held} Depot coal")
             else:
                 await scout.wait_ticks(ticks=120, timeout_s=10.0, thought="Coal ring mining")
 
     async def _scout_prestock_depot(self, client: FactorioAgentClient) -> None:
         """While smelters run concurrently, scout pre-stocks stone, wood, and coal into Shared Depot."""
-        self.state.scout_prestocked = True
         if not self.state.depot:
+            self.state.scout_prestocked = True
             return
         scout = client.agent("scout-1")
-        with contextlib.suppress(Exception):
-            await _ensure_raw_resource(client, "scout-1", "stone", 5, self.state.patches)
-            await _ensure_raw_resource(client, "scout-1", "wood", 2, self.state.patches)
-            await _ensure_raw_resource(client, "scout-1", "coal", 6, self.state.patches)
-            dx, dy = self.state.depot["position"]
-            await scout.move_to(dx, dy, radius=3.5, timeout_s=35.0, thought="Pre-stocking Shared Depot")
-            st = await scout.get_state()
-            inv = st.get("inventory") or {}
-            for item in ("stone", "wood", "coal"):
-                qty = int(inv.get(item, 0))
-                if qty > 0:
-                    with contextlib.suppress(FactorioApiError):
-                        await scout.insert_items(
-                            item,
-                            count=qty,
-                            unit_number=int(self.state.depot["unit_number"]),
-                            inventory="chest",
-                            thought=_clip_thought(f"Stocked {qty}x {item}"),
-                        )
-            self.state.depot_stocked.add("raw_bundle")
+        try:
+            with _suppress_non_pause(Exception):
+                await _ensure_raw_resource(client, "scout-1", "stone", 5, self.state.patches)
+                await _ensure_raw_resource(client, "scout-1", "wood", 2, self.state.patches)
+                await _ensure_raw_resource(client, "scout-1", "coal", 6, self.state.patches)
+                dx, dy = self.state.depot["position"]
+                await scout.move_to(dx, dy, radius=3.5, timeout_s=35.0, thought="Pre-stocking Shared Depot")
+                st = await scout.get_state()
+                inv = st.get("inventory") or {}
+                for item in ("stone", "wood", "coal"):
+                    qty = int(inv.get(item, 0))
+                    if qty > 0:
+                        with _suppress_non_pause(FactorioApiError):
+                            await scout.insert_items(
+                                item,
+                                count=qty,
+                                unit_number=int(self.state.depot["unit_number"]),
+                                inventory="chest",
+                                thought=_clip_thought(f"Stocked {qty}x {item}"),
+                            )
+                self.state.depot_stocked.add("raw_bundle")
+            self.state.scout_prestocked = True
+        except FactorioApiError as exc:
+            if exc.code == "AGENT_PAUSED":
+                await asyncio.sleep(0.75)
+                return
+            self.state.scout_prestocked = True
 
     async def _place_pole_at(
         self,
@@ -5726,7 +5786,7 @@ class GeminiSwarmRunner:
 
         st = await bot.get_state()
         if int((st.get("inventory") or {}).get("small-electric-pole", 0)) < 1:
-            with contextlib.suppress(Exception):
+            with _suppress_non_pause(Exception):
                 await _ensure_raw_resource(client, agent_id, "wood", 2, self.state.patches, lock=lock)
                 await self._withdraw_plates_for_specialist(client, agent_id, {"copper-plate": 2})
                 await craft_tree(bot, "small-electric-pole", 2)
@@ -5755,7 +5815,9 @@ class GeminiSwarmRunner:
                 try:
                     pdata = (await bot.place_entity("small-electric-pole", cx, cy, thought="Placed power pole"))["data"]
                     return int(pdata["unit_number"]), (cx, cy)
-                except FactorioApiError:
+                except FactorioApiError as exc:
+                    if exc.code == "AGENT_PAUSED":
+                        raise
                     continue
         return None
 
@@ -5810,7 +5872,7 @@ class GeminiSwarmRunner:
             dx, dy = self.state.depot["position"]
             await _move_to_resilient(client, agent_id, dx, dy, radius=4.0, timeout_s=25.0, thought="Pulling fuel & wood", lock=lock)
             for raw_item, raw_qty in (("stone", 5), ("wood", max(2, needed_wood)), ("coal", needed_coal)):
-                with contextlib.suppress(FactorioApiError):
+                with _suppress_non_pause(FactorioApiError):
                     await bot.take_items(
                         raw_item,
                         count=raw_qty,
@@ -5873,7 +5935,9 @@ class GeminiSwarmRunner:
             # Walk near the shoreline candidate and clear trees/rocks if needed before rejecting!
             try:
                 await _move_to_resilient(client, agent_id, bx, by, radius=5.0, timeout_s=40.0, thought="Checking planned Steam Strip", lock=lock)
-            except FactorioApiError:
+            except FactorioApiError as exc:
+                if exc.code == "AGENT_PAUSED":
+                    raise
                 continue
 
             all_clear = True
@@ -5945,7 +6009,9 @@ class GeminiSwarmRunner:
                         thought="Walking to water shore",
                         lock=lock,
                     )
-                except FactorioApiError:
+                except FactorioApiError as exc:
+                    if exc.code == "AGENT_PAUSED":
+                        raise
                     continue
 
                 px, py = round(float(ppos["x"]), 1), round(float(ppos["y"]), 1)
@@ -6131,7 +6197,7 @@ class GeminiSwarmRunner:
                 cchk = (await bot.check_placement("wooden-chest", cx_s, cy_s))["data"]
                 if ichk.get("can_place") and cchk.get("can_place"):
                     await _move_to_resilient(client, agent_id, ix_s, iy_s, radius=4.5, timeout_s=20.0, thought="Placing boiler auto-feeder", lock=lock)
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         ch_d = (await bot.place_entity("wooden-chest", cx_s, cy_s, thought="Placed boiler coal chest"))["data"]
                         ins_d = (await bot.place_entity("burner-inserter", ix_s, iy_s, direction=idir, thought="Placed boiler auto-feeder"))["data"]  # type: ignore[arg-type]
                         coal_chest_unit = int(ch_d["unit_number"])
@@ -6181,11 +6247,11 @@ class GeminiSwarmRunner:
         # Verify both steam engines share the primary pole's electric_network_id; add local engine pole if needed!
         trunk_poles: list[dict[str, Any]] = [{"unit_number": pole_unit, "pos": pole_pos}]
         se_net_id: int | None = None
-        with contextlib.suppress(FactorioApiError):
+        with _suppress_non_pause(FactorioApiError):
             se_info0 = (await bot.inspect_entity(unit_number=steam_engine_units[0]))["data"]
             se_net_id = se_info0.get("electric_network_id")
         for se_idx, se_u in enumerate(steam_engine_units):
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 se_i = (await bot.inspect_entity(unit_number=se_u))["data"]
                 if se_i.get("electric_network_id") is None or (se_net_id is not None and se_i.get("electric_network_id") != se_net_id):
                     epx, epy = engine_positions[se_idx]
@@ -6244,7 +6310,7 @@ class GeminiSwarmRunner:
                         science_pole_unit = placed_lp[0]
 
             # Self-healing connectivity verification: ensure science_pole shares steam_engine electric_network_id!
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 se_net = (await bot.inspect_entity(unit_number=engine_unit))["data"].get("electric_network_id")
                 if se_net is not None and science_pole_unit is not None:
                     sp_net = (await bot.inspect_entity(unit_number=science_pole_unit))["data"].get("electric_network_id")
@@ -6273,9 +6339,9 @@ class GeminiSwarmRunner:
         await bot.wait_ticks(ticks=60, timeout_s=10.0, thought="Pressurizing steam line")
         boiler_info: dict[str, Any] = {}
         engine_info: dict[str, Any] = {}
-        with contextlib.suppress(FactorioApiError):
+        with _suppress_non_pause(FactorioApiError):
             boiler_info = (await bot.inspect_entity(unit_number=boiler_unit))["data"]
-        with contextlib.suppress(FactorioApiError):
+        with _suppress_non_pause(FactorioApiError):
             engine_info = (await bot.inspect_entity(unit_number=engine_unit))["data"]
         boiler_fuel = sum(int(v) for v in ((boiler_info.get("inventories") or {}).get("fuel") or {}).values())
         boiler_status = str(boiler_info.get("status") or "")
@@ -6410,16 +6476,17 @@ class GeminiSwarmRunner:
             async with self._science_build_lock:
                 self.state.assemblers.append(asm_rec)
                 self.state.assemblers.sort(key=lambda a: int(a.get("slot", 99)))
-            if recipe_for_slot is not None:
+            if recipe_for_slot is not None and asm_rec.get("recipe") is None and not self.state.m6_recipes_applied:
                 rec_name = recipe_for_slot(next_slot)
                 ax, ay = asm_rec["pos"]
                 await _move_to_resilient(client, agent_id, ax, ay, radius=4.5, timeout_s=20.0, thought=f"Setting {rec_name}", lock=lock)
-                try:
-                    await bot.set_recipe(recipe=rec_name, unit_number=int(asm_rec["unit_number"]), thought=_clip_thought(f"Set {rec_name}"))
-                    asm_rec["recipe"] = rec_name
-                except FactorioApiError as exc:
-                    if exc.code == "AGENT_PAUSED":
-                        raise
+                if asm_rec.get("recipe") is None and not self.state.m6_recipes_applied:
+                    try:
+                        await bot.set_recipe(recipe=rec_name, unit_number=int(asm_rec["unit_number"]), thought=_clip_thought(f"Set {rec_name}"))
+                        asm_rec["recipe"] = rec_name
+                    except FactorioApiError as exc:
+                        if exc.code == "AGENT_PAUSED":
+                            raise
             await self._refresh_electric_connectivity(client)
             await self._reconcile_and_escalate(client, fresh=True, force_publish=True)
             return asm_rec
@@ -6436,7 +6503,7 @@ class GeminiSwarmRunner:
         lock = self._agent_lock(agent_id)
         boiler_unit = self.state.power_site.get("boiler_unit")
         if boiler_unit:
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 info = (await bot.inspect_entity(unit_number=int(boiler_unit)))["data"]
                 fuel = sum(int(v) for v in ((info.get("inventories") or {}).get("fuel") or {}).values())
                 if fuel < 5:
@@ -6463,16 +6530,16 @@ class GeminiSwarmRunner:
             if m4_st == "RUNNING":
                 d_iron, d_copper = 0, 0
                 if self.state.depot:
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         d_inv = ((await bot.inspect_entity(unit_number=int(self.state.depot["unit_number"])))["data"].get("inventories") or {}).get("chest") or {}
                         d_iron = int(d_inv.get("iron-plate", 0))
                         d_copper = int(d_inv.get("copper-plate", 0))
                 if len(self.state.labs) >= 2 and not self.state.power_m4_packs_loaded and d_iron >= 10 and d_copper >= 5:
-                    with contextlib.suppress(Exception):
+                    with _suppress_non_pause(Exception):
                         await self._withdraw_plates_for_specialist(client, agent_id, {"iron-plate": 10, "copper-plate": 5})
                         await craft_tree(bot, "automation-science-pack", 5)
                         await self._distribute_packs_to_labs(client, agent_id, "automation-science-pack")
-                        with contextlib.suppress(FactorioApiError):
+                        with _suppress_non_pause(FactorioApiError):
                             await bot.set_research("automation", thought="Starting automation")
                         self.state.power_m4_packs_loaded = True
                     return
@@ -6489,20 +6556,20 @@ class GeminiSwarmRunner:
                         )
                         return
                 if len(self.state.labs) == 1 and not self.state.power_m4_packs_loaded and d_iron >= 10 and d_copper >= 5:
-                    with contextlib.suppress(Exception):
+                    with _suppress_non_pause(Exception):
                         await self._withdraw_plates_for_specialist(client, agent_id, {"iron-plate": 10, "copper-plate": 5})
                         await craft_tree(bot, "automation-science-pack", 5)
                         await self._distribute_packs_to_labs(client, agent_id, "automation-science-pack")
-                        with contextlib.suppress(FactorioApiError):
+                        with _suppress_non_pause(FactorioApiError):
                             await bot.set_research("automation", thought="Starting automation")
                         self.state.power_m4_packs_loaded = True
                     return
 
             # 2. During M5: help builder-1 place up to 8 powered assemblers AND immediately feed Red Science assemblers!
             if m5_st == "RUNNING":
-                if len(self.state.assemblers) < 8 and self.state.depot:
+                if len(self.state.assemblers) < 8 and self.state.depot and not self.state.m6_recipes_applied:
                     d_iron, d_copper = 0, 0
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         d_inv = ((await bot.inspect_entity(unit_number=int(self.state.depot["unit_number"])))["data"].get("inventories") or {}).get("chest") or {}
                         d_iron = int(d_inv.get("iron-plate", 0))
                         d_copper = int(d_inv.get("copper-plate", 0))
@@ -6519,7 +6586,7 @@ class GeminiSwarmRunner:
                 red_asms = [a for a in list(self.state.assemblers) if a.get("recipe") == "automation-science-pack"]
                 if red_asms:
                     reserve_m5 = {"iron-plate": 24, "copper-plate": 6} if len(self.state.assemblers) < 8 else None
-                    with contextlib.suppress(Exception):
+                    with _suppress_non_pause(Exception):
                         await self._grab_available_plates(
                             client,
                             agent_id,
@@ -6537,7 +6604,7 @@ class GeminiSwarmRunner:
 
             # 3. During M6: help builder-1 feed iron/copper/gears into Green Science chain (prioritize inserter & cable; never waste iron on excess belts!)
             if m6_st == "RUNNING" and self.state.m6_recipes_applied and len(self.state.assemblers) >= 6:
-                with contextlib.suppress(Exception):
+                with _suppress_non_pause(Exception):
                     await self._grab_available_plates(client, agent_id, {"iron-plate": 36, "copper-plate": 18}, max_wait_s=4.0)
                     st_p = await bot.get_state()
                     iron_p = int((st_p.get("inventory") or {}).get("iron-plate", 0))
@@ -6597,13 +6664,16 @@ class GeminiSwarmRunner:
                 placed_unit = int(res["unit_number"])
                 placed_pos = (sx, sy)
                 break
-            except FactorioApiError:
+            except FactorioApiError as exc:
+                if exc.code == "AGENT_PAUSED":
+                    raise
                 continue
 
         if placed_unit is None or placed_pos is None:
             raise RuntimeError(f"{agent_id}: failed to place {name} near {target_pos}")
 
         # Guarantee electric_network_id matches steam_engine: if disconnected, bridge from nearest Grid #1 pole!
+        # Non-fatal post-placement check so an AGENT_PAUSED here never orphans the already-placed building before caller tracks it.
         se_net = self.state.electric_connectivity.get("steam_engine")
         with contextlib.suppress(FactorioApiError):
             info = (await bot.inspect_entity(unit_number=placed_unit))["data"]
@@ -6653,7 +6723,7 @@ class GeminiSwarmRunner:
                 await craft_tree(bot, "automation-science-pack", 5)
                 await _move_to_resilient(client, agent_id, lab1["pos"][0], lab1["pos"][1], radius=4.5, timeout_s=25.0, thought="Loading Lab #1", lock=lock)
                 await self._distribute_packs_to_labs(client, agent_id, "automation-science-pack")
-                with contextlib.suppress(FactorioApiError):
+                with _suppress_non_pause(FactorioApiError):
                     await bot.set_research("automation", thought="Researching Automation")
                 await _safe_message_agent(
                     client,
@@ -6683,14 +6753,14 @@ class GeminiSwarmRunner:
                 break
             cur_res = (tel.get("research") or {}).get("current_research")
             if cur_res != "automation" and "automation" not in completed:
-                with contextlib.suppress(FactorioApiError):
+                with _suppress_non_pause(FactorioApiError):
                     await bot.set_research("automation", thought="Researching Automation")
             # Check Lab pack distribution: rebalance from full Labs into empty Labs so all 2-4 Labs research concurrently (120-240 kW)!
             if "automation" not in completed and self.state.labs:
                 lab_counts: list[tuple[int, dict[str, Any]]] = []
                 for lab in list(self.state.labs):
                     cnt = 0
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         info = (await bot.inspect_entity(unit_number=int(lab["unit_number"])))["data"]
                         cnt = int(((info.get("inventories") or {}).get("input") or {}).get("automation-science-pack", 0))
                     lab_counts.append((cnt, lab))
@@ -6702,16 +6772,15 @@ class GeminiSwarmRunner:
                     src_cnt, src_lab = full_labs[0]
                     move_qty = min(src_cnt - 1, len(empty_labs))
                     if move_qty > 0:
-                        with contextlib.suppress(FactorioApiError):
+                        with _suppress_non_pause(FactorioApiError):
                             sx, sy = src_lab["pos"]
                             await _move_to_resilient(client, agent_id, sx, sy, radius=4.5, timeout_s=15.0, thought="Rebalancing Labs", lock=lock)
                             await bot.take_items("automation-science-pack", count=move_qty, unit_number=int(src_lab["unit_number"]), inventory="input", thought="Splitting Red packs")
                             await self._distribute_packs_to_labs(client, agent_id, "automation-science-pack")
                 res_prog = float((tel.get("research") or {}).get("research_progress") or 0.0)
                 if not topup_done and lab_packs == 0 and res_prog < 0.95:
-                    topup_done = True
                     need_packs = max(2, min(6, int(math.ceil((1.0 - res_prog) * 10.0)) + 1))
-                    with contextlib.suppress(Exception):
+                    with _suppress_non_pause(Exception):
                         await self._withdraw_plates_for_specialist(
                             client,
                             agent_id,
@@ -6719,6 +6788,7 @@ class GeminiSwarmRunner:
                         )
                         await craft_tree(bot, "automation-science-pack", need_packs)
                         await self._distribute_packs_to_labs(client, agent_id, "automation-science-pack")
+                        topup_done = True
             # If power-1 didn't finish slot #4 (e.g. withdrew coal), claim any open slot now!
             if len(self.state.labs) < 4:
                 await self._claim_and_place_lab(client, agent_id)
@@ -6754,7 +6824,7 @@ class GeminiSwarmRunner:
         lab_loads: list[tuple[int, dict[str, Any]]] = []
         for lab in list(self.state.labs):
             cur_cnt = 0
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 info = (await bot.inspect_entity(unit_number=int(lab["unit_number"])))["data"]
                 cur_cnt = int(((info.get("inventories") or {}).get("input") or {}).get(pack_name, 0))
             lab_loads.append((cur_cnt, lab))
@@ -6777,10 +6847,12 @@ class GeminiSwarmRunner:
             try:
                 await bot.insert_items(pack_name, count=amt, unit_number=lunit, inventory="input", thought=f"Loading {pack_name}")
             except FactorioApiError as exc:
+                if exc.code == "AGENT_PAUSED":
+                    raise
                 if exc.code == "OUT_OF_REACH":
                     await _move_to_resilient(client, agent_id, lx, ly, radius=4.5, timeout_s=20.0, thought="Moving to Labs", lock=lock)
                     cur_x, cur_y = lx, ly
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         await bot.insert_items(pack_name, count=amt, unit_number=lunit, inventory="input", thought=f"Loading {pack_name}")
                 else:
                     continue
@@ -6799,7 +6871,7 @@ class GeminiSwarmRunner:
         # Phase M5: research logistic-science-pack (75 Red Science on 4 Labs = ~94s) using 100% machine-crafted Red Science!
         if "logistic-science-pack" not in completed:
             if cur_research != "logistic-science-pack":
-                with contextlib.suppress(FactorioApiError):
+                with _suppress_non_pause(FactorioApiError):
                     await bot.set_research("logistic-science-pack", thought="Researching Green Science")
                     await _safe_message_agent(
                         client,
@@ -6814,7 +6886,7 @@ class GeminiSwarmRunner:
             red_asms = [a for a in list(self.state.assemblers) if a.get("recipe") == "automation-science-pack"]
             if red_asms:
                 reserve_sci = {"iron-plate": 24, "copper-plate": 8} if len(self.state.assemblers) < 6 else None
-                with contextlib.suppress(Exception):
+                with _suppress_non_pause(Exception):
                     await self._grab_available_plates(
                         client,
                         agent_id,
@@ -6848,7 +6920,7 @@ class GeminiSwarmRunner:
         loaded_green = await self._distribute_packs_to_labs(client, agent_id, "logistic-science-pack")
 
         if cur_research != "landfill":
-            with contextlib.suppress(FactorioApiError):
+            with _suppress_non_pause(FactorioApiError):
                 await bot.set_research("landfill", thought="Starting dual-pack landfill")
                 await _safe_message_agent(
                     client,
@@ -6925,9 +6997,11 @@ class GeminiSwarmRunner:
             try:
                 await bot.insert_items(iname, count=amt, unit_number=aunit, inventory="input", thought=_clip_thought(f"Feed {iname}"))
             except FactorioApiError as exc:
+                if exc.code == "AGENT_PAUSED":
+                    raise
                 if exc.code == "OUT_OF_REACH":
                     await _move_to_resilient(client, agent_id, ax, ay, radius=4.5, timeout_s=20.0, lock=lock)
-                    with contextlib.suppress(FactorioApiError):
+                    with _suppress_non_pause(FactorioApiError):
                         await bot.insert_items(iname, count=amt, unit_number=aunit, inventory="input", thought=_clip_thought(f"Feed {iname}"))
 
     async def _collect_assembler_output(
@@ -6943,7 +7017,7 @@ class GeminiSwarmRunner:
         ax, ay = asm["pos"]
         aunit = int(asm["unit_number"])
         avail = 0
-        with contextlib.suppress(FactorioApiError):
+        with _suppress_non_pause(FactorioApiError):
             info = (await bot.inspect_entity(unit_number=aunit))["data"]
             avail = int(((info.get("inventories") or {}).get("output") or {}).get(item_name, 0))
         if avail <= 0:
@@ -6952,9 +7026,11 @@ class GeminiSwarmRunner:
             res = await bot.take_items(item_name, count=min(count, avail), unit_number=aunit, inventory="output", thought=_clip_thought(f"Take {item_name}"))
             return int((res.get("data") or {}).get("taken") or 0)
         except FactorioApiError as exc:
+            if exc.code == "AGENT_PAUSED":
+                raise
             if exc.code == "OUT_OF_REACH":
                 await _move_to_resilient(client, agent_id, ax, ay, radius=4.5, timeout_s=20.0, lock=lock)
-                with contextlib.suppress(FactorioApiError):
+                with _suppress_non_pause(FactorioApiError):
                     res = await bot.take_items(item_name, count=min(count, avail), unit_number=aunit, inventory="output", thought=_clip_thought(f"Take {item_name}"))
                     return int((res.get("data") or {}).get("taken") or 0)
         return 0
@@ -7012,7 +7088,7 @@ class GeminiSwarmRunner:
             if "logistic-science-pack" in completed and delta_red >= 85:
                 break
 
-            with contextlib.suppress(Exception):
+            with _suppress_non_pause(Exception):
                 await self._grab_available_plates(client, agent_id, {"iron-plate": 48, "copper-plate": 24}, max_wait_s=4.0)
 
             # Fast-craft iron-gear-wheel (0.5s each -> 16 gears in 8s) to keep all 8 Red assemblers 100% saturated!
@@ -7020,7 +7096,7 @@ class GeminiSwarmRunner:
             inv_b = st_b.get("inventory") or {}
             iron_b = int(inv_b.get("iron-plate", 0))
             if int(inv_b.get("iron-gear-wheel", 0)) < 32 and iron_b >= 8:
-                with contextlib.suppress(Exception):
+                with _suppress_non_pause(Exception):
                     await bot.craft_item("iron-gear-wheel", count=min(16, iron_b // 2), timeout_s=25.0, thought="Supplying Red gears")
 
             for asm in self.state.assemblers[:8]:
@@ -7137,7 +7213,7 @@ class GeminiSwarmRunner:
                 break
 
             # Pull raw iron & copper plates from Shared Depot (non-blocking) to drive the 8-assembler chain!
-            with contextlib.suppress(Exception):
+            with _suppress_non_pause(Exception):
                 await self._grab_available_plates(client, agent_id, {"iron-plate": 48, "copper-plate": 24}, max_wait_s=4.0)
 
             # Craft iron-gear-wheel (0.5s each) while ALWAYS keeping at least half of held iron-plate raw for circuits/belts/inserters!
@@ -7147,7 +7223,7 @@ class GeminiSwarmRunner:
             gears_b = int(inv_b.get("iron-gear-wheel", 0))
             belts_b = int(inv_b.get("transport-belt", 0))
             if gears_b < 16 and iron_b >= 8:
-                with contextlib.suppress(Exception):
+                with _suppress_non_pause(Exception):
                     await bot.craft_item("iron-gear-wheel", count=min(12, iron_b // 4), timeout_s=25.0, thought="Supplying gears")
 
             # Feed upstream assemblers strictly by configured recipe without starving inserter_asms of gears
@@ -7189,7 +7265,7 @@ class GeminiSwarmRunner:
                 st_ins = await bot.get_state()
                 inv_ins = st_ins.get("inventory") or {}
                 if int(inv_ins.get("iron-gear-wheel", 0)) < 12 and int(inv_ins.get("iron-plate", 0)) >= 8:
-                    with contextlib.suppress(Exception):
+                    with _suppress_non_pause(Exception):
                         await bot.craft_item(
                             "iron-gear-wheel",
                             count=min(10, int(inv_ins.get("iron-plate", 0)) // 4),
@@ -7233,7 +7309,7 @@ class GeminiSwarmRunner:
             await self._distribute_packs_to_labs(client, agent_id, "automation-science-pack")
             await self._distribute_packs_to_labs(client, agent_id, "logistic-science-pack")
             if cur_res != "landfill":
-                with contextlib.suppress(FactorioApiError):
+                with _suppress_non_pause(FactorioApiError):
                     await bot.set_research("landfill", thought="Researching landfill")
 
             await bot.wait_ticks(ticks=75, timeout_s=10.0, thought="Automating Green Science")
@@ -7378,7 +7454,7 @@ class GeminiSwarmRunner:
         """Start `automation` research and wait until completed_technologies includes `automation`."""
         bot = client.agent(agent_id)
         await _wait_if_paused(client, agent_id, self._stop_event)
-        with contextlib.suppress(FactorioApiError):
+        with _suppress_non_pause(FactorioApiError):
             await bot.set_research("automation", thought="Researching Automation")
         await bot.say("Researching Automation technology!", thought="Researching automation")
 
@@ -7440,7 +7516,7 @@ class GeminiSwarmRunner:
         )["data"]
         new_unit = int(rebuilt["unit_number"])
         site["furnace_unit"] = new_unit
-        with contextlib.suppress(FactorioApiError):
+        with _suppress_non_pause(FactorioApiError):
             await bot.insert_items(
                 "coal",
                 count=2,
@@ -7451,7 +7527,7 @@ class GeminiSwarmRunner:
         await bot.say("Iron furnace rebuilt and online!")
         await self._reconcile_and_escalate(client, fresh=True, force_publish=True)
         async with self._reconcile_lock:
-            m1 = self.reconciler.get_node("M1_iron_smelt")
+            m1 = self.reconciler.get_node("M1_iron_smelt") or self.reconciler.get_node("M1a_iron_bootstrap")
             if m1 is not None and m1.status == "DONE":
                 self.state.fault_recovered = True
 
@@ -7521,27 +7597,36 @@ class GeminiSwarmRunner:
                             can_scale_ir = ir_f < 8
                             if not can_scale_ir and ir_d < wave_target_d:
                                 avail_fe = 0
-                                with contextlib.suppress(FactorioApiError):
-                                    st_fe = await client.agent(agent_id).get_state()
-                                    avail_fe += int((st_fe.get("inventory") or {}).get("iron-plate", 0))
-                                    f_all = [int(ir_site["furnace_unit"])] + [int(ef["unit_number"]) for ef in ir_site.get("extra_furnaces") or []]
-                                    for fu in f_all:
-                                        fi = (await client.inspect_entity(agent_id, unit_number=fu))["data"]
-                                        avail_fe += int(((fi.get("inventories") or {}).get("output") or {}).get("iron-plate", 0))
+                                try:
+                                    with _suppress_non_pause(FactorioApiError):
+                                        st_fe = await client.agent(agent_id).get_state()
+                                        avail_fe += int((st_fe.get("inventory") or {}).get("iron-plate", 0))
+                                        f_all = [int(ir_site["furnace_unit"])] + [int(ef["unit_number"]) for ef in ir_site.get("extra_furnaces") or []]
+                                        for fu in f_all:
+                                            fi = (await client.inspect_entity(agent_id, unit_number=fu))["data"]
+                                            avail_fe += int(((fi.get("inventories") or {}).get("output") or {}).get("iron-plate", 0))
+                                except FactorioApiError:
+                                    await asyncio.sleep(0.75)
+                                    continue
                                 min_wave = min((wave_target_d - ir_d) * 9, 27)
                                 can_scale_ir = avail_fe >= min_wave
                             if can_scale_ir:
                                 self.state.iron_scale_attempts += 1
-                                with contextlib.suppress(Exception):
-                                    scaled_ok = await self._scale_smelting_row(
-                                        client,
-                                        agent_id,
-                                        ore_name="iron-ore",
-                                        target_furnaces=8,
-                                        target_drills=wave_target_d,
-                                    )
-                                    if scaled_ok:
-                                        self.state.iron_scaled = True
+                                try:
+                                    with _suppress_non_pause(Exception):
+                                        scaled_ok = await self._scale_smelting_row(
+                                            client,
+                                            agent_id,
+                                            ore_name="iron-ore",
+                                            target_furnaces=8,
+                                            target_drills=wave_target_d,
+                                        )
+                                        if scaled_ok:
+                                            self.state.iron_scaled = True
+                                except FactorioApiError:
+                                    self.state.iron_scale_attempts = max(0, self.state.iron_scale_attempts - 1)
+                                    await asyncio.sleep(0.75)
+                                    continue
                                 if self.state.iron_scale_attempts >= 2:
                                     self.state.iron_scaled = True
                         try:
@@ -7572,20 +7657,28 @@ class GeminiSwarmRunner:
                             cu_d = 1 + len(cu_site.get("extra_drills") or [])
                             can_scale_cu = cu_f < 4
                             if not can_scale_cu and cu_d < 4 and self.state.depot:
-                                with contextlib.suppress(FactorioApiError):
-                                    d_inv = ((await client.inspect_entity(agent_id, unit_number=int(self.state.depot["unit_number"])))["data"].get("inventories") or {}).get("chest") or {}
-                                    d_fe = int(d_inv.get("iron-plate", 0))
-                                    lab1_clear = len(self.state.labs) >= 1 or bool(getattr(self, "_pending_lab_slots", set())) or d_fe >= 45
-                                    can_scale_cu = lab1_clear and d_fe >= 9
+                                try:
+                                    with _suppress_non_pause(FactorioApiError):
+                                        d_inv = ((await client.inspect_entity(agent_id, unit_number=int(self.state.depot["unit_number"])))["data"].get("inventories") or {}).get("chest") or {}
+                                        d_fe = int(d_inv.get("iron-plate", 0))
+                                        lab1_clear = len(self.state.labs) >= 1 or bool(getattr(self, "_pending_lab_slots", set())) or d_fe >= 45
+                                        can_scale_cu = lab1_clear and d_fe >= 9
+                                except FactorioApiError:
+                                    await asyncio.sleep(0.75)
+                                    continue
                             if can_scale_cu:
-                                with contextlib.suppress(Exception):
-                                    self.state.copper_scaled = await self._scale_smelting_row(
-                                        client,
-                                        agent_id,
-                                        ore_name="copper-ore",
-                                        target_furnaces=4,
-                                        target_drills=4,
-                                    )
+                                try:
+                                    with _suppress_non_pause(Exception):
+                                        self.state.copper_scaled = await self._scale_smelting_row(
+                                            client,
+                                            agent_id,
+                                            ore_name="copper-ore",
+                                            target_furnaces=4,
+                                            target_drills=4,
+                                        )
+                                except FactorioApiError:
+                                    await asyncio.sleep(0.75)
+                                    continue
                         # Once copper production >= 280 AND Shared Depot holds a >= 40 copper reserve,
                         # work-steal to assist iron smelting & Depot haul; resume copper whenever Depot dips < 40!
                         tel_c = await client.get_telemetry(fresh=False)
@@ -7756,7 +7849,11 @@ class GeminiSwarmRunner:
                         plate_name="copper-plate",
                         target_plates=target,
                     )
-                elif nid == "M2a_rebuild_iron" or nid.startswith("M1_iron_smelt_recover"):
+                elif (
+                    nid == "M2a_rebuild_iron"
+                    or nid.startswith("M1_iron_smelt_recover")
+                    or nid.startswith("M1a_iron_bootstrap_recover")
+                ):
                     await self._rebuild_iron_furnace(client, agent_id)
                 elif nid in ("M3_steam_power", "M3_steam_power_grid"):
                     await self._run_steam_power_milestone(client, agent_id)
@@ -8003,6 +8100,7 @@ class GeminiSwarmRunner:
                     with contextlib.suppress(FactorioApiError, Exception):
                         await client.release_reservation(rid)
                 self.state.district_reservations.clear()
+                self.state.reserved_districts.clear()
                 for rid in list(self.state.reservations.values()):
                     with contextlib.suppress(FactorioApiError, Exception):
                         await client.release_reservation(rid)
