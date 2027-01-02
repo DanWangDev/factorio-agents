@@ -1127,6 +1127,9 @@ class GeminiCoordinatorPolicy:
         self._client: Any = None
         self.consecutive_rate_limits: int = 0
         self.circuit_open: bool = False
+        self.last_call_failed: bool = False
+        self.last_error_code: str | None = None
+        self.last_error_message: str | None = None
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -1170,6 +1173,10 @@ class GeminiCoordinatorPolicy:
     ) -> DagPatch | None:
         cap = self.budget_cap_usd if budget_cap_usd is None else budget_cap_usd
         rpm_limit = self.max_rpm if max_rpm is None else max_rpm
+        self.last_call_failed = False
+        if not self.circuit_open:
+            self.last_error_code = None
+            self.last_error_message = None
         guard_reason: str | None = None
         if llm_frozen:
             guard_reason = "llm_frozen"
@@ -1264,6 +1271,10 @@ class GeminiCoordinatorPolicy:
         except Exception as exc:
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             is_429 = _is_rate_limit_error(exc)
+            error_code = "RATE_LIMITED" if is_429 else type(exc).__name__
+            self.last_call_failed = True
+            self.last_error_code = error_code
+            self.last_error_message = str(exc)[:240]
             if is_429:
                 self.consecutive_rate_limits += 1
                 if self.consecutive_rate_limits >= RATE_LIMIT_BREAKER_THRESHOLD:
@@ -1279,7 +1290,7 @@ class GeminiCoordinatorPolicy:
                     "status": "rate_limited" if is_429 else "error",
                     "digest_summary": packet.reason[:200],
                     "decision": "heuristic_fallback",
-                    "error_code": "RATE_LIMITED" if is_429 else type(exc).__name__,
+                    "error_code": error_code,
                 },
             )
             return build_heuristic_recovery_patch(packet, reconciler)
@@ -1590,6 +1601,9 @@ class GeminiWorkerAgent:
         self.consecutive_errors: int = 0
         self.consecutive_rate_limits: int = 0
         self.circuit_open: bool = False
+        self.last_call_failed: bool = False
+        self.last_error_code: str | None = None
+        self.last_error_message: str | None = None
         self.escalations: list[str] = []
 
     def _append_turn(self, entry: dict[str, Any]) -> None:
@@ -1711,6 +1725,10 @@ class GeminiWorkerAgent:
         """Run one bounded short-context worker turn with local error handling, budget/RPM guard & circuit breaker."""
         cap = self.budget_cap_usd if budget_cap_usd is None else budget_cap_usd
         rpm_limit = self.max_rpm if max_rpm is None else max_rpm
+        self.last_call_failed = False
+        if not self.circuit_open:
+            self.last_error_code = None
+            self.last_error_message = None
         guard_reason: str | None = None
         if llm_frozen:
             guard_reason = "llm_frozen"
@@ -3451,6 +3469,42 @@ class GeminiSwarmRunner:
                                     )
                             self._escalation_retry_after[esc_key] = now + self._escalation_backoff_s
                             patch = build_heuristic_recovery_patch(packet, self.reconciler)
+                        else:
+                            coord_failed = bool(getattr(self._coord_llm, "last_call_failed", False))
+                            coord_circuit_open = bool(getattr(self._coord_llm, "circuit_open", False))
+                            if coord_failed or coord_circuit_open:
+                                err_code = str(
+                                    getattr(self._coord_llm, "last_error_code", None)
+                                    or ("RATE_LIMITED" if coord_circuit_open else "LLM_ERROR")
+                                )
+                                err_msg = str(
+                                    getattr(self._coord_llm, "last_error_message", None)
+                                    or "Coordinator LLM fell back to heuristic policy"
+                                )
+                                logger.warning(
+                                    "Coordinator LLM fallback triggered (%s: %s); syncing effective_policy_mode='heuristic'",
+                                    err_code,
+                                    err_msg,
+                                )
+                                self._effective_policy_mode = "heuristic"
+                                self._llm_fallback_triggered = True
+                                self.state.llm_frozen = True
+                                force_publish = True
+                                self._record_runtime_alert(
+                                    {
+                                        "incident_type": "LLM_CLIENT_ERROR",
+                                        "severity": "warning",
+                                        "agent_id": "coord-1",
+                                        "entity_name": err_code,
+                                        "message": err_msg[:160],
+                                    }
+                                )
+                                if hasattr(client, "update_swarm_control"):
+                                    with contextlib.suppress(Exception):
+                                        await client.update_swarm_control(
+                                            effective_policy_mode="heuristic",
+                                            llm_frozen=True,
+                                        )
                     else:
                         patch = build_heuristic_recovery_patch(packet, self.reconciler)
 
@@ -3600,8 +3654,6 @@ class GeminiSwarmRunner:
                 )
                 rid = str(rres["reservation"]["reservation_id"])
                 self.state.district_reservations.append(rid)
-        if self.state.district_reservations:
-            self.state.last_district_renew_mono = time.monotonic()
             with contextlib.suppress(FactorioApiError):
                 await scout.add_chart_tag(
                     dplan.center.x,
@@ -3610,6 +3662,8 @@ class GeminiSwarmRunner:
                     icon=icon,
                     thought=_clip_thought(f"Tagged {label}"),
                 )
+        if self.state.district_reservations:
+            self.state.last_district_renew_mono = time.monotonic()
 
         # Anchor DAG node zone_centers to planned district centers
         async with self._reconcile_lock:
@@ -7331,10 +7385,17 @@ class GeminiSwarmRunner:
 
             if assigned_node is None:
                 if self.preset == "green_science" and self.state.depot is not None:
+                    await _wait_if_paused(client, agent_id, self._stop_event)
+                    if self._stop_event.is_set():
+                        break
                     # Continuous specialist background loops in pipelined green_science mode!
                     if agent_id == "scout-1":
-                        with contextlib.suppress(FactorioApiError, RuntimeError):
+                        try:
                             await self._run_scout_coal_logistics(client)
+                        except FactorioApiError as exc:
+                            await asyncio.sleep(0.75 if exc.code == "AGENT_PAUSED" else 0.5)
+                        except RuntimeError:
+                            await asyncio.sleep(0.5)
                         continue
                     if agent_id == self.state.iron_agent_id and self.state.sites.get(agent_id):
                         # Feed Shared Depot FIRST until power-1 has withdrawn its iron (eliminates M3 starvation!),
@@ -7382,6 +7443,10 @@ class GeminiSwarmRunner:
                         except FactorioApiError as exc:
                             if exc.code in ("PATH_NOT_FOUND", "PATH_BLOCKED"):
                                 await asyncio.sleep(self._next_path_backoff_s(agent_id))
+                            elif exc.code == "AGENT_PAUSED":
+                                await asyncio.sleep(0.75)
+                            else:
+                                await asyncio.sleep(0.5)
                         except RuntimeError:
                             await asyncio.sleep(0.5)
                         continue
@@ -7436,6 +7501,10 @@ class GeminiSwarmRunner:
                             except FactorioApiError as exc:
                                 if exc.code in ("PATH_NOT_FOUND", "PATH_BLOCKED"):
                                     await asyncio.sleep(self._next_path_backoff_s(agent_id))
+                                elif exc.code == "AGENT_PAUSED":
+                                    await asyncio.sleep(0.75)
+                                else:
+                                    await asyncio.sleep(0.5)
                             except RuntimeError:
                                 await asyncio.sleep(0.5)
                         else:
@@ -7451,19 +7520,31 @@ class GeminiSwarmRunner:
                             except FactorioApiError as exc:
                                 if exc.code in ("PATH_NOT_FOUND", "PATH_BLOCKED"):
                                     await asyncio.sleep(self._next_path_backoff_s(agent_id))
+                                elif exc.code == "AGENT_PAUSED":
+                                    await asyncio.sleep(0.75)
+                                else:
+                                    await asyncio.sleep(0.5)
                             except RuntimeError:
                                 await asyncio.sleep(0.5)
                         continue
                     if agent_id == "power-1" and self.state.power_site:
-                        with contextlib.suppress(FactorioApiError, RuntimeError):
+                        try:
                             await self._power_upkeep_cycle(client, agent_id)
+                        except FactorioApiError as exc:
+                            await asyncio.sleep(0.75 if exc.code == "AGENT_PAUSED" else 0.5)
+                        except RuntimeError:
+                            await asyncio.sleep(0.5)
                         continue
                     async with self._reconcile_lock:
                         m4_node = self.reconciler.get_node("M4_labs_and_automation")
                         m4_done = m4_node is not None and m4_node.status == "DONE"
                     if agent_id in ("science-1", "builder-1") and self.state.labs and m4_done:
-                        with contextlib.suppress(FactorioApiError, RuntimeError):
+                        try:
                             await self._science_support_cycle(client, agent_id)
+                        except FactorioApiError as exc:
+                            await asyncio.sleep(0.75 if exc.code == "AGENT_PAUSED" else 0.5)
+                        except RuntimeError:
+                            await asyncio.sleep(0.5)
                         continue
 
                 if (
@@ -7507,7 +7588,7 @@ class GeminiSwarmRunner:
                                 client,
                                 agent_id,
                                 nid,
-                                "ClientError",
+                                str(res_llm.get("code") or "ClientError"),
                                 str(res_llm.get("message") or res_llm.get("code")),
                             )
                     target = int(assigned_node.done_rule.min_value or 10)
@@ -7533,7 +7614,7 @@ class GeminiSwarmRunner:
                                 client,
                                 agent_id,
                                 nid,
-                                "ClientError",
+                                str(res_llm.get("code") or "ClientError"),
                                 str(res_llm.get("message") or res_llm.get("code")),
                             )
                     target = int(assigned_node.done_rule.min_value or 10)
@@ -7573,7 +7654,7 @@ class GeminiSwarmRunner:
                             client,
                             agent_id,
                             nid,
-                            "ClientError",
+                            str(res_llm.get("code") or "ClientError"),
                             str(res_llm.get("message") or res_llm.get("code")),
                         )
                     if llm_worker.escalations:

@@ -11,12 +11,14 @@ from typing import Any, get_args
 import pytest
 
 from factorio_bridge import MilestoneDagReconciler
+from factorio_bridge.broker import FactorioBroker, RunLogger
 from factorio_bridge.models import (
     ResetAndRunMacroRequest,
     SwarmControlUpdateRequest,
     SwarmLaunchRequest,
     SwarmPreset,
 )
+from factorio_bridge.rcon_client import PriorityRconClient, RconConfig
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -413,3 +415,94 @@ async def test_refresh_electric_connectivity_reports_none_for_disconnected_secon
     net_map[102] = 7
     await runner._refresh_electric_connectivity(client)
     assert runner.state.electric_connectivity["steam_engine"] == 7
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_coordinator_llm_fallback_syncs_effective_policy_mode_and_llm_frozen() -> None:
+    mod = _load_gemini_swarm_module()
+    runner = mod.GeminiSwarmRunner(preset="green_science", mode="heuristic")
+    runner.mode = "gemini"
+    runner._effective_policy_mode = "gemini"
+    runner.state.llm_frozen = False
+
+    async def _failing_generate(_sys: str, _usr: str) -> str:
+        raise RuntimeError("403 PERMISSION_DENIED: invalid API key")
+
+    coord = mod.GeminiCoordinatorPolicy(generate_fn=_failing_generate)
+    runner._coord_llm = coord
+
+    published: list[Any] = []
+    control_updates: list[dict[str, Any]] = []
+
+    class _StubCoordClient:
+        async def get_telemetry(self, *, fresh: bool = True) -> dict[str, Any]:
+            return {
+                "tick": 500,
+                "agents": [{"id": "iron-1", "role": "smelter"}],
+                "reservations": [],
+                "power": {"production_watts": 0.0},
+                "production": {"items_produced_total": {}},
+            }
+
+        async def publish_dag_snapshot(self, snap: Any) -> dict[str, Any]:
+            published.append(snap)
+            return snap.model_dump() if hasattr(snap, "model_dump") else dict(snap)
+
+        async def update_swarm_control(self, **kw: Any) -> dict[str, Any]:
+            control_updates.append(dict(kw))
+            return kw
+
+        async def say(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def message_agent(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+    client = _StubCoordClient()
+    runner.state.worker_escalations.append("iron-1/M1a_iron_bootstrap: PATH_BLOCKED")
+    await runner._reconcile_and_escalate(client, fresh=True)
+
+    assert coord.last_call_failed is True
+    assert coord.last_error_code == "RuntimeError"
+    assert coord.last_error_message is not None and "403" in coord.last_error_message
+    assert runner._effective_policy_mode == "heuristic"
+    assert runner.state.llm_frozen is True
+    assert runner._is_llm_effectively_frozen() is True
+    assert control_updates and control_updates[-1]["effective_policy_mode"] == "heuristic"
+    assert control_updates[-1]["llm_frozen"] is True
+    assert published and published[-1].mode == "heuristic"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_broker_update_swarm_control_runner_state_authority(tmp_path: pathlib.Path) -> None:
+    rcon = PriorityRconClient(RconConfig("127.0.0.1", 1, "secret", timeout_s=0.5))
+    broker = FactorioBroker(rcon, RunLogger(tmp_path / "runs"))
+
+    # 1. No broker-managed subprocess active -> runner_state updates _swarm_state
+    ctrl = await broker.update_swarm_control(SwarmControlUpdateRequest(runner_state="running"))
+    assert broker._swarm_state == "running"
+    assert ctrl.runner_state == "running"
+    assert broker.get_swarm_control().runner_state == "running"
+
+    # 2. Exited subprocess (returncode != None) -> runner_state still updates _swarm_state
+    class _StubProc:
+        def __init__(self, returncode: int | None) -> None:
+            self.returncode = returncode
+
+    broker._swarm_proc = _StubProc(returncode=0)  # type: ignore[assignment]
+    ctrl = await broker.update_swarm_control(SwarmControlUpdateRequest(runner_state="completed"))
+    assert broker._swarm_state == "completed"
+    assert ctrl.runner_state == "completed"
+
+    # 3. Active broker-managed subprocess (returncode is None) -> authoritative _swarm_state is preserved
+    broker._swarm_state = "running"
+    broker._swarm_proc = _StubProc(returncode=None)  # type: ignore[assignment]
+    ctrl = await broker.update_swarm_control(
+        SwarmControlUpdateRequest(runner_state="idle", effective_policy_mode="heuristic"),
+    )
+    assert broker._swarm_state == "running"
+    assert ctrl.runner_state == "running"
+    assert broker.get_swarm_control().runner_state == "running"
+    assert ctrl.effective_policy_mode == "heuristic"

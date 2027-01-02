@@ -104,7 +104,10 @@ def _count_comms_events(base_url: str, run_id: str) -> int:
                 comms += 1
         if not page.get("has_more") or not events:
             break
-        after_seq = int(page.get("next_seq", after_seq + len(events)))
+        next_seq = int(page.get("next_seq", after_seq + len(events)))
+        if next_seq <= after_seq:
+            break
+        after_seq = next_seq
     return comms
 
 
@@ -162,7 +165,8 @@ def run_verification(
 
         swarm_report = json.loads(proc.stdout)
         run_id = str(swarm_report.get("run_id") or "")
-        comms_events = _count_comms_events(server.base_url, run_id) if run_id else int(swarm_report.get("comms_sent", 0))
+        assert run_id, f"Missing run_id in swarm report: {swarm_report}"
+        comms_events = _count_comms_events(server.base_url, run_id)
 
         # 1. Basic completion, hierarchy, UPS, and reservation hygiene
         assert swarm_report.get("ok") is True, f"Swarm report not ok: {swarm_report}"
