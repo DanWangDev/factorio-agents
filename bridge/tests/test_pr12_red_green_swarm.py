@@ -10,8 +10,8 @@ from typing import Any, get_args
 
 import pytest
 
-from factorio_bridge import MilestoneDagReconciler
-from factorio_bridge.broker import FactorioBroker, RunLogger
+from factorio_bridge import FactorioApiError, MilestoneDagReconciler
+from factorio_bridge.broker import SWARM_DEFAULT_AGENT_IDS, FactorioBroker, RunLogger
 from factorio_bridge.models import (
     ResetAndRunMacroRequest,
     SwarmControlUpdateRequest,
@@ -506,3 +506,253 @@ async def test_broker_update_swarm_control_runner_state_authority(tmp_path: path
     assert ctrl.runner_state == "running"
     assert broker.get_swarm_control().runner_state == "running"
     assert ctrl.effective_policy_mode == "heuristic"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_refresh_electric_connectivity_preserves_state_on_agent_paused() -> None:
+    mod = _load_gemini_swarm_module()
+    runner = mod.GeminiSwarmRunner(preset="green_science", mode="heuristic")
+    runner.state.spawned_specialists.add("power-1")
+    runner.state.power_site = {
+        "steam_engine_units": [101, 102],
+        "pole_unit": 201,
+        "science_pole_unit": 202,
+    }
+    runner.state.labs = [{"unit_number": 301, "pos": (4.5, 16.5)}]
+    runner.state.assemblers = [{"unit_number": 401, "pos": (4.5, 21.5)}]
+
+    # Seed existing known-good electric connectivity
+    runner.state.electric_connectivity = {
+        "steam_engine": 7,
+        "power_pole": 7,
+        "science_pole": 7,
+        "lab_anchor": 7,
+        "assembler_anchor": 7,
+    }
+
+    # 1. All agents paused -> MUST preserve existing electric_connectivity (never clobber with None)
+    class _AllPausedInspectClient:
+        async def inspect_entity(self, agent_id: str, *, unit_number: int) -> dict[str, Any]:
+            raise FactorioApiError(status_code=409, code="AGENT_PAUSED", message=f"{agent_id} is paused (unit {unit_number})")
+
+    await runner._refresh_electric_connectivity(_AllPausedInspectClient())
+    assert runner.state.electric_connectivity == {
+        "steam_engine": 7,
+        "power_pole": 7,
+        "science_pole": 7,
+        "lab_anchor": 7,
+        "assembler_anchor": 7,
+    }
+
+    # 2. Primary inspector (power-1) paused, fallback unpaused agent (coord-1) succeeds -> updates cleanly
+    seen_agents: list[str] = []
+
+    class _FallbackInspectClient:
+        async def inspect_entity(self, agent_id: str, *, unit_number: int) -> dict[str, Any]:
+            seen_agents.append(agent_id)
+            if agent_id == "power-1":
+                raise FactorioApiError(status_code=409, code="AGENT_PAUSED", message="power-1 paused")
+            return {"data": {"unit_number": unit_number, "electric_network_id": 11}}
+
+    await runner._refresh_electric_connectivity(_FallbackInspectClient())
+    assert "power-1" in seen_agents
+    assert "coord-1" in seen_agents
+    assert runner.state.electric_connectivity == {
+        "steam_engine": 11,
+        "power_pole": 11,
+        "science_pole": 11,
+        "lab_anchor": 11,
+        "assembler_anchor": 11,
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_ensure_assemblers_built_and_run_recon_do_not_swallow_agent_paused() -> None:
+    mod = _load_gemini_swarm_module()
+    runner = mod.GeminiSwarmRunner(preset="green_science", mode="heuristic")
+
+    # 1. _ensure_assemblers_built MUST re-raise AGENT_PAUSED on set_recipe instead of swallowing it
+    runner.state.assemblers = [{"unit_number": 501, "pos": (4.5, 21.5), "slot": 0}]
+
+    class _PausedRecipeBot:
+        async def get_state(self) -> dict[str, Any]:
+            return {"paused": False, "position": {"x": 4.5, "y": 21.5}, "inventory": {}}
+
+        async def move_to(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def set_recipe(self, **_kw: Any) -> dict[str, Any]:
+            raise FactorioApiError(status_code=409, code="AGENT_PAUSED", message="builder-1 paused")
+
+    class _PausedRecipeClient:
+        def __init__(self) -> None:
+            self._bot = _PausedRecipeBot()
+
+        def agent(self, _aid: str) -> _PausedRecipeBot:
+            return self._bot
+
+        async def get_state(self, _aid: str) -> dict[str, Any]:
+            return await self._bot.get_state()
+
+        async def move_to(self, _aid: str, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+    with pytest.raises(FactorioApiError) as exc_info:
+        await runner._ensure_assemblers_built(_PausedRecipeClient(), "builder-1", ["copper-cable"])
+    assert exc_info.value.code == "AGENT_PAUSED"
+    assert runner.state.assemblers[0].get("recipe") is None
+
+    # 2. _run_recon MUST re-raise AGENT_PAUSED during Depot placement instead of marking M0_recon done with depot=None
+    runner2 = mod.GeminiSwarmRunner(preset="green_science", mode="heuristic")
+
+    class _PausedScoutBot:
+        async def say(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def get_state(self) -> dict[str, Any]:
+            return {"paused": False, "position": {"x": 0.0, "y": 0.0}, "inventory": {"wood": 10}}
+
+        async def scan_resources(self, *, resource: str | None = None, **_kw: Any) -> dict[str, Any]:
+            offsets = {"coal": (10.0, 0.0), "iron-ore": (-10.0, 0.0), "copper-ore": (0.0, 10.0), "stone": (0.0, -10.0)}
+            cx, cy = offsets.get(resource or "coal", (10.0, 0.0))
+            return {
+                "data": {
+                    "patches": [
+                        {
+                            "resource": resource or "coal",
+                            "center": {"x": cx, "y": cy},
+                            "nearest_tile": {"x": cx, "y": cy},
+                            "bounds": {"min_x": cx - 2.0, "max_x": cx + 2.0, "min_y": cy - 2.0, "max_y": cy + 2.0},
+                            "tile_count": 25,
+                            "distance": 10.0,
+                            "total_amount": 50000,
+                        }
+                    ]
+                }
+            }
+
+        async def scan_buildable_area(self, **_kw: Any) -> dict[str, Any]:
+            return {"data": {"parcels": []}}
+
+        async def add_chart_tag(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def get_recipes(self, **_kw: Any) -> dict[str, Any]:
+            return {"data": {"recipes": []}}
+
+        async def craft_item(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            raise FactorioApiError(status_code=409, code="AGENT_PAUSED", message="scout-1 paused during depot craft")
+
+    class _PausedScoutClient:
+        def __init__(self) -> None:
+            self._bot = _PausedScoutBot()
+
+        def agent(self, _aid: str) -> _PausedScoutBot:
+            return self._bot
+
+        async def get_state(self, _aid: str) -> dict[str, Any]:
+            return await self._bot.get_state()
+
+        async def scan_resources(self, _aid: str, *, resource: str | None = None, **_kw: Any) -> dict[str, Any]:
+            return await self._bot.scan_resources(resource=resource, **_kw)
+
+        async def scan_water_edges(self, _aid: str, **_kw: Any) -> dict[str, Any]:
+            return {
+                "data": {
+                    "placements": [
+                        {
+                            "position": {"x": 0.0, "y": -20.0},
+                            "direction": "south",
+                            "land_position": {"x": 0.0, "y": -19.0},
+                            "output_position": {"x": 0.0, "y": -19.0},
+                            "distance": 20.0,
+                        }
+                    ]
+                }
+            }
+
+        async def create_reservation(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"reservation": {"reservation_id": "res-1"}}
+
+    with pytest.raises(FactorioApiError) as recon_exc:
+        await runner2._run_recon(_PausedScoutClient())
+    assert recon_exc.value.code == "AGENT_PAUSED"
+    assert runner2.state.depot is None
+    m0 = runner2.reconciler.get_node("M0_recon")
+    assert m0 is not None and m0.status != "DONE"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_worker_llm_error_attributes_lab_reuse_and_broker_agent_id_parity() -> None:
+    mod = _load_gemini_swarm_module()
+
+    # 1. SWARM_DEFAULT_AGENT_IDS in broker has full parity with ALL_SWARM_AGENT_IDS (including builder-1)
+    assert "builder-1" in SWARM_DEFAULT_AGENT_IDS
+    assert SWARM_DEFAULT_AGENT_IDS == frozenset(mod.ALL_SWARM_AGENT_IDS)
+
+    # 2. GeminiWorkerAgent.execute_turn populates last_call_failed, last_error_code, last_error_message
+    class _WorkerStubClient:
+        async def get_state(self, _aid: str) -> dict[str, Any]:
+            return {"position": {"x": 0.0, "y": 0.0}, "inventory": {}, "paused": False}
+
+        async def emit_llm_telemetry(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+    async def _boom(_sys: str, _win: list[dict[str, Any]]) -> dict[str, Any]:
+        raise RuntimeError("403 PERMISSION_DENIED: synthetic worker failure")
+
+    worker = mod.GeminiWorkerAgent(
+        "iron-1",
+        "smelter",
+        _WorkerStubClient(),
+        error_backoff_s=0.0,
+        step_fn=_boom,
+    )
+    node = mod.build_initial_swarm_nodes("Red + Green Science", preset="green_science")[1]
+    res = await worker.execute_turn(node)
+    assert res["ok"] is False
+    assert worker.last_call_failed is True
+    assert worker.last_error_code == "RuntimeError"
+    assert worker.last_error_message is not None and "403 PERMISSION_DENIED" in worker.last_error_message
+
+    # 3. _claim_and_place_lab skips withdrawal & crafting when agent already holds a lab
+    runner = mod.GeminiSwarmRunner(preset="green_science", mode="heuristic")
+    withdrew = False
+    crafted = False
+
+    async def _fail_withdraw(*_a: Any, **_kw: Any) -> None:
+        nonlocal withdrew
+        withdrew = True
+        raise AssertionError("Should not withdraw plates when lab is already in inventory")
+
+    async def _stub_place(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"unit_number": 901, "pos": (4.5, 16.5)}
+
+    async def _noop_async(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {}
+
+    runner._withdraw_plates_for_specialist = _fail_withdraw  # type: ignore[method-assign]
+    runner._place_science_building = _stub_place  # type: ignore[method-assign]
+    runner._refresh_electric_connectivity = _noop_async  # type: ignore[method-assign]
+    runner._reconcile_and_escalate = _noop_async  # type: ignore[method-assign]
+
+    class _LabHolderBot:
+        async def get_state(self) -> dict[str, Any]:
+            return {"inventory": {"lab": 1}}
+
+        async def craft_item(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            nonlocal crafted
+            crafted = True
+            raise AssertionError("Should not craft lab when already in inventory")
+
+    class _LabHolderClient:
+        def agent(self, _aid: str) -> _LabHolderBot:
+            return _LabHolderBot()
+
+    placed = await runner._claim_and_place_lab(_LabHolderClient(), "science-1")
+    assert placed is not None and placed["unit_number"] == 901
+    assert withdrew is False
+    assert crafted is False

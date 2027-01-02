@@ -1829,6 +1829,10 @@ class GeminiWorkerAgent:
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             self.consecutive_errors += 1
             is_429 = _is_rate_limit_error(exc)
+            code = "RATE_LIMITED" if is_429 else type(exc).__name__
+            self.last_call_failed = True
+            self.last_error_code = code
+            self.last_error_message = str(exc)[:300]
             if is_429:
                 self.consecutive_rate_limits += 1
                 if self.consecutive_rate_limits >= RATE_LIMIT_BREAKER_THRESHOLD:
@@ -1842,7 +1846,7 @@ class GeminiWorkerAgent:
                     "purpose": f"worker:{milestone.id}",
                     "latency_ms": latency_ms,
                     "status": "rate_limited" if is_429 else "error",
-                    "error_code": "RATE_LIMITED" if is_429 else type(exc).__name__,
+                    "error_code": code,
                 },
             )
             backoff_s = self._next_backoff_s()
@@ -3324,18 +3328,50 @@ class GeminiSwarmRunner:
         """Inspect steam-engines, power poles, labs, and assemblers for ground-truth electric_network_id map."""
         if not self.state.power_site and not self.state.lab_site and not self.state.labs and not self.state.assemblers:
             return
-        inspector = "power-1" if "power-1" in self.state.spawned_specialists else "scout-1"
+        candidates: list[str] = []
+        for aid in (
+            *(["power-1"] if "power-1" in self.state.spawned_specialists else []),
+            "coord-1",
+            "scout-1",
+            "iron-1",
+            "copper-1",
+            *sorted(self.state.spawned_specialists),
+        ):
+            if aid not in candidates:
+                candidates.append(aid)
+
+        inspector_idx = 0
+
+        async def _inspect_net_id(unit_number: int) -> tuple[bool, int | None]:
+            """Return (paused_all, electric_network_id).
+
+            Cycles to another unpaused agent on AGENT_PAUSED / AGENT_NOT_FOUND; if all
+            candidate agents are paused, returns (True, None) so existing connectivity
+            state is preserved rather than overwritten with None.
+            """
+            nonlocal inspector_idx
+            while inspector_idx < len(candidates):
+                aid = candidates[inspector_idx]
+                try:
+                    info = (await client.inspect_entity(aid, unit_number=unit_number))["data"]
+                    return (False, info.get("electric_network_id"))
+                except FactorioApiError as exc:
+                    if exc.code in ("AGENT_PAUSED", "AGENT_NOT_FOUND"):
+                        inspector_idx += 1
+                        continue
+                    return (False, None)
+            return (True, None)
+
         if self.state.power_site:
             se_units = list(self.state.power_site.get("steam_engine_units") or [])
             if not se_units and self.state.power_site.get("steam_engine_unit"):
                 se_units = [self.state.power_site["steam_engine_unit"]]
             se_nets: list[int | None] = []
             for unit in se_units:
-                try:
-                    info = (await client.inspect_entity(inspector, unit_number=int(unit)))["data"]
-                    se_nets.append(info.get("electric_network_id"))
-                except FactorioApiError:
-                    se_nets.append(None)
+                paused, net_id = await _inspect_net_id(int(unit))
+                if paused:
+                    return
+                se_nets.append(net_id)
             if se_nets and all(n is not None and n == se_nets[0] for n in se_nets):
                 self.state.electric_connectivity["steam_engine"] = se_nets[0]
             else:
@@ -3344,11 +3380,10 @@ class GeminiSwarmRunner:
             for key, field_name in (("power_pole", "pole_unit"), ("science_pole", "science_pole_unit")):
                 unit = self.state.power_site.get(field_name)
                 if unit:
-                    try:
-                        info = (await client.inspect_entity(inspector, unit_number=int(unit)))["data"]
-                        self.state.electric_connectivity[key] = info.get("electric_network_id")
-                    except FactorioApiError:
-                        self.state.electric_connectivity[key] = None
+                    paused, net_id = await _inspect_net_id(int(unit))
+                    if paused:
+                        return
+                    self.state.electric_connectivity[key] = net_id
 
         lab_units = [int(x["unit_number"]) for x in self.state.labs if x.get("unit_number")]
         if not lab_units and self.state.lab_site and self.state.lab_site.get("lab_unit"):
@@ -3356,11 +3391,10 @@ class GeminiSwarmRunner:
         if lab_units:
             lab_nets: list[int | None] = []
             for unit in lab_units:
-                try:
-                    info = (await client.inspect_entity(inspector, unit_number=unit))["data"]
-                    lab_nets.append(info.get("electric_network_id"))
-                except FactorioApiError:
-                    lab_nets.append(None)
+                paused, net_id = await _inspect_net_id(unit)
+                if paused:
+                    return
+                lab_nets.append(net_id)
             if lab_nets and all(n is not None and n == lab_nets[0] for n in lab_nets):
                 self.state.electric_connectivity["lab_anchor"] = lab_nets[0]
             else:
@@ -3370,11 +3404,10 @@ class GeminiSwarmRunner:
         if asm_units:
             asm_nets: list[int | None] = []
             for unit in asm_units:
-                try:
-                    info = (await client.inspect_entity(inspector, unit_number=unit))["data"]
-                    asm_nets.append(info.get("electric_network_id"))
-                except FactorioApiError:
-                    asm_nets.append(None)
+                paused, net_id = await _inspect_net_id(unit)
+                if paused:
+                    return
+                asm_nets.append(net_id)
             if asm_nets and all(n is not None and n == asm_nets[0] for n in asm_nets):
                 self.state.electric_connectivity["assembler_anchor"] = asm_nets[0]
             else:
@@ -3641,27 +3674,28 @@ class GeminiSwarmRunner:
             ("power", "District: Steam Strip", "steam-engine"),
             ("science", "District: Science & Assembly", "lab"),
         )
-        for dkey, label, icon in district_specs:
-            dplan = plan.districts[dkey]
-            with contextlib.suppress(FactorioApiError):
-                rres = await client.create_reservation(
-                    "coord-1",
-                    label=label,
-                    area=dplan.area.model_dump(),
-                    task_key=f"district:{dkey}",
-                    strict=False,
-                    ttl_s=600.0,
-                )
-                rid = str(rres["reservation"]["reservation_id"])
-                self.state.district_reservations.append(rid)
-            with contextlib.suppress(FactorioApiError):
-                await scout.add_chart_tag(
-                    dplan.center.x,
-                    dplan.center.y,
-                    text=label,
-                    icon=icon,
-                    thought=_clip_thought(f"Tagged {label}"),
-                )
+        if not self.state.district_reservations:
+            for dkey, label, icon in district_specs:
+                dplan = plan.districts[dkey]
+                with contextlib.suppress(FactorioApiError):
+                    rres = await client.create_reservation(
+                        "coord-1",
+                        label=label,
+                        area=dplan.area.model_dump(),
+                        task_key=f"district:{dkey}",
+                        strict=False,
+                        ttl_s=600.0,
+                    )
+                    rid = str(rres["reservation"]["reservation_id"])
+                    self.state.district_reservations.append(rid)
+                with contextlib.suppress(FactorioApiError):
+                    await scout.add_chart_tag(
+                        dplan.center.x,
+                        dplan.center.y,
+                        text=label,
+                        icon=icon,
+                        thought=_clip_thought(f"Tagged {label}"),
+                    )
         if self.state.district_reservations:
             self.state.last_district_renew_mono = time.monotonic()
 
@@ -3693,59 +3727,63 @@ class GeminiSwarmRunner:
         # Fast Depot bootstrap (~12-18s): gather wood right near origin to place Shared Depot immediately so
         # smelters launch at t=20s instead of waiting 54s; non-green_science presets pre-stock stone/coal concurrently!
         if self.preset != "smelting":
-            with contextlib.suppress(Exception):
-                wood_needed = 10 if self.preset == "green_science" else 4
-                await _ensure_raw_resource(client, "scout-1", "wood", wood_needed, self.state.patches, lock=scout_lock)
+            try:
+                if self.state.depot is None:
+                    wood_needed = 10 if self.preset == "green_science" else 4
+                    await _ensure_raw_resource(client, "scout-1", "wood", wood_needed, self.state.patches, lock=scout_lock)
 
-                await craft_tree(scout, "wooden-chest", 1)
+                    await craft_tree(scout, "wooden-chest", 1)
 
-                # Verify plan.depot.chest_pos with check_placement, clearing obstacles or falling back inside depot.area
-                dx = float(plan.depot.chest_pos.x)
-                dy = float(plan.depot.chest_pos.y)
-                chk = (await scout.check_placement("wooden-chest", dx, dy))["data"]
-                if not chk.get("can_place"):
-                    await _clear_obstacles_at(client, "scout-1", dx, dy, radius=2.5, lock=scout_lock)
+                    # Verify plan.depot.chest_pos with check_placement, clearing obstacles or falling back inside depot.area
+                    dx = float(plan.depot.chest_pos.x)
+                    dy = float(plan.depot.chest_pos.y)
                     chk = (await scout.check_placement("wooden-chest", dx, dy))["data"]
-                if not chk.get("can_place"):
-                    found_depot = False
-                    area = plan.depot.area
-                    cx0 = math.floor(plan.depot.chest_pos.x) + 0.5
-                    cy0 = math.floor(plan.depot.chest_pos.y) + 0.5
-                    for ox in (0.0, 1.0, -1.0, 2.0, -2.0):
-                        for oy in (0.0, 1.0, -1.0, 2.0, -2.0):
-                            cand_x, cand_y = cx0 + ox, cy0 + oy
-                            if not (
-                                area.left_top.x <= cand_x <= area.right_bottom.x
-                                and area.left_top.y <= cand_y <= area.right_bottom.y
-                            ):
-                                continue
-                            c2 = (await scout.check_placement("wooden-chest", cand_x, cand_y))["data"]
-                            if c2.get("can_place"):
-                                dx, dy = cand_x, cand_y
-                                found_depot = True
+                    if not chk.get("can_place"):
+                        await _clear_obstacles_at(client, "scout-1", dx, dy, radius=2.5, lock=scout_lock)
+                        chk = (await scout.check_placement("wooden-chest", dx, dy))["data"]
+                    if not chk.get("can_place"):
+                        found_depot = False
+                        area = plan.depot.area
+                        cx0 = math.floor(plan.depot.chest_pos.x) + 0.5
+                        cy0 = math.floor(plan.depot.chest_pos.y) + 0.5
+                        for ox in (0.0, 1.0, -1.0, 2.0, -2.0):
+                            for oy in (0.0, 1.0, -1.0, 2.0, -2.0):
+                                cand_x, cand_y = cx0 + ox, cy0 + oy
+                                if not (
+                                    area.left_top.x <= cand_x <= area.right_bottom.x
+                                    and area.left_top.y <= cand_y <= area.right_bottom.y
+                                ):
+                                    continue
+                                c2 = (await scout.check_placement("wooden-chest", cand_x, cand_y))["data"]
+                                if c2.get("can_place"):
+                                    dx, dy = cand_x, cand_y
+                                    found_depot = True
+                                    break
+                            if found_depot:
                                 break
-                        if found_depot:
-                            break
-                    if not found_depot and chk.get("nearest_valid_position"):
-                        dx = float(chk["nearest_valid_position"]["x"])
-                        dy = float(chk["nearest_valid_position"]["y"])
+                        if not found_depot and chk.get("nearest_valid_position"):
+                            dx = float(chk["nearest_valid_position"]["x"])
+                            dy = float(chk["nearest_valid_position"]["y"])
 
-                await _move_to_resilient(
-                    client,
-                    "scout-1",
-                    dx,
-                    dy,
-                    radius=3.5,
-                    timeout_s=30.0,
-                    thought="Placing planned Depot",
-                    lock=scout_lock,
-                )
-                placed = (await scout.place_entity("wooden-chest", dx, dy, thought="Built shared Depot"))["data"]
-                depot_unit = int(placed["unit_number"])
-                self.state.depot = {
-                    "unit_number": depot_unit,
-                    "position": (dx, dy),
-                }
+                    await _move_to_resilient(
+                        client,
+                        "scout-1",
+                        dx,
+                        dy,
+                        radius=3.5,
+                        timeout_s=30.0,
+                        thought="Placing planned Depot",
+                        lock=scout_lock,
+                    )
+                    placed = (await scout.place_entity("wooden-chest", dx, dy, thought="Built shared Depot"))["data"]
+                    depot_unit = int(placed["unit_number"])
+                    self.state.depot = {
+                        "unit_number": depot_unit,
+                        "position": (dx, dy),
+                    }
+                else:
+                    depot_unit = int(self.state.depot["unit_number"])
+                    dx, dy = self.state.depot["position"]
                 # Immediately stock spare wood, stone, coal into Shared Depot (scout keeps its starter 8 iron-plate
                 # to craft its 2nd coal-loop drill at t=25s as soon as copper-1 drops 2 starter iron-plate!)
                 st_post = await scout.get_state()
@@ -3756,7 +3794,7 @@ class GeminiSwarmRunner:
                     keep = 4 if (self.preset == "green_science" and item == "coal") else 0
                     put_qty = max(0, qty - keep)
                     if put_qty > 0:
-                        with contextlib.suppress(FactorioApiError):
+                        try:
                             await scout.insert_items(
                                 item,
                                 count=put_qty,
@@ -3765,6 +3803,9 @@ class GeminiSwarmRunner:
                                 thought=_clip_thought(f"Stocked {put_qty}x {item}"),
                             )
                             stocked_parts.append(f"{put_qty} {item}")
+                        except FactorioApiError as exc:
+                            if exc.code == "AGENT_PAUSED":
+                                raise
                 if self.preset == "green_science":
                     self.state.scout_prestocked = True
                     self.state.depot_stocked.add("raw_bundle")
@@ -3793,6 +3834,11 @@ class GeminiSwarmRunner:
                     thought="Sent Copper Row plan",
                     state=self.state,
                 )
+            except FactorioApiError as exc:
+                if exc.code == "AGENT_PAUSED":
+                    raise
+            except Exception:
+                pass
         else:
             await _safe_message_agent(
                 client,
@@ -6297,8 +6343,10 @@ class GeminiSwarmRunner:
 
         bot = client.agent(agent_id)
         try:
-            await self._withdraw_plates_for_specialist(client, agent_id, {"iron-plate": 36, "copper-plate": 15})
-            await craft_tree(bot, "lab", 1)
+            st = await bot.get_state()
+            if int((st.get("inventory") or {}).get("lab", 0)) < 1:
+                await self._withdraw_plates_for_specialist(client, agent_id, {"iron-plate": 36, "copper-plate": 15})
+                await craft_tree(bot, "lab", 1)
             target = lab_targets[next_slot] if next_slot < len(lab_targets) else lab_targets[-1]
             fallbacks = [p for i, p in enumerate(lab_targets) if i != next_slot]
             lab_rec = await self._place_science_building(client, agent_id, "lab", target, fallback_positions=fallbacks)
@@ -6472,7 +6520,7 @@ class GeminiSwarmRunner:
                             await self._feed_assembler(client, agent_id, asm, {"iron-gear-wheel": 4, "copper-plate": 4})
                     return
 
-            # 3. During M6: help builder-1 feed iron/copper/gears into Green Science chain (keep half of iron-plate raw for circuits/belts/inserters!)
+            # 3. During M6: help builder-1 feed iron/copper/gears into Green Science chain (prioritize inserter & cable; never waste iron on excess belts!)
             if m6_st == "RUNNING" and self.state.m6_recipes_applied and len(self.state.assemblers) >= 6:
                 with contextlib.suppress(Exception):
                     await self._grab_available_plates(client, agent_id, {"iron-plate": 36, "copper-plate": 18}, max_wait_s=4.0)
@@ -6484,10 +6532,8 @@ class GeminiSwarmRunner:
                         rec = asm.get("recipe")
                         if rec == "copper-cable":
                             await self._feed_assembler(client, agent_id, asm, {"copper-plate": 12})
-                        elif rec == "transport-belt":
-                            await self._feed_assembler(client, agent_id, asm, {"iron-plate": 8, "iron-gear-wheel": 8})
-                        elif rec == "automation-science-pack":
-                            await self._feed_assembler(client, agent_id, asm, {"copper-plate": 6, "iron-gear-wheel": 6})
+                        elif rec == "inserter":
+                            await self._feed_assembler(client, agent_id, asm, {"iron-plate": 12, "iron-gear-wheel": 12})
                 return
 
         await bot.wait_ticks(ticks=180, timeout_s=15.0, thought="Monitoring steam grid")
@@ -6833,9 +6879,12 @@ class GeminiSwarmRunner:
             ax, ay = asm["pos"]
             aunit = int(asm["unit_number"])
             await _move_to_resilient(client, agent_id, ax, ay, radius=4.5, timeout_s=20.0, thought=f"Setting {wanted_recipe}", lock=lock)
-            with contextlib.suppress(FactorioApiError):
+            try:
                 await bot.set_recipe(recipe=wanted_recipe, unit_number=aunit, thought=_clip_thought(f"Set {wanted_recipe}"))
                 asm["recipe"] = wanted_recipe
+            except FactorioApiError as exc:
+                if exc.code == "AGENT_PAUSED":
+                    raise
 
         await self._refresh_electric_connectivity(client)
 
@@ -7080,18 +7129,23 @@ class GeminiSwarmRunner:
             st_b = await bot.get_state()
             inv_b = st_b.get("inventory") or {}
             iron_b = int(inv_b.get("iron-plate", 0))
-            if int(inv_b.get("iron-gear-wheel", 0)) < 16 and iron_b >= 12:
+            gears_b = int(inv_b.get("iron-gear-wheel", 0))
+            belts_b = int(inv_b.get("transport-belt", 0))
+            if gears_b < 16 and iron_b >= 8:
                 with contextlib.suppress(Exception):
-                    await bot.craft_item("iron-gear-wheel", count=min(10, iron_b // 4), timeout_s=25.0, thought="Supplying gears")
+                    await bot.craft_item("iron-gear-wheel", count=min(12, iron_b // 4), timeout_s=25.0, thought="Supplying gears")
 
-            # Feed upstream assemblers strictly by configured recipe (never unchecked fixed indices)
+            # Feed upstream assemblers strictly by configured recipe without starving inserter_asms of gears
             for asm in cable_asms:
                 await self._feed_assembler(client, agent_id, asm, {"copper-plate": 24})
-            for asm in belt_asms:
-                await self._feed_assembler(client, agent_id, asm, {"iron-plate": 16, "iron-gear-wheel": 16})
-            for asm in red_asms:
-                await self._feed_assembler(client, agent_id, asm, {"copper-plate": 8, "iron-gear-wheel": 8})
-            if cable_asms or belt_asms:
+            if belts_b < 16:
+                for asm in belt_asms:
+                    await self._feed_assembler(client, agent_id, asm, {"iron-plate": 6, "iron-gear-wheel": 6})
+            st_pre_red = await bot.get_state()
+            if int((st_pre_red.get("inventory") or {}).get("iron-gear-wheel", 0)) >= 12:
+                for asm in red_asms:
+                    await self._feed_assembler(client, agent_id, asm, {"copper-plate": 4, "iron-gear-wheel": 4})
+            if cable_asms or (belt_asms and belts_b < 16):
                 await bot.wait_ticks(ticks=75, timeout_s=8.0, thought="Producing cable & belts")
             for asm in cable_asms:
                 await self._collect_assembler_output(client, agent_id, asm, "copper-cable", 60)
@@ -7099,13 +7153,34 @@ class GeminiSwarmRunner:
                 await self._collect_assembler_output(client, agent_id, asm, "transport-belt", 40)
 
             if circuit_asms:
-                for asm in circuit_asms:
-                    await self._feed_assembler(client, agent_id, asm, {"iron-plate": 16, "copper-cable": 48})
-                await bot.wait_ticks(ticks=75, timeout_s=8.0, thought="Producing circuits")
+                st_cir = await bot.get_state()
+                inv_cir = st_cir.get("inventory") or {}
+                cir_have = int(inv_cir.get("electronic-circuit", 0))
+                if cir_have < 14:
+                    # Keep at least half of held raw iron-plate for inserter_asms!
+                    iron_for_cir = min(8, max(2, int(inv_cir.get("iron-plate", 0)) // 2))
+                    for asm in circuit_asms:
+                        await self._feed_assembler(
+                            client,
+                            agent_id,
+                            asm,
+                            {"iron-plate": iron_for_cir, "copper-cable": 24},
+                        )
+                    await bot.wait_ticks(ticks=75, timeout_s=8.0, thought="Producing circuits")
                 for asm in circuit_asms:
                     await self._collect_assembler_output(client, agent_id, asm, "electronic-circuit", 30)
 
             if inserter_asms:
+                st_ins = await bot.get_state()
+                inv_ins = st_ins.get("inventory") or {}
+                if int(inv_ins.get("iron-gear-wheel", 0)) < 12 and int(inv_ins.get("iron-plate", 0)) >= 8:
+                    with contextlib.suppress(Exception):
+                        await bot.craft_item(
+                            "iron-gear-wheel",
+                            count=min(10, int(inv_ins.get("iron-plate", 0)) // 4),
+                            timeout_s=25.0,
+                            thought="Gears for inserters",
+                        )
                 for asm in inserter_asms:
                     await self._feed_assembler(
                         client,
@@ -7473,12 +7548,29 @@ class GeminiSwarmRunner:
                                         target_furnaces=4,
                                         target_drills=4,
                                     )
-                        # Once copper production >= 280 (covers M3..M6 + buffer), work-steal to assist iron smelting & Depot haul!
+                        # Once copper production >= 280 AND Shared Depot holds a >= 40 copper reserve,
+                        # work-steal to assist iron smelting & Depot haul; resume copper whenever Depot dips < 40!
                         tel_c = await client.get_telemetry(fresh=False)
                         prod_c = (tel_c.get("production") or {}).get("items_produced_total") or {}
                         base_cu = int(self.reconciler.production_baseline.get("copper-plate", 0))
                         delta_cu = max(0, int(prod_c.get("copper-plate", 0)) - base_cu)
-                        if delta_cu >= 280 and self.state.sites.get(self.state.iron_agent_id):
+                        depot_cu = 0
+                        if delta_cu >= 280 and self.state.depot:
+                            try:
+                                d_info_c = (
+                                    await client.inspect_entity(
+                                        agent_id,
+                                        unit_number=int(self.state.depot["unit_number"]),
+                                    )
+                                )["data"]
+                                depot_cu = int(
+                                    ((d_info_c.get("inventories") or {}).get("chest") or {}).get("copper-plate", 0)
+                                )
+                            except FactorioApiError as exc:
+                                if exc.code == "AGENT_PAUSED":
+                                    await asyncio.sleep(0.75)
+                                    continue
+                        if delta_cu >= 280 and depot_cu >= 40 and self.state.sites.get(self.state.iron_agent_id):
                             if not self.state.copper_assisting_iron:
                                 self.state.copper_assisting_iron = True
                                 await _safe_message_agent(

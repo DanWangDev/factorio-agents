@@ -94,7 +94,7 @@ WS_SEND_TIMEOUT_S = 5.0
 WS_CLOSE_POLICY_VIOLATION = 1008
 SPARSE_INDEX_INTERVAL = 250
 SWARM_DEFAULT_AGENT_IDS = frozenset(
-    {"coord-1", "iron-1", "copper-1", "scout-1", "power-1", "science-1"}
+    {"coord-1", "iron-1", "copper-1", "scout-1", "power-1", "builder-1", "science-1"}
 )
 
 _GOOGLE_KEY_RE = re.compile(r"AIza[0-9A-Za-z_-]{20,}")
