@@ -163,3 +163,13 @@ All REST, SDK (`FactorioApiError`), and MCP errors follow `{ "ok": false, "error
 | `INVALID_ICON` | `400` | `add_chart_tag` icon is not a valid base-game item, fluid, or virtual signal prototype. |
 | `CHART_TAG_FAILED` | `400` | Target chunk is not charted yet; call `scan_resources` near the coordinates and retry. |
 | `INVALID_RUN_ID` / `RUN_NOT_FOUND` | `400` / `404` | Run ID failed `^[A-Za-z0-9_-]{1,64}$` or JSONL file does not exist. |
+
+## Browser Dashboard Verification (`scripts/verify_dashboard_browser.py`)
+
+Run zero-Docker headless Chrome/Edge CDP verification across `1440x900` and `1280x720` viewports (Live and Replay modes) against an embedded seeded FastAPI broker and Vite proxy:
+
+```sh
+python scripts/verify_dashboard_browser.py --json
+```
+
+Asserts `0` console errors, `0` uncaught page errors, `0` HTTP 4xx/5xx responses (including favicon), `0` overlapping or clipped header/mission-strip elements, interactive SVG DAG rendering + Node Inspector drawer, Blocked Queue remediation, right-rail Bot Comms feed + composer, Mission Control modal (CLI params, Reset World, 5-step macro), and strict Replay read-only locks.

@@ -7,24 +7,35 @@ import {
   fetchDagSnapshot,
   fetchHealth,
   fetchLlmSummary,
+  fetchMacroStatus,
   fetchRunEvents,
   fetchRunIndex,
+  fetchRunMetadata,
   fetchRuns,
   fetchSwarmControl,
+  fetchSwarmRunner,
   fetchTelemetry,
+  launchSwarm,
   moveAgentTo,
   pauseAgent,
   pauseAll,
+  resetBot,
+  resetFactorioWorld,
   resumeAgent,
   resumeAll,
+  retryDagNode,
   saveCheckpoint,
   sendDirective,
   spawnAgent,
+  startResetAndRunMacro,
+  stopSwarm,
   toggleOverlay,
   triggerDrill,
   updateGoal,
   updateSwarmControl,
+  upsertRunMetadata,
 } from "../lib/api";
+import { computeBlockedQueue } from "../lib/blocked";
 import {
   aggregateLlmSummaryAtIndex,
   buildReplayTimeline,
@@ -32,6 +43,7 @@ import {
   computeBackoffMs,
   deriveConnectionHealth,
   extractLatestDagSnapshot,
+  findFirstActiveEventIndex,
   mergeEventsBySeq,
   mergeLiveEvents,
   normalizeDagSnapshot,
@@ -46,13 +58,20 @@ import type {
   EventEnvelope,
   HealthStatus,
   LlmSummary,
+  MacroStatus,
   Position,
   ReservationArea,
+  ResetAndRunMacroRequest,
   RunIndex,
+  RunMetadataRecord,
+  RunMetadataRequest,
   RunSummary,
   SpawnAgentPayload,
   SwarmControlState,
   SwarmControlUpdatePayload,
+  SwarmLaunchRequest,
+  SwarmRunnerStatus,
+  WorldResetRequest,
 } from "../types/events";
 
 const LIVE_EVENT_BUFFER_CAP = 2000;
@@ -78,15 +97,21 @@ export function useEventStream() {
   const [liveEvents, setLiveEvents] = useState<EventEnvelope[]>([]);
   const [liveDagSnapshot, setLiveDagSnapshot] = useState<DagSnapshot | null>(null);
   const [swarmControl, setSwarmControl] = useState<SwarmControlState | null>(null);
+  const [swarmRunner, setSwarmRunner] = useState<SwarmRunnerStatus | null>(null);
+  const [activeMacro, setActiveMacro] = useState<MacroStatus | null>(null);
+  const [runMetadata, setRunMetadata] = useState<RunMetadataRecord | null>(null);
   const [liveLlmSummary, setLiveLlmSummary] = useState<LlmSummary | null>(null);
+  const [preFreezePolicyMode, setPreFreezePolicyMode] = useState<"gemini" | "heuristic">("gemini");
   const liveRunIdRef = useRef<string>("");
   const lastLiveSeqRef = useRef<number>(0);
+  const hydrateDebounceTimerRef = useRef<number | null>(null);
 
   // Replay state (never mutated by live WebSocket messages)
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string>("");
   const [replayEvents, setReplayEvents] = useState<EventEnvelope[]>([]);
   const [replayIndex, setReplayIndex] = useState<RunIndex | null>(null);
+  const [replayRunMetadata, setReplayRunMetadata] = useState<RunMetadataRecord | null>(null);
   const [replayCursorIndex, setReplayCursorIndex] = useState<number>(0);
   const [replayLoading, setReplayLoading] = useState(false);
   const [replayError, setReplayError] = useState<string | null>(null);
@@ -130,16 +155,52 @@ export function useEventStream() {
       return;
     }
     try {
-      const [ctrl, llm] = await Promise.all([
+      const [ctrl, llm, runner] = await Promise.all([
         fetchSwarmControl(),
         fetchLlmSummary(30),
+        fetchSwarmRunner().catch(() => null),
       ]);
       if (modeRef.current !== "live") return;
       setSwarmControl(ctrl);
+      if (!ctrl.llm_frozen && ctrl.policy_mode) {
+        setPreFreezePolicyMode(ctrl.policy_mode);
+      }
       setLiveLlmSummary(llm);
+      if (runner) {
+        setSwarmRunner(runner);
+        if (runner.active_macro) {
+          setActiveMacro(runner.active_macro);
+        }
+      }
+      if (liveRunIdRef.current) {
+        fetchRunMetadata(liveRunIdRef.current)
+          .then((meta) => {
+            if (modeRef.current === "live") setRunMetadata(meta);
+          })
+          .catch(() => {});
+      }
     } catch {
       // Best-effort hydration
     }
+  }, []);
+
+  const scheduleDebouncedHydrateControlPlane = useCallback(() => {
+    if (hydrateDebounceTimerRef.current !== null) {
+      return;
+    }
+    hydrateDebounceTimerRef.current = window.setTimeout(() => {
+      hydrateDebounceTimerRef.current = null;
+      void hydrateLiveControlPlane();
+    }, 450);
+  }, [hydrateLiveControlPlane]);
+
+  useEffect(() => {
+    return () => {
+      if (hydrateDebounceTimerRef.current !== null) {
+        window.clearTimeout(hydrateDebounceTimerRef.current);
+        hydrateDebounceTimerRef.current = null;
+      }
+    };
   }, []);
 
   const catchUpLiveRun = useCallback(async (runId: string) => {
@@ -208,6 +269,7 @@ export function useEventStream() {
           lastLiveSeqRef.current = 0;
           setLiveEvents([]);
           setLiveDagSnapshot(null);
+          void refreshRuns();
           if (modeRef.current === "live") {
             await catchUpLiveRun(nextHealth.run_id);
             await hydrateLiveDag();
@@ -256,7 +318,33 @@ export function useEventStream() {
     };
   }, [catchUpLiveRun, hydrateLiveControlPlane, hydrateLiveDag, refreshRuns]);
 
-  // Live WebSocket stream with exponential backoff reconnect + after_seq catch-up
+  // Poll active 5-step macro while running
+  const activeMacroId = activeMacro?.status === "running" ? activeMacro.macro_id : null;
+  useEffect(() => {
+    if (!activeMacroId) return;
+    let cancelled = false;
+    const pollMacro = async () => {
+      try {
+        const next = await fetchMacroStatus(activeMacroId);
+        if (cancelled) return;
+        setActiveMacro(next);
+        if (next.status !== "running") {
+          void refreshRuns();
+          void hydrateLiveDag();
+          void hydrateLiveControlPlane();
+        }
+      } catch {
+        // Keep last known status
+      }
+    };
+    const timer = window.setInterval(() => void pollMacro(), 800);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeMacroId, hydrateLiveControlPlane, hydrateLiveDag, refreshRuns]);
+
+  // Live WebSocket stream with React StrictMode cleanup guard, backoff reconnect & run rotation detection
   useEffect(() => {
     let disposed = false;
     let ws: WebSocket | null = null;
@@ -273,7 +361,10 @@ export function useEventStream() {
       }
 
       ws.onopen = () => {
-        if (disposed) return;
+        if (disposed) {
+          ws?.close();
+          return;
+        }
         attempt = 0;
         setReconnectAttempt(0);
         setWsConnected(true);
@@ -292,11 +383,16 @@ export function useEventStream() {
           if (!ev || typeof ev.seq !== "number" || typeof ev.kind !== "string") {
             return;
           }
-          if (ev.seq < lastLiveSeqRef.current && ev.seq <= 2) {
-            // Run rotated on broker reset
+          if (
+            ev.seq < lastLiveSeqRef.current - 5 ||
+            (ev.seq < lastLiveSeqRef.current && ev.seq <= 2)
+          ) {
+            // Run rotated on broker/world reset
             lastLiveSeqRef.current = ev.seq;
             setLiveEvents([ev]);
             setLiveDagSnapshot(ev.kind === "dag_update" ? normalizeDagSnapshot(ev.payload) : null);
+            void refreshRuns();
+            scheduleDebouncedHydrateControlPlane();
           } else {
             lastLiveSeqRef.current = Math.max(lastLiveSeqRef.current, ev.seq);
             setLiveEvents((prev) => mergeLiveEvents(prev, [ev], LIVE_EVENT_BUFFER_CAP));
@@ -306,12 +402,16 @@ export function useEventStream() {
                 setLiveDagSnapshot(nextDag);
               }
             } else if (ev.kind === "llm_call" || ev.kind === "control") {
+              const act = typeof ev.payload.action === "string" ? ev.payload.action : "";
               if (
                 ev.kind === "llm_call" ||
-                ev.payload.action === "swarm_control_updated" ||
-                ev.payload.action === "goal_updated"
+                act === "swarm_control_updated" ||
+                act === "goal_updated" ||
+                act === "macro_progress" ||
+                act === "swarm_launched" ||
+                act === "swarm_stopped"
               ) {
-                void hydrateLiveControlPlane();
+                scheduleDebouncedHydrateControlPlane();
               }
             }
           }
@@ -324,7 +424,9 @@ export function useEventStream() {
       };
 
       ws.onerror = () => {
-        ws?.close();
+        if (!disposed && ws && ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        }
       };
 
       ws.onclose = () => {
@@ -348,18 +450,32 @@ export function useEventStream() {
       if (retryTimer !== null) {
         window.clearTimeout(retryTimer);
       }
-      if (ws && ws.readyState <= WebSocket.OPEN) {
-        ws.close();
+      if (ws) {
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        } else if (ws.readyState === WebSocket.CONNECTING) {
+          const pending = ws;
+          pending.onopen = () => pending.close();
+        }
       }
     };
-  }, [catchUpLiveRun, hydrateLiveControlPlane, hydrateLiveDag, wsGeneration]);
+  }, [
+    catchUpLiveRun,
+    hydrateLiveDag,
+    refreshRuns,
+    scheduleDebouncedHydrateControlPlane,
+    wsGeneration,
+  ]);
 
   const retryConnection = useCallback(() => {
     setReconnectAttempt(0);
     setWsGeneration((g) => g + 1);
   }, []);
 
-  // Load a run in Replay mode using /index + paged /events?after_seq=...
+  // Load a run in Replay mode using /index + /metadata + paged /events?after_seq=...
   const loadReplayRun = useCallback(async (runId: string, stride = 1) => {
     if (!runId) {
       return;
@@ -371,9 +487,13 @@ export function useEventStream() {
     setReplayError(null);
 
     try {
-      const idx = await fetchRunIndex(runId);
+      const [idx, meta] = await Promise.all([
+        fetchRunIndex(runId),
+        fetchRunMetadata(runId).catch(() => null),
+      ]);
       if (replayLoadTokenRef.current !== token) return;
       setReplayIndex(idx);
+      setReplayRunMetadata(meta);
 
       let collected: EventEnvelope[] = [];
       let afterSeq = 0;
@@ -391,7 +511,8 @@ export function useEventStream() {
         collected = mergeEventsBySeq(collected, page.events);
         setReplayEvents(collected);
         if (!firstPageApplied) {
-          setReplayCursorIndex(collected.length > 0 ? 0 : -1);
+          const initialCursor = findFirstActiveEventIndex(collected);
+          setReplayCursorIndex(initialCursor);
           firstPageApplied = true;
         }
         hasMore = page.has_more && page.next_seq > afterSeq;
@@ -458,7 +579,11 @@ export function useEventStream() {
     mode === "live" ? activeTimeline.events.length - 1 : replayCursorIndex;
 
   const activeState = useMemo(() => {
-    const reconstructed = reconstructStateAtIndex(activeTimeline, activeCursorIndex);
+    const reconstructed = reconstructStateAtIndex(
+      activeTimeline,
+      activeCursorIndex,
+      mode === "live" ? clockMs : undefined,
+    );
     const effectiveDagSnapshot = resolveEffectiveDagSnapshot(
       mode,
       reconstructed.dagSnapshot,
@@ -468,7 +593,7 @@ export function useEventStream() {
       return reconstructed;
     }
     return { ...reconstructed, dagSnapshot: effectiveDagSnapshot };
-  }, [activeTimeline, activeCursorIndex, mode, liveDagSnapshot]);
+  }, [activeTimeline, activeCursorIndex, mode, liveDagSnapshot, clockMs]);
 
   // Replay playback timer
   useEffect(() => {
@@ -631,15 +756,103 @@ export function useEventStream() {
   const onUpdateSwarmControl = useCallback(
     (patch: SwarmControlUpdatePayload) =>
       runLiveAction(async () => {
+        if (!patch.llm_frozen && patch.policy_mode) {
+          setPreFreezePolicyMode(patch.policy_mode);
+        }
         const next = await updateSwarmControl(patch, mode);
         setSwarmControl(next);
       }),
     [mode, runLiveAction],
   );
 
+  // Fixes QA bug: unfreezing LLM restores preFreezePolicyMode ("gemini"), never stuck in "heuristic"!
+  const onToggleFreezeLlm = useCallback(
+    () =>
+      runLiveAction(async () => {
+        const currentlyFrozen = Boolean(swarmControl?.llm_frozen);
+        if (!currentlyFrozen) {
+          const priorMode = swarmControl?.policy_mode ?? preFreezePolicyMode;
+          setPreFreezePolicyMode(priorMode);
+          const next = await updateSwarmControl(
+            { llm_frozen: true, policy_mode: "heuristic" },
+            mode,
+          );
+          setSwarmControl(next);
+        } else {
+          const next = await updateSwarmControl(
+            { llm_frozen: false, policy_mode: preFreezePolicyMode },
+            mode,
+          );
+          setSwarmControl(next);
+        }
+      }),
+    [mode, preFreezePolicyMode, runLiveAction, swarmControl?.llm_frozen, swarmControl?.policy_mode],
+  );
+
   const onForceReplan = useCallback(
     (note = "Operator triggered Force Replan from console") =>
       runLiveAction(() => enqueueSwarmCommand("force_replan", { note }, mode)),
+    [mode, runLiveAction],
+  );
+
+  const onRetryDagNode = useCallback(
+    (nodeId: string, note = "Operator retried node from dashboard") =>
+      runLiveAction(() => retryDagNode(nodeId, mode, note)),
+    [mode, runLiveAction],
+  );
+
+  const onResetBot = useCallback(
+    (agentId: string, note = "Operator reset bot from dashboard") =>
+      runLiveAction(() => resetBot(agentId, mode, note)),
+    [mode, runLiveAction],
+  );
+
+  const onResetWorld = useCallback(
+    (req: WorldResetRequest) =>
+      runLiveAction(async () => {
+        await resetFactorioWorld(req, mode);
+        void refreshRuns();
+        void hydrateLiveDag();
+        void hydrateLiveControlPlane();
+      }),
+    [hydrateLiveControlPlane, hydrateLiveDag, mode, refreshRuns, runLiveAction],
+  );
+
+  const onLaunchSwarm = useCallback(
+    (req: SwarmLaunchRequest) =>
+      runLiveAction(async () => {
+        const status = await launchSwarm(req, mode);
+        setSwarmRunner(status);
+        void hydrateLiveControlPlane();
+      }),
+    [hydrateLiveControlPlane, mode, runLiveAction],
+  );
+
+  const onStopSwarm = useCallback(
+    () =>
+      runLiveAction(async () => {
+        const status = await stopSwarm({ cleanup_agents: true }, mode);
+        setSwarmRunner(status);
+        void hydrateLiveControlPlane();
+      }),
+    [hydrateLiveControlPlane, mode, runLiveAction],
+  );
+
+  const onStartResetAndRunMacro = useCallback(
+    (req: ResetAndRunMacroRequest) =>
+      runLiveAction(async () => {
+        const status = await startResetAndRunMacro(req, mode);
+        setActiveMacro(status);
+      }),
+    [mode, runLiveAction],
+  );
+
+  const onUpdateRunMetadata = useCallback(
+    (runId: string, req: RunMetadataRequest) =>
+      runLiveAction(async () => {
+        const updated = await upsertRunMetadata(runId, req, mode);
+        setRunMetadata(updated);
+      }),
     [mode, runLiveAction],
   );
 
@@ -693,6 +906,27 @@ export function useEventStream() {
     return aggregateLlmSummaryAtIndex(activeTimeline, activeCursorIndex, 30);
   }, [activeCursorIndex, activeTimeline, liveLlmSummary, mode]);
 
+  const blockedItems = useMemo(
+    () =>
+      computeBlockedQueue({
+        snapshot: activeState.snapshot,
+        dagSnapshot: activeState.dagSnapshot,
+        events: activeState.eventsUpToCursor,
+        currentTick: activeState.currentTick,
+        llmSummary: effectiveLlmSummary,
+        swarmControl: mode === "live" ? swarmControl : null,
+      }),
+    [
+      activeState.currentTick,
+      activeState.dagSnapshot,
+      activeState.eventsUpToCursor,
+      activeState.snapshot,
+      effectiveLlmSummary,
+      mode,
+      swarmControl,
+    ],
+  );
+
   const combinedAnomalies = useMemo(() => {
     const items = [...activeState.anomalies];
     if (mode === "live" && connectionHealth.state === "FACTORIO OFFLINE") {
@@ -719,8 +953,13 @@ export function useEventStream() {
     return items;
   }, [activeState.anomalies, activeState.currentTick, connectionHealth, mode]);
 
+  const activeRunId = mode === "replay" ? selectedRunId : (health?.run_id || "");
+  const effectiveRunMetadata = mode === "replay" ? replayRunMetadata : runMetadata;
+
   return {
     mode,
+    clockMs,
+    activeRunId,
     enterReplay,
     returnToLive,
     health,
@@ -747,6 +986,7 @@ export function useEventStream() {
     stepNextEvent,
     seekToSeq,
     state: activeState,
+    blockedItems,
     anomalies: combinedAnomalies,
     liveMutationsAllowed,
     actionError,
@@ -758,10 +998,22 @@ export function useEventStream() {
     onSendDirective,
     onToggleOverlay,
     swarmControl,
+    swarmRunner,
+    activeMacro,
+    runMetadata: effectiveRunMetadata,
+    preFreezePolicyMode,
     llmSummary: effectiveLlmSummary,
     onUpdateGoal,
     onUpdateSwarmControl,
+    onToggleFreezeLlm,
     onForceReplan,
+    onRetryDagNode,
+    onResetBot,
+    onResetWorld,
+    onLaunchSwarm,
+    onStopSwarm,
+    onStartResetAndRunMacro,
+    onUpdateRunMetadata,
     onSaveCheckpoint,
     onTriggerDrill,
     onSpawnAgent,

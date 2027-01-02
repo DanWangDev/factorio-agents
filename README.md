@@ -68,7 +68,7 @@ flowchart TD
 - **Reproducible base-game Docker runtime.** Pins `factoriotools/factorio:2.1.28` on `linux/amd64` with `DLC_SPACE_AGE=false`, `auto_pause: false`, deterministic seed `424242`, and `peaceful_mode: true`. Mounts `./server` and `./mod` read-only at `/repo/` so container UID `845` never modifies host files.
 - **Single-writer stdlib RCON broker.** Uses Python stdlib `asyncio` TCP RCON framing with support for payloads larger than 4 KB, priority scheduling (`control > action > telemetry`), immediate socket close on timeout, and `EmptyDictAsList` coercion for empty Lua tables.
 - **Hybrid fair-play character contract.** Agents control real `character` entities with collision-aware `request_path` movement, tick-timed mining, real crafting and building recipes, string directions (`"north"`, `"east"`, `"south"`, `"west"`), and structured wide map scans (`scan_resources`, `scan_entities`, `check_placement`).
-- **Dual spectator and observability views.** Combines a native 60 FPS in-game Factorio `LuaRendering` and `LuaGui` overlay (entity-anchored labels, auto-fading speech bubbles, 3-second colored inter-bot comm lines, path lines, `256x192` PiP camera, remote-view follow) with a Factorio Industrial Dark TypeScript Vite browser ops console (Mission & Swarm Command popover, Tab 4 Live Logs + LLM Decision Inspector, interactive bot spawn/cancel/despawn & tile right-click controls, and `after_seq` paged JSONL replay).
+- **Dual spectator and observability views.** Combines a native 60 FPS in-game Factorio `LuaRendering` and `LuaGui` overlay (entity-anchored labels, auto-fading speech bubbles, 3-second colored inter-bot comm lines, path lines, `256x192` PiP camera, remote-view follow) with a Factorio Industrial Dark TypeScript Vite browser ops console featuring a dedicated full-height `2D Map | DAG Graph | Split` SVG Milestone DAG workspace with clickable Node Inspector drawer, a unified 6-category Blocked Tasks & Remediation Queue, a right-rail `Roster | Comms` Bot Comms Feed with interactive directive composer, an honest Mission Context Strip + unified Mission Control Modal (CLI params, 2-click World Reset, 5-step Reset & Start Swarm macro stepper), Tab 4 Live Logs + LLM Decision Inspector, and strictly read-only `after_seq` paged JSONL replay.
 - **Multi-agent ready.** Supports N independent agents on one server with per-agent inventories, action attribution (`storage.entity_owners`), advisory or strict zone reservations with 120-second TTL expiry, and per-agent pause and operator directive workflows.
 
 ## Quickstart
@@ -102,6 +102,7 @@ python scripts/dev.py doctor
 python scripts/reset_world.py
 python -m pytest -m unit -v -W error
 npm --prefix dashboard test
+python scripts/verify_dashboard_browser.py --json
 ```
 
 Follow the complete step-by-step tutorial in [docs/run-agents.md](docs/run-agents.md) for multi-agent smelting, zone reservations, MCP setup ([docs/mcp-usage.md](docs/mcp-usage.md)), offline Replay mode, and desktop Factorio `2.1.28` spectating ([docs/setup-server.md](docs/setup-server.md)).
@@ -122,6 +123,9 @@ Delivery is organized into six phased pull requests (`PR-1` through `PR-6`) trac
 | `PR-8` | Deterministic `MilestoneDagReconciler`, `GET/POST /api/dag` (`dag_update`), `examples/gemini_swarm.py` (`--mode heuristic|gemini`, `--inject-fault`), Dashboard Tab 3 (`Milestone DAG`) | `PR-7` | Complete |
 | `PR-9` | Long-horizon control plane (`/api/swarm/control`, `/api/dag/goal`, `/api/swarm/commands`, `/api/telemetry/llm`, `/api/checkpoints`, `/api/drills/*`), human-entity co-op protection, `scan_water_edges`, steam power & automation swarm presets | `PR-8` | Complete |
 | `PR-10` | Inter-bot `message_agent` with speech bubbles & 3s comm lines (`comms` events), Lua `handle_batch` allowlist, Dashboard Mission Pill/Command Popover, Tab 4 `Live Logs` + LLM Decision Inspector, interactive Roster & Map tile controls | `PR-9` | Complete |
+| `PR-11` | Operator lifecycle macros (`POST /api/world/reset`, `POST /api/swarm/launch`, `POST /api/swarm/stop`, `GET /api/swarm/runner`, 5-step `POST /api/macros/reset-and-run`), Lua `scan_buildable_area` & `perimeter_clear_tiles`, in-game Mission HUD | `PR-10` | Complete |
+| `PR-12` | Upfront 5-district terrain planner, `green_science` 7-agent swarm preset (1.8 MW steam power, 4 Labs, 6+ Assemblers, Red & Green Science), `craft_tree` chunking, per-node `RuntimeBlocker` | `PR-11` | Complete |
+| `PR-13` | Full-height `2D Map \| DAG Graph \| Split` interactive SVG DAG workspace + Node Inspector, unified 6-category Blocked Queue, right-rail Bot Comms Feed + composer, Mission Context Strip + Mission Control Modal (CLI params, 5-step macro stepper), headless Chrome CDP browser verifier (`scripts/verify_dashboard_browser.py`) | `PR-12` | Complete |
 
 ## Documentation and ADRs
 

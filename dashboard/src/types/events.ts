@@ -1,8 +1,8 @@
 /**
- * Data contracts aligned with bridge/src/factorio_bridge/models.py.
+ * Data contracts aligned with bridge/src/factorio_bridge/models.py and dag.py.
  *
- * EventEnvelope.kind is intentionally extensible so additive Phase 2 event
- * kinds (such as "world_event") render gracefully without runtime errors.
+ * EventEnvelope.kind is intentionally extensible so additive Phase 2/3 event
+ * kinds render gracefully without runtime errors.
  */
 
 export type KnownEventKind =
@@ -19,7 +19,11 @@ export type KnownEventKind =
   | "llm_call"
   | "comms";
 
-export type AnalyticsTab = "telemetry" | "comparison" | "dag" | "logs";
+export type AnalyticsTab = "telemetry" | "comparison" | "blocked" | "logs" | "dag";
+
+export type WorkspaceMode = "map" | "dag" | "split";
+
+export type RightRailTab = "roster" | "comms";
 
 export type MilestoneStatus =
   | "PENDING"
@@ -40,6 +44,23 @@ export type ConnectionHealthState =
   | "BRIDGE DISCONNECTED";
 
 export type DirectiveStatus = "queued" | "acknowledged" | "failed";
+
+export type SwarmMode = "auto" | "gemini" | "heuristic";
+
+export type SwarmPreset =
+  | "green_science"
+  | "smelting"
+  | "steam_power"
+  | "red_science"
+  | "automation";
+
+export type SwarmRunnerStateKind =
+  | "idle"
+  | "starting"
+  | "running"
+  | "stopping"
+  | "completed"
+  | "failed";
 
 export const OKABE_ITO_PALETTE = [
   "#E69F00",
@@ -167,11 +188,13 @@ export interface PowerStats {
 export interface ResearchStats {
   current_research: string | null;
   research_progress: number;
+  completed_technologies?: string[];
 }
 
 export interface TelemetrySnapshot {
   tick: number;
   ups: number;
+  map_seed?: number | null;
   overlay_enabled: boolean;
   agents: AgentSummary[];
   landmarks: Landmark[];
@@ -246,8 +269,10 @@ export interface HealthStatus {
   active_mods: Record<string, string>;
   run_id: string;
   tick: number;
+  map_seed?: number | null;
   missed_polls: number;
   overlay_enabled: boolean;
+  maintenance_mode?: boolean;
 }
 
 export interface AgentTreeNode {
@@ -307,6 +332,14 @@ export interface InvariantRuleSummary {
   description?: string;
 }
 
+export interface RuntimeBlocker {
+  code: string;
+  message: string;
+  agent_id: string | null;
+  since_ts_ms: number;
+  retry_count: number;
+}
+
 export interface MilestoneNode {
   id: string;
   title: string;
@@ -320,6 +353,7 @@ export interface MilestoneNode {
   done_rule?: DoneRuleSummary | null;
   invariant_rule?: InvariantRuleSummary | null;
   degraded_reason: string | null;
+  blocker?: RuntimeBlocker | null;
   blocked_by: string[];
   invariant_summary: string;
 }
@@ -339,6 +373,10 @@ export interface DagPatchRecord {
 export interface DagSnapshot {
   dag_version: number;
   goal: string;
+  preset?: string | null;
+  mode?: string | null;
+  runner_state?: string | null;
+  map_seed?: number | null;
   coordinator_llm_calls: number;
   tick: number;
   updated_ts_ms: number;
@@ -358,7 +396,10 @@ export interface SwarmControlState {
   goal: string;
   goal_version: number;
   preset: string;
+  mode?: string | null;
   policy_mode: "gemini" | "heuristic";
+  effective_policy_mode?: string | null;
+  runner_state?: string | null;
   llm_frozen: boolean;
   auto_expand_phases: boolean;
   budget_cap_usd: number;
@@ -369,7 +410,10 @@ export interface SwarmControlState {
 export interface SwarmControlUpdatePayload {
   goal?: string;
   preset?: string;
+  mode?: string;
   policy_mode?: "gemini" | "heuristic";
+  effective_policy_mode?: string;
+  runner_state?: SwarmRunnerStateKind;
   llm_frozen?: boolean;
   auto_expand_phases?: boolean;
   budget_cap_usd?: number;
@@ -381,9 +425,121 @@ export type SwarmCommandKind =
   | "retry_node"
   | "force_replan"
   | "inject_fault"
-  | "save_checkpoint";
+  | "save_checkpoint"
+  | "stop_swarm";
 
 export type DrillKind = "furnace_loss" | "power_outage" | "defense_drill";
+
+export interface WorldResetRequest {
+  seed?: number | null;
+  peaceful_mode?: boolean | null;
+  timeout_s?: number;
+  stop_swarm?: boolean;
+}
+
+export interface WorldResetResponse {
+  ok: boolean;
+  run_id: string;
+  tick: number;
+  map_seed: number | null;
+  peaceful_mode: boolean | null;
+  active_mods: Record<string, string>;
+  swarm_stopped: boolean;
+}
+
+export interface SwarmLaunchRequest {
+  mode?: SwarmMode;
+  preset?: SwarmPreset;
+  goal?: string | null;
+  model?: string;
+  coordinator_model?: string;
+  duration_s?: number;
+  inject_fault?: boolean;
+  skip_cleanup?: boolean;
+  budget_cap_usd?: number | null;
+  max_rpm?: number | null;
+  broker_url?: string | null;
+}
+
+export interface SwarmStopRequest {
+  timeout_s?: number;
+  cleanup_agents?: boolean;
+}
+
+export interface MacroStepStatus {
+  step: string;
+  status: "pending" | "running" | "completed" | "failed" | "skipped";
+  started_ts_ms?: number | null;
+  ended_ts_ms?: number | null;
+  detail: string;
+  error?: string | null;
+}
+
+export interface MacroStatus {
+  macro_id: string;
+  kind: string;
+  status: "running" | "completed" | "failed";
+  current_step?: string | null;
+  started_ts_ms: number;
+  ended_ts_ms?: number | null;
+  steps: MacroStepStatus[];
+  result?: Record<string, unknown> | null;
+  error?: ErrorDetail | null;
+}
+
+export interface SwarmRunnerStatus {
+  state: SwarmRunnerStateKind;
+  pid: number | null;
+  started_ts_ms: number | null;
+  ended_ts_ms: number | null;
+  exit_code: number | null;
+  config: Record<string, unknown> | null;
+  gemini_key_available: boolean;
+  active_macro: MacroStatus | null;
+  recent_logs: string[];
+}
+
+export interface ResetAndRunMacroRequest {
+  seed?: number | null;
+  peaceful_mode?: boolean | null;
+  reset_timeout_s?: number;
+  mode?: SwarmMode;
+  preset?: SwarmPreset;
+  goal?: string | null;
+  model?: string;
+  coordinator_model?: string;
+  duration_s?: number;
+  inject_fault?: boolean;
+  skip_cleanup?: boolean;
+  budget_cap_usd?: number | null;
+  max_rpm?: number | null;
+  llm_frozen?: boolean;
+  auto_expand_phases?: boolean;
+  broker_url?: string | null;
+}
+
+export interface RunMetadataRequest {
+  goal?: string | null;
+  mode?: string | null;
+  worker_model?: string | null;
+  coordinator_model?: string | null;
+  checkpoint_name?: string | null;
+  tags?: string[] | null;
+  notes?: string | null;
+}
+
+export interface RunMetadataRecord {
+  run_id: string;
+  started_ts_ms: number;
+  goal: string;
+  mode: string;
+  worker_model: string;
+  coordinator_model: string;
+  checkpoint_name: string;
+  tags: string[];
+  notes: string;
+  updated_ts_ms: number;
+}
 
 export interface LlmCallRecord {
   agent_id: string;
