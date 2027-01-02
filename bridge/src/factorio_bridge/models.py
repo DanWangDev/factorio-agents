@@ -411,6 +411,17 @@ class DirectiveAckRequest(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+SwarmMode = Literal["auto", "gemini", "heuristic"]
+SwarmRunnerStateKind = Literal[
+    "idle",
+    "starting",
+    "running",
+    "stopping",
+    "completed",
+    "failed",
+]
+
+
 class SwarmControlState(BaseModel):
     goal: str = Field(default="", max_length=500)
     goal_version: int = Field(default=1, ge=1)
@@ -438,6 +449,7 @@ class SwarmControlUpdateRequest(BaseModel):
     mode: str | None = Field(default=None, max_length=32)
     policy_mode: Literal["gemini", "heuristic"] | None = None
     effective_policy_mode: str | None = Field(default=None, max_length=32)
+    runner_state: SwarmRunnerStateKind | None = None
     llm_frozen: bool | None = None
     auto_expand_phases: bool | None = None
     budget_cap_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
@@ -568,6 +580,7 @@ SwarmPreset = Literal[
     "steam_power",
     "red_science",
     "automation",
+    "green_science",
 ]
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -609,15 +622,6 @@ def _validate_goal_text(value: str | None) -> str | None:
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
         raise ValueError("goal must not contain NUL or ASCII control characters.")
     return value
-SwarmMode = Literal["auto", "gemini", "heuristic"]
-SwarmRunnerStateKind = Literal[
-    "idle",
-    "starting",
-    "running",
-    "stopping",
-    "completed",
-    "failed",
-]
 
 
 class WorldResetRequest(BaseModel):

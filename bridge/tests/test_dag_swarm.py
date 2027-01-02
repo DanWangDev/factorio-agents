@@ -1045,7 +1045,7 @@ async def test_gemini_worker_schema_casing_error_handling_and_advisory_guard() -
 
     def _assert_lowercase_types(schema_obj: Any) -> None:
         if isinstance(schema_obj, dict):
-            if "type" in schema_obj:
+            if "type" in schema_obj and not isinstance(schema_obj["type"], dict):
                 assert schema_obj["type"] in valid_types, f"Non-lowercase schema type: {schema_obj['type']!r}"
             for v in schema_obj.values():
                 _assert_lowercase_types(v)

@@ -149,6 +149,20 @@ Run immediately without any external LLM key, and pass `--inject-fault` to watch
 python examples/gemini_swarm.py --mode heuristic --inject-fault
 ```
 
+### Full 7-Agent Red + Green Science preset (`--preset green_science`)
+
+Run the full upfront-planned 5-district base (`Hub: Depot`, `District: Iron Row` strictly off-ore, `District: Copper Row` strictly off-ore, `District: Steam Strip` with 1.8 MW `2x steam-engine` + Power Pole Trunk, and `District: Science & Assembly` with 4 powered Labs + 6+ powered Assembling Machine 1s producing Red & Green Science for dual-pack `landfill` research):
+
+```sh
+python examples/gemini_swarm.py --preset green_science --mode heuristic --duration 900
+```
+
+Or run the end-to-end live verifier against deterministic `seed=424242`:
+
+```sh
+python scripts/verify_red_green_science.py --json
+```
+
 ### Real Gemini Swarm mode (`GEMINI_API_KEY`)
 
 Install the optional LLM extra (`google-genai`), set `GEMINI_API_KEY`, and launch the event-driven patch-only Coordinator + concurrent short-context Gemini worker loops:
