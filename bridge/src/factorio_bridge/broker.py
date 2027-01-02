@@ -1387,7 +1387,13 @@ class FactorioBroker:
         updates = req.model_dump(exclude_none=True)
         if "goal" in updates and updates["goal"] != self._swarm_control.goal:
             updates["goal_version"] = self._swarm_control.goal_version + 1
-        updates["runner_state"] = self._swarm_state
+        if "runner_state" in updates:
+            if self._swarm_proc is None or self._swarm_proc.returncode is not None:
+                self._swarm_state = updates["runner_state"]
+            else:
+                updates["runner_state"] = self._swarm_state
+        else:
+            updates["runner_state"] = self._swarm_state
         updates["updated_ts_ms"] = now_ms()
         self._swarm_control = self._swarm_control.model_copy(update=updates)
         await self._emit(

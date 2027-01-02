@@ -188,10 +188,8 @@ def test_lifecycle_request_validation_and_mcp_exclusion() -> None:
 
     with pytest.raises(ValidationError):
         SwarmLaunchRequest(preset="invalid_preset")  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        SwarmLaunchRequest(preset="green_science")  # type: ignore[arg-type]
-    with pytest.raises(ValidationError):
-        ResetAndRunMacroRequest(preset="green_science")  # type: ignore[arg-type]
+    assert SwarmLaunchRequest(preset="green_science").preset == "green_science"
+    assert ResetAndRunMacroRequest(preset="green_science").preset == "green_science"
     with pytest.raises(ValidationError):
         SwarmLaunchRequest(mode="turbo")  # type: ignore[arg-type]
     with pytest.raises(ValidationError):

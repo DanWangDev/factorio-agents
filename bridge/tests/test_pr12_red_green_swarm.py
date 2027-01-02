@@ -1,0 +1,292 @@
+"""PR-12 unit tests: Red+Green Science DAG, craft_tree chunking/timeouts, tool schema parity, watchdog lock, RuntimeBlocker, and SwarmPreset."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import pathlib
+import sys
+from typing import Any, get_args
+
+import pytest
+
+from factorio_bridge import MilestoneDagReconciler
+from factorio_bridge.models import (
+    ResetAndRunMacroRequest,
+    SwarmControlUpdateRequest,
+    SwarmLaunchRequest,
+    SwarmPreset,
+)
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def _load_gemini_swarm_module() -> Any:
+    path = REPO_ROOT / "examples" / "gemini_swarm.py"
+    spec = importlib.util.spec_from_file_location("gemini_swarm_pr12", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.unit
+def test_swarm_preset_includes_green_science_and_control_runner_state() -> None:
+    presets = set(get_args(SwarmPreset))
+    assert "green_science" in presets
+    assert {"smelting", "steam_power", "red_science", "automation", "green_science"} <= presets
+
+    launch_req = SwarmLaunchRequest(preset="green_science", mode="heuristic", duration_s=540.0)
+    assert launch_req.preset == "green_science"
+
+    macro_req = ResetAndRunMacroRequest(seed=424242, preset="green_science", mode="heuristic", duration_s=540.0)
+    assert macro_req.preset == "green_science"
+
+    ctrl_req = SwarmControlUpdateRequest(
+        preset="green_science",
+        mode="auto",
+        effective_policy_mode="heuristic",
+        runner_state="running",
+    )
+    assert ctrl_req.runner_state == "running"
+    assert ctrl_req.effective_policy_mode == "heuristic"
+
+
+@pytest.mark.unit
+def test_worker_tool_schemas_cover_advisory_tools_and_full_parity() -> None:
+    mod = _load_gemini_swarm_module()
+    schema_names = {s["name"] for s in mod.WORKER_TOOL_SCHEMAS}
+    assert mod.ADVISORY_WORKER_TOOLS <= schema_names, (
+        f"Missing advisory worker tools from WORKER_TOOL_SCHEMAS: {mod.ADVISORY_WORKER_TOOLS - schema_names}"
+    )
+    expected_new_tools = {
+        "message_agent",
+        "craft_item",
+        "take_items",
+        "set_recipe",
+        "set_research",
+        "rotate_entity",
+        "inspect_entity",
+        "scan_entities",
+        "get_recipes",
+        "get_technologies",
+    }
+    assert expected_new_tools <= schema_names
+
+
+@pytest.mark.unit
+def test_coord_opening_announcement_never_clips_mid_word() -> None:
+    mod = _load_gemini_swarm_module()
+    long_goal = (
+        "Build planned base with five districts, 1.8 MW steam power strip, four powered labs, "
+        "six assembling machines, and continuous Red plus Green Science automation"
+    )
+    msg = mod._format_coord_opening("heuristic", "green_science", long_goal)
+    assert len(msg) <= 115
+    assert msg.endswith("...")
+    # Word immediately before '...' must be a complete token from long_goal
+    body = msg[:-3].split(": ", 1)[1]
+    last_word = body.split()[-1]
+    assert last_word in {w.strip(".,;:-") for w in long_goal.split()}
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_craft_tree_dynamic_chunking_and_timeout_scaling_for_red_and_green_science() -> None:
+    mod = _load_gemini_swarm_module()
+
+    class _RecordingCraftHandle:
+        def __init__(self, inv: dict[str, int]) -> None:
+            self.inv = dict(inv)
+            self.calls: list[tuple[str, int, float]] = []
+
+        async def get_state(self) -> dict[str, Any]:
+            return {"inventory": dict(self.inv)}
+
+        async def get_recipes(self, **_kw: Any) -> dict[str, Any]:
+            return {"data": {"recipes": []}}
+
+        async def craft_item(
+            self,
+            recipe: str,
+            *,
+            count: int = 1,
+            timeout_s: float = 20.0,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            out_amt, ings = mod._BUILTIN_RECIPES[recipe]
+            for iname, iamt in ings:
+                need = iamt * count
+                assert self.inv.get(iname, 0) >= need, f"Missing {iname}: {self.inv.get(iname, 0)} < {need}"
+                self.inv[iname] -= need
+            self.inv[recipe] = self.inv.get(recipe, 0) + (out_amt * count)
+            self.calls.append((recipe, count, float(timeout_s)))
+            return {"ok": True}
+
+    # 1. 10x automation-science-pack (energy_s = 5.0 -> max chunk = 4 -> chunks 4, 4, 2)
+    red_handle = _RecordingCraftHandle({"iron-plate": 20, "copper-plate": 10})
+    red_totals = await mod.craft_tree(red_handle, "automation-science-pack", 10, timeout_s=30.0)
+    assert red_totals["automation-science-pack"] == 10
+    assert red_handle.inv["automation-science-pack"] == 10
+    red_calls = [(cnt, t_s) for rec, cnt, t_s in red_handle.calls if rec == "automation-science-pack"]
+    assert [cnt for cnt, _ in red_calls] == [4, 4, 2]
+    for cnt, t_s in red_calls:
+        assert cnt * 5.0 <= 20.0
+        assert t_s >= cnt * 5.0 * 1.5 + 25.0
+
+    # 2. 10x logistic-science-pack (energy_s = 6.0 -> max chunk = 3 -> chunks 3, 3, 3, 1)
+    # 10 green science = 10 inserter (40 iron, 15 copper) + 10 transport-belt (5 crafts = 15 iron) = 55 iron, 15 copper
+    green_handle = _RecordingCraftHandle({"iron-plate": 55, "copper-plate": 15})
+    green_totals = await mod.craft_tree(green_handle, "logistic-science-pack", 10, timeout_s=30.0)
+    assert green_totals["logistic-science-pack"] == 10
+    assert green_handle.inv["logistic-science-pack"] == 10
+    green_calls = [(cnt, t_s) for rec, cnt, t_s in green_handle.calls if rec == "logistic-science-pack"]
+    assert [cnt for cnt, _ in green_calls] == [3, 3, 3, 1]
+    for cnt, t_s in green_calls:
+        assert cnt * 6.0 <= 20.0
+        assert t_s >= cnt * 6.0 * 1.5 + 25.0
+
+
+@pytest.mark.unit
+def test_green_science_pipelined_7_node_dag_topology_and_entity_rules() -> None:
+    mod = _load_gemini_swarm_module()
+    nodes = mod.build_initial_swarm_nodes("Red + Green Science", preset="green_science")
+    assert len(nodes) == 7
+
+    reconciler = MilestoneDagReconciler(nodes, goal="Red + Green Science")
+    snap = reconciler.snapshot(preset="green_science", mode="heuristic", runner_state="running")
+    node_ids = [n.id for n in snap.nodes]
+    assert node_ids == [
+        "M0_recon",
+        "M1a_iron_bootstrap",
+        "M2a_copper_bootstrap",
+        "M3_steam_power_grid",
+        "M4_labs_and_automation",
+        "M5_automated_red_and_green_unlock",
+        "M6_automated_green_science_and_dual_lab",
+    ]
+
+    m1a = reconciler.get_node("M1a_iron_bootstrap")
+    m2a = reconciler.get_node("M2a_copper_bootstrap")
+    m3 = reconciler.get_node("M3_steam_power_grid")
+    m4 = reconciler.get_node("M4_labs_and_automation")
+    m5 = reconciler.get_node("M5_automated_red_and_green_unlock")
+    m6 = reconciler.get_node("M6_automated_green_science_and_dual_lab")
+    assert m1a is not None and m1a.done_rule.min_value == 50
+    assert m2a is not None and m2a.done_rule.min_value == 20
+    assert m3 is not None and set(m3.depends_on) == {"M1a_iron_bootstrap", "M2a_copper_bootstrap"}
+    assert m3.invariant_rule is not None and m3.invariant_rule.kind == "electric_connectivity"
+
+    # Verify DoneRule.entity_names rules on M3, M4, M5, M6
+    assert m3 is not None and any(
+        sr.kind == "owned_entities" and sr.entity_names == ["steam-engine"] and sr.min_value == 2
+        for sr in m3.done_rule.sub_rules
+    )
+    assert m4 is not None and any(
+        sr.kind == "owned_entities" and sr.entity_names == ["lab"] and sr.min_value == 4
+        for sr in m4.done_rule.sub_rules
+    )
+    assert m5 is not None and any(
+        sr.kind == "owned_entities" and sr.entity_names == ["assembling-machine-1"] and sr.min_value == 2
+        for sr in m5.done_rule.sub_rules
+    )
+    assert m6 is not None and any(
+        sr.kind == "owned_entities" and sr.entity_names == ["assembling-machine-1"] and sr.min_value == 6
+        for sr in m6.done_rule.sub_rules
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_watchdog_lock_synchronization_path_backoff_and_runtime_blocker() -> None:
+    mod = _load_gemini_swarm_module()
+    runner = mod.GeminiSwarmRunner(preset="green_science", mode="heuristic")
+
+    # 1. Per-agent asyncio.Lock prevents concurrent worker + watchdog overlap
+    in_flight = 0
+    max_overlap = 0
+    events: list[str] = []
+
+    class _SyncClient:
+        async def cancel_task(self, _aid: str, **_kw: Any) -> dict[str, Any]:
+            nonlocal in_flight, max_overlap
+            in_flight += 1
+            max_overlap = max(max_overlap, in_flight)
+            events.append("watchdog_start")
+            await asyncio.sleep(0.03)
+            events.append("watchdog_end")
+            in_flight -= 1
+            return {"ok": True}
+
+        async def get_state(self, _aid: str) -> dict[str, Any]:
+            return {"position": {"x": 5.0, "y": 5.0}}
+
+        async def move_to(self, _aid: str, _x: float, _y: float, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def publish_dag_snapshot(self, snap: Any) -> dict[str, Any]:
+            return snap.model_dump() if hasattr(snap, "model_dump") else dict(snap)
+
+        async def update_swarm_control(self, **_kw: Any) -> dict[str, Any]:
+            return {}
+
+    sync_client = _SyncClient()
+    lock = runner._agent_lock("iron-1")
+
+    async def _worker_step() -> None:
+        nonlocal in_flight, max_overlap
+        async with lock:
+            in_flight += 1
+            max_overlap = max(max_overlap, in_flight)
+            events.append("worker_start")
+            await asyncio.sleep(0.03)
+            events.append("worker_end")
+            in_flight -= 1
+
+    await asyncio.gather(
+        _worker_step(),
+        runner.watchdog.recover_bot(sync_client, "iron-1", lock=lock),
+    )
+    assert max_overlap == 1, f"Worker and watchdog overlapped! events={events}"
+
+    # 2. Exponential backoff on repeated PATH_NOT_FOUND: 1.0 -> 2.0 -> 4.0 -> 4.0
+    assert runner._next_path_backoff_s("iron-1") == 1.0
+    assert runner._next_path_backoff_s("iron-1") == 2.0
+    assert runner._next_path_backoff_s("iron-1") == 4.0
+    assert runner._next_path_backoff_s("iron-1") == 4.0
+    runner._clear_path_backoff("iron-1")
+    assert runner._next_path_backoff_s("iron-1") == 1.0
+
+    # 3. RuntimeBlocker attaches, increments retry_count, and clears cleanly
+    await runner._set_node_blocker(sync_client, "M1a_iron_bootstrap", "PATH_NOT_FOUND", "Blocked by trees", agent_id="iron-1")
+    node = runner.reconciler.get_node("M1a_iron_bootstrap")
+    assert node is not None and node.blocker is not None
+    assert node.blocker.code == "PATH_NOT_FOUND"
+    assert node.blocker.retry_count == 1
+
+    await runner._set_node_blocker(sync_client, "M1a_iron_bootstrap", "PATH_NOT_FOUND", "Still blocked", agent_id="iron-1")
+    assert node.blocker is not None and node.blocker.retry_count == 2
+
+    await runner._clear_node_blocker(sync_client, "M1a_iron_bootstrap")
+    assert node.blocker is None
+
+    # 4. Gemini ClientError fallback updates effective_policy_mode="heuristic"
+    control_updates: list[dict[str, Any]] = []
+
+    class _CtrlClient(_SyncClient):
+        async def update_swarm_control(self, **kw: Any) -> dict[str, Any]:
+            control_updates.append(kw)
+            return kw
+
+    ctrl_client = _CtrlClient()
+    await runner._handle_llm_client_failure(
+        ctrl_client,
+        "iron-1",
+        "M1a_iron_bootstrap",
+        "ClientError",
+        "403 API key invalid",
+    )
+    assert runner._effective_policy_mode == "heuristic"
+    assert control_updates and control_updates[-1]["effective_policy_mode"] == "heuristic"
+    assert node.blocker is not None and node.blocker.code == "ClientError"

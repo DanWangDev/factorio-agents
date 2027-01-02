@@ -20,7 +20,12 @@ from websockets.exceptions import WebSocketException
 
 from factorio_bridge.actions import Direction
 from factorio_bridge.dag import DagSnapshot
-from factorio_bridge.models import Position, ReservationArea
+from factorio_bridge.models import (
+    Position,
+    ReservationArea,
+    SwarmPreset,
+    SwarmRunnerStateKind,
+)
 
 DEFAULT_BROKER_URL = "http://127.0.0.1:8000"
 SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -882,7 +887,10 @@ class FactorioAgentClient:
         *,
         goal: str | None = None,
         preset: str | None = None,
+        mode: str | None = None,
         policy_mode: Literal["gemini", "heuristic"] | None = None,
+        effective_policy_mode: str | None = None,
+        runner_state: SwarmRunnerStateKind | None = None,
         llm_frozen: bool | None = None,
         auto_expand_phases: bool | None = None,
         budget_cap_usd: float | None = None,
@@ -892,7 +900,10 @@ class FactorioAgentClient:
             {
                 "goal": goal,
                 "preset": preset,
+                "mode": mode,
                 "policy_mode": policy_mode,
+                "effective_policy_mode": effective_policy_mode,
+                "runner_state": runner_state,
                 "llm_frozen": llm_frozen,
                 "auto_expand_phases": auto_expand_phases,
                 "budget_cap_usd": budget_cap_usd,
@@ -1047,7 +1058,7 @@ class FactorioAgentClient:
         self,
         *,
         mode: Literal["auto", "gemini", "heuristic"] = "auto",
-        preset: Literal["smelting", "steam_power", "red_science", "automation"] = "smelting",
+        preset: SwarmPreset = "smelting",
         goal: str | None = None,
         model: str = "gemini-2.5-flash",
         coordinator_model: str = "gemini-2.5-flash",
@@ -1099,7 +1110,7 @@ class FactorioAgentClient:
         peaceful_mode: bool | None = None,
         reset_timeout_s: float = 90.0,
         mode: Literal["auto", "gemini", "heuristic"] = "auto",
-        preset: Literal["smelting", "steam_power", "red_science", "automation"] = "smelting",
+        preset: SwarmPreset = "smelting",
         goal: str | None = None,
         model: str = "gemini-2.5-flash",
         coordinator_model: str = "gemini-2.5-flash",
@@ -2520,7 +2531,10 @@ class SyncFactorioAgentClient:
         *,
         goal: str | None = None,
         preset: str | None = None,
+        mode: str | None = None,
         policy_mode: Literal["gemini", "heuristic"] | None = None,
+        effective_policy_mode: str | None = None,
+        runner_state: SwarmRunnerStateKind | None = None,
         llm_frozen: bool | None = None,
         auto_expand_phases: bool | None = None,
         budget_cap_usd: float | None = None,
@@ -2530,7 +2544,10 @@ class SyncFactorioAgentClient:
             {
                 "goal": goal,
                 "preset": preset,
+                "mode": mode,
                 "policy_mode": policy_mode,
+                "effective_policy_mode": effective_policy_mode,
+                "runner_state": runner_state,
                 "llm_frozen": llm_frozen,
                 "auto_expand_phases": auto_expand_phases,
                 "budget_cap_usd": budget_cap_usd,
@@ -2685,7 +2702,7 @@ class SyncFactorioAgentClient:
         self,
         *,
         mode: Literal["auto", "gemini", "heuristic"] = "auto",
-        preset: Literal["smelting", "steam_power", "red_science", "automation"] = "smelting",
+        preset: SwarmPreset = "smelting",
         goal: str | None = None,
         model: str = "gemini-2.5-flash",
         coordinator_model: str = "gemini-2.5-flash",
@@ -2737,7 +2754,7 @@ class SyncFactorioAgentClient:
         peaceful_mode: bool | None = None,
         reset_timeout_s: float = 90.0,
         mode: Literal["auto", "gemini", "heuristic"] = "auto",
-        preset: Literal["smelting", "steam_power", "red_science", "automation"] = "smelting",
+        preset: SwarmPreset = "smelting",
         goal: str | None = None,
         model: str = "gemini-2.5-flash",
         coordinator_model: str = "gemini-2.5-flash",

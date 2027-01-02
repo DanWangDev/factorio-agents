@@ -163,8 +163,8 @@ local function has_overlapping_character(surface, char, pos)
   return false
 end
 
-local function resolve_non_overlapping_pos(surface, char, pos)
-  if not has_overlapping_character(surface, char, pos) then
+local function resolve_non_overlapping_pos(surface, char, pos, force)
+  if not force and not has_overlapping_character(surface, char, pos) then
     return pos, false
   end
   local ok, clear_pos = pcall(function()
@@ -185,12 +185,12 @@ local function submit_path_request(agent, task_id, goal, radius, retries, force_
   local start_pos = char.position
   local used_clear_start = false
   if force_clear_start or has_overlapping_character(surface, char, start_pos) then
-    start_pos, used_clear_start = resolve_non_overlapping_pos(surface, char, start_pos)
+    start_pos, used_clear_start = resolve_non_overlapping_pos(surface, char, start_pos, force_clear_start)
   end
   local goal_pos = goal
   local used_clear_goal = false
   if has_overlapping_character(surface, char, goal_pos) then
-    goal_pos, used_clear_goal = resolve_non_overlapping_pos(surface, char, goal_pos)
+    goal_pos, used_clear_goal = resolve_non_overlapping_pos(surface, char, goal_pos, false)
   end
 
   local req_id = surface.request_path({
@@ -430,7 +430,7 @@ function M.on_path_finished(event)
     return
   end
 
-  -- No path returned: check if already close enough to goal.
+  -- No path returned: if the character is grazing a building/tree edge, retry once from nearest non-colliding tile.
   local dist_now = distance_2d(agent.entity.position, req.goal)
   if dist_now <= math.max(req.radius or 1.0, 0.5) then
     finish_walk_task(agent, "completed", {
@@ -442,6 +442,14 @@ function M.on_path_finished(event)
       distance_remaining = round2(dist_now),
     }, nil)
     return
+  end
+
+  if not req.used_clear_start then
+    local retry_req = submit_path_request(agent, req.task_id, req.goal, req.radius, req.retries or 0, true)
+    if retry_req then
+      task.request_id = retry_req
+      return
+    end
   end
 
   finish_walk_task(agent, "failed", nil, {
@@ -554,7 +562,19 @@ function M.on_tick(tick)
                 y = pos.y + (dy / seg_dist) * step,
               }
 
-              if M.is_step_blocked(char, next_pos) then
+              -- Allow escaping a corner-graze when the current position is already overlapping an entity box,
+              -- while still rejecting any step into water or from a clear tile into an obstacle.
+              local step_blocked = M.is_step_blocked(char, next_pos)
+              if step_blocked and M.is_step_blocked(char, pos) then
+                local ok_wt, hits_water = pcall(function()
+                  local tile = char.surface.get_tile(math.floor(next_pos.x), math.floor(next_pos.y))
+                  return tile and tile.valid and tile.collides_with("player")
+                end)
+                if not (ok_wt and hits_water) then
+                  step_blocked = false
+                end
+              end
+              if step_blocked then
                 if (tick - (task.last_repath_tick or 0)) >= REPATH_COOLDOWN_TICKS then
                   if (task.repaths or 0) < MAX_STUCK_REPATHS then
                     task.repaths = (task.repaths or 0) + 1
@@ -562,7 +582,7 @@ function M.on_tick(tick)
                     task.path_state = "requesting"
                     agent.path_waypoints = {}
                     overlay.clear_agent_path(agent)
-                    task.request_id = submit_path_request(agent, task.task_id, goal, radius, 0)
+                    task.request_id = submit_path_request(agent, task.task_id, goal, radius, 0, true)
                   else
                     finish_walk_task(agent, "failed", nil, {
                       code = "PATH_BLOCKED",
