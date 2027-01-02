@@ -20,6 +20,8 @@ interface AgentRosterProps {
   recentEventsByAgent: Record<string, EventEnvelope[]>;
   directivesByAgent: Record<string, AgentDirectiveSummary>;
   latestThoughtByAgent: Record<string, string>;
+  stuckAgentIds?: ReadonlySet<string>;
+  embedded?: boolean;
   liveMutationsAllowed: boolean;
   onPauseAgent: (agentId: string) => Promise<boolean>;
   onResumeAgent: (agentId: string) => Promise<boolean>;
@@ -37,7 +39,6 @@ const QUICK_DIRECTIVES: readonly { label: string; text: string }[] = [
   { label: "Repair Nearby", text: "Scan and repair any damaged nearby structures" },
 ];
 
-const STUCK_THRESHOLD_MS = 20_000;
 const INVENTORY_SLOT_CAP = 80;
 
 function eventKindClass(kind: string): string {
@@ -76,6 +77,8 @@ export function AgentRoster({
   recentEventsByAgent,
   directivesByAgent,
   latestThoughtByAgent,
+  stuckAgentIds,
+  embedded = false,
   liveMutationsAllowed,
   onPauseAgent,
   onResumeAgent,
@@ -100,63 +103,37 @@ export function AgentRoster({
   const [spawnColor, setSpawnColor] = useState<string>(OKABE_ITO_PALETTE[0]);
   const [spawning, setSpawning] = useState(false);
 
-  // Client-side STUCK detection (busy with unchanged position/task > 20s)
-  const stuckTrackRef = useRef<Record<string, { sig: string; sinceMs: number }>>({});
-  const [stuckAgents, setStuckAgents] = useState<Record<string, boolean>>({});
-
   const flatAgents = useMemo<AgentSummary[]>(() => flattenAgentTree(agentTree), [agentTree]);
-  const flatAgentsRef = useRef<AgentSummary[]>(flatAgents);
-  flatAgentsRef.current = flatAgents;
 
+  // QA fix: clicking a map agent expands its hidden Roster card and uncollapses ancestor branches
+  const prevSelectedRef = useRef<string | null>(selectedAgentId);
   useEffect(() => {
-    if (mode !== "live") {
-      stuckTrackRef.current = {};
-      setStuckAgents((prev) => (Object.keys(prev).length === 0 ? prev : {}));
-      return;
+    if (selectedAgentId && selectedAgentId !== prevSelectedRef.current) {
+      setExpandedCards((prev) => ({ ...prev, [selectedAgentId]: true }));
+      // Uncollapse any ancestor branches leading to selectedAgentId
+      const parentById = new Map<string, string | null>(
+        flatAgents.map((a) => [a.id, a.parent_agent_id]),
+      );
+      const ancestors: string[] = [];
+      let cur = parentById.get(selectedAgentId) ?? null;
+      const seen = new Set<string>();
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        ancestors.push(cur);
+        cur = parentById.get(cur) ?? null;
+      }
+      if (ancestors.length > 0) {
+        setCollapsedBranches((prev) => {
+          const next = { ...prev };
+          for (const anc of ancestors) {
+            next[anc] = false;
+          }
+          return next;
+        });
+      }
     }
-
-    const updateStuck = () => {
-      const now = Date.now();
-      const nextStuck: Record<string, boolean> = {};
-      const activeIds = new Set<string>();
-      for (const agent of flatAgentsRef.current) {
-        activeIds.add(agent.id);
-        const taskKind = agent.active_task?.kind || "idle";
-        const isBusy = !agent.paused && taskKind !== "idle";
-        if (!isBusy) {
-          delete stuckTrackRef.current[agent.id];
-          continue;
-        }
-        const sig = `${agent.position.x.toFixed(1)},${agent.position.y.toFixed(1)}|${taskKind}|${agent.active_task?.task_id ?? ""}|${agent.active_task?.progress ?? ""}`;
-        const prev = stuckTrackRef.current[agent.id];
-        if (!prev || prev.sig !== sig) {
-          stuckTrackRef.current[agent.id] = { sig, sinceMs: now };
-        } else if (now - prev.sinceMs > STUCK_THRESHOLD_MS) {
-          nextStuck[agent.id] = true;
-        }
-      }
-      for (const id of Object.keys(stuckTrackRef.current)) {
-        if (!activeIds.has(id)) {
-          delete stuckTrackRef.current[id];
-        }
-      }
-      setStuckAgents((prev) => {
-        const prevKeys = Object.keys(prev);
-        const nextKeys = Object.keys(nextStuck);
-        if (
-          prevKeys.length === nextKeys.length &&
-          nextKeys.every((id) => prev[id] === nextStuck[id])
-        ) {
-          return prev;
-        }
-        return nextStuck;
-      });
-    };
-
-    updateStuck();
-    const timer = window.setInterval(updateStuck, 2000);
-    return () => window.clearInterval(timer);
-  }, [mode]);
+    prevSelectedRef.current = selectedAgentId;
+  }, [flatAgents, selectedAgentId]);
 
   // Auto-reset 2-click despawn confirmation after 4s
   useEffect(() => {
@@ -266,7 +243,7 @@ export function AgentRoster({
 
     const draft = draftDirectives[agent.id] ?? "";
     const isBusy = busyAgentId === agent.id;
-    const isStuck = mode === "live" && Boolean(stuckAgents[agent.id]);
+    const isStuck = Boolean(stuckAgentIds?.has(agent.id));
     const isActiveTask = !agent.paused && (agent.active_task?.kind || "idle") !== "idle";
     const taskProgress =
       typeof agent.active_task?.progress === "number"
@@ -612,8 +589,8 @@ export function AgentRoster({
     );
   };
 
-  return (
-    <aside className="workspace-right" aria-label="Agent Roster">
+  const rosterContent = (
+    <>
       <div className="panel-header">
         <div className="control-group" style={{ gap: "6px" }}>
           <h2 className="panel-title">Agent Roster</h2>
@@ -725,6 +702,16 @@ export function AgentRoster({
           agentTree.map((node) => renderNode(node))
         )}
       </div>
+    </>
+  );
+
+  if (embedded) {
+    return <div className="roster-pane">{rosterContent}</div>;
+  }
+
+  return (
+    <aside className="workspace-right" aria-label="Agent Roster">
+      {rosterContent}
     </aside>
   );
 }

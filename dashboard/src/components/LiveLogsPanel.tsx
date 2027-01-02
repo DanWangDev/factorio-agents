@@ -16,6 +16,7 @@ import type {
 
 interface LiveLogsPanelProps {
   mode: DashboardMode;
+  runKey?: string;
   events: EventEnvelope[];
   agents: AgentSummary[];
   selectedAgentId: string | null;
@@ -41,6 +42,7 @@ export const LOG_KIND_PILLS: readonly KindPillSpec[] = [
   { kind: "control", label: "control" },
   { kind: "reservation", label: "reservation" },
   { kind: "agent_thought", label: "thought" },
+  { kind: "map_landmark", label: "landmark" },
   { kind: "telemetry", label: "telemetry" },
 ];
 
@@ -78,6 +80,7 @@ function logKindClass(kind: string): string {
 
 export function LiveLogsPanel({
   mode,
+  runKey = "",
   events,
   agents,
   selectedAgentId,
@@ -93,6 +96,11 @@ export function LiveLogsPanel({
   const [severity, setSeverity] = useState<LogSeverityFilter>("all");
   const [search, setSearch] = useState("");
   const [expandedSeqs, setExpandedSeqs] = useState<Record<number, boolean>>({});
+
+  // Reset expanded row disclosures on run or mode change
+  useEffect(() => {
+    setExpandedSeqs({});
+  }, [mode, runKey]);
 
   // Smart auto-scroll state
   const listRef = useRef<HTMLDivElement | null>(null);

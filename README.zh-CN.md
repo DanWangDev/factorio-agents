@@ -68,7 +68,7 @@ flowchart TD
 - **可复现的纯基础版 Docker 运行时。** 固定 `factoriotools/factorio:2.1.28` 与 `platform: linux/amd64`，设置 `DLC_SPACE_AGE=false`、`auto_pause: false`、固定地图种子 `424242` 与 `peaceful_mode: true`。通过 `/repo/server:ro` 和 `/repo/mod:ro` 只读挂载并由 `server/entrypoint.sh` 复制到命名卷，避免容器 UID `845` 的 `chown` 破坏宿主机文件权限。
 - **单写入标准库 RCON Broker。** 基于 Python 标准库 `asyncio` 实现 TCP RCON 协议帧封装，完整支持超过 4 KB 的分片响应重组、优先级队列（`control > action > telemetry`）、超时即时关闭套接字防止流污染，以及通过 `EmptyDictAsList` 将 Lua 空表 `{}` 统一转换为 JSON 数组 `[]`。
 - **混合公平玩法与异步 Tick 契约。** 每个智能体操控独立的 `character` 实体，采用 `LuaSurface.request_path` 逐帧碰撞寻路、按 `mining_time` 计时的公平开采与真实合成建造，同时开放有界全局地图与资源扫描（`scan_resources`、`scan_entities`、`check_placement`）和字符串方向映射（`"north"`、`"east"`、`"south"`、`"west"`）。
-- **游戏内与浏览器双观测与运维体系。** 游戏内采用 Factorio 2.0 原生 `LuaRendering`（`LuaRenderObject`、自动淡出对话气泡与 3 秒机器人通讯连线）与 `LuaGui`（`256x192` 画中画视角及 `defines.controllers.remote` 跟随）；浏览器端采用 Factorio 工业暗色主题 TypeScript Vite 控制台，支持任务目标与蜂群控制弹窗、Tab 4 实时日志与 LLM 决策检查器、交互式生成/取消/销毁与地图右键下发指令，并共享单份 `RunLogger` JSONL 日志与 `after_seq` 分页回放。
+- **游戏内与浏览器双观测与运维体系。** 游戏内采用 Factorio 2.0 原生 `LuaRendering`（`LuaRenderObject`、自动淡出对话气泡与 3 秒机器人通讯连线）与 `LuaGui`（`256x192` 画中画视角及 `defines.controllers.remote` 跟随）；浏览器端采用 Factorio 工业暗色主题 TypeScript Vite 控制台，内置全高 `2D Map | DAG Graph | Split` 交互式 SVG 里程碑 DAG 工作区与节点检查抽屉、6 类统一阻塞任务与一键修复队列、右侧栏 `Roster | Comms` 机器人通讯流与指令输入器、顶部任务上下文条与统一任务控制弹窗（CLI 参数、二次确认重置世界与 5 步宏进度条）、Live Logs + LLM 决策检查器，以及严格只读的 `after_seq` 分页回放。
 - **多智能体协同。** 支持单服务器并发运行多个智能体，内置按 `unit_number` 归属统计（`storage.entity_owners`）、带 120 秒心跳 TTL 自动释放的建议/严格区域预约，以及单智能体暂停与人工指令确认闭环。
 
 ## 快速开始
@@ -102,6 +102,7 @@ python scripts/dev.py doctor
 python scripts/reset_world.py
 python -m pytest -m unit -v -W error
 npm --prefix dashboard test
+python scripts/verify_dashboard_browser.py --json
 ```
 
 完整端到端实战教程（含多智能体协同、区域预约、MCP 接入 [docs/mcp-usage.md](docs/mcp-usage.md)、离线回放模式与桌面观战 [docs/setup-server.md](docs/setup-server.md)）请参阅 [docs/run-agents.md](docs/run-agents.md)。
@@ -122,6 +123,9 @@ npm --prefix dashboard test
 | `PR-8` | 确定性 `MilestoneDagReconciler`、`GET/POST /api/dag`（`dag_update`）、`examples/gemini_swarm.py`（`--mode heuristic\|gemini`、`--inject-fault`）与控制台标签页 3（`Milestone DAG`） | `PR-7` | 已完成 |
 | `PR-9` | 长周期控制面（`/api/swarm/control`、`/api/dag/goal`、`/api/swarm/commands`、`/api/telemetry/llm`、`/api/checkpoints`、`/api/drills/*`）、人类实体保护、`scan_water_edges` 与蒸汽发电/自动化预设 | `PR-8` | 已完成 |
 | `PR-10` | 机器人点对点通讯 `message_agent` 与游戏内气泡/3 秒连线（`comms` 事件）、Lua `handle_batch` 玩法白名单、控制台任务弹窗、标签页 4 `Live Logs` + LLM 决策检查器与交互式地图/名单控制 | `PR-9` | 已完成 |
+| `PR-11` | 运维生命周期宏（`/api/world/reset`、`/api/swarm/launch`、`/api/swarm/stop`、`/api/swarm/runner`、5 步 `/api/macros/reset-and-run`）、Lua `scan_buildable_area` 建城规划与游戏内任务 HUD | `PR-10` | 已完成 |
+| `PR-12` | 5 分区前置基地规划与 `green_science` 7 智能体蜂群预设（1.8 MW 蒸汽发电、4 实验室、6+ 组装机、红绿瓶自动化）、`craft_tree` 分片合成与节点级 `RuntimeBlocker` | `PR-11` | 已完成 |
+| `PR-13` | 全高 `2D Map \| DAG Graph \| Split` 交互式 SVG DAG 工作区与节点检查抽屉、6 类统一阻塞修复队列、右侧栏机器人通讯流与指令输入器、任务上下文条与统一任务控制弹窗（CLI 参数与 5 步宏进度条）、无头 Chrome CDP 浏览器端到端验证器（`scripts/verify_dashboard_browser.py`） | `PR-12` | 已完成 |
 
 ## 文档与架构决策记录（ADR）
 

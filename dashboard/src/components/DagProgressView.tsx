@@ -1,26 +1,9 @@
-import { useEffect, useState } from "react";
-import type {
-  DagSnapshot,
-  DashboardMode,
-  DrillKind,
-  MilestoneStatus,
-  SwarmControlState,
-  SwarmControlUpdatePayload,
-} from "../types/events";
-import { PRESET_GOALS } from "./ControlBar";
+import type { DagSnapshot, MilestoneStatus } from "../types/events";
 
 interface DagProgressViewProps {
-  mode?: DashboardMode;
   dagSnapshot: DagSnapshot | null;
   selectedAgentId: string | null;
   onSelectAgent: (agentId: string) => void;
-  swarmControl?: SwarmControlState | null;
-  liveMutationsAllowed?: boolean;
-  onUpdateGoal?: (goal: string, preset?: string) => Promise<boolean>;
-  onUpdateSwarmControl?: (patch: SwarmControlUpdatePayload) => Promise<boolean>;
-  onForceReplan?: () => Promise<boolean>;
-  onSaveCheckpoint?: (name: string) => Promise<boolean>;
-  onTriggerDrill?: (kind: DrillKind) => Promise<boolean>;
 }
 
 const STATUS_ORDER: readonly MilestoneStatus[] = [
@@ -50,151 +33,13 @@ function statusClassName(status: MilestoneStatus): string {
 }
 
 export function DagProgressView({
-  mode = "live",
   dagSnapshot,
   selectedAgentId,
   onSelectAgent,
-  swarmControl = null,
-  liveMutationsAllowed = false,
-  onUpdateGoal,
-  onUpdateSwarmControl,
-  onForceReplan,
-  onSaveCheckpoint,
-  onTriggerDrill,
 }: DagProgressViewProps) {
-  const currentGoal = swarmControl?.goal || dagSnapshot?.goal || "";
-  const [goalInput, setGoalInput] = useState(currentGoal);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    setGoalInput(currentGoal);
-  }, [currentGoal]);
-
-  const isReplay = mode === "replay";
-  const canCommand = !isReplay && liveMutationsAllowed;
-  const disabledTip = isReplay
-    ? "Disabled in Replay mode (read-only)"
-    : !liveMutationsAllowed
-      ? "Disabled while Factorio or bridge is offline"
-      : undefined;
-
-  const llmFrozen = Boolean(swarmControl?.llm_frozen);
-  const policyMode = swarmControl?.policy_mode ?? "heuristic";
-
-  const runCmd = async (fn: () => Promise<boolean> | undefined) => {
-    if (!fn) return;
-    setBusy(true);
-    try {
-      await fn();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const commandBar = (onUpdateGoal || onForceReplan || onTriggerDrill) && (
-    <div className="dag-command-bar" aria-label="Mission Command Bar">
-      <div className="dag-command-row">
-        <input
-          type="text"
-          className="filter-input"
-          style={{ flex: 1, minWidth: "160px", width: "auto" }}
-          placeholder="Live mission goal..."
-          aria-label="Live mission goal"
-          value={goalInput}
-          disabled={!canCommand || busy}
-          onChange={(e) => setGoalInput(e.target.value)}
-        />
-        <button
-          type="button"
-          className="btn-accent"
-          disabled={!canCommand || busy || goalInput.trim().length === 0}
-          title={disabledTip || "Update live goal"}
-          onClick={() => void runCmd(() => onUpdateGoal?.(goalInput.trim()))}
-        >
-          Set Goal
-        </button>
-        <button
-          type="button"
-          className={llmFrozen ? "btn-accent" : "btn-danger"}
-          disabled={!canCommand || busy}
-          title={disabledTip || "Freeze LLM and fall back to heuristic"}
-          onClick={() =>
-            void runCmd(() =>
-              onUpdateSwarmControl?.({
-                llm_frozen: !llmFrozen,
-                policy_mode: !llmFrozen ? "heuristic" : policyMode,
-              }),
-            )
-          }
-        >
-          {llmFrozen ? "Unfreeze LLM" : "Freeze LLM"}
-        </button>
-        <button
-          type="button"
-          className="btn-info"
-          disabled={!canCommand || busy}
-          title={disabledTip || "Force coordinator replan"}
-          onClick={() => void runCmd(() => onForceReplan?.())}
-        >
-          Force Replan
-        </button>
-        <button
-          type="button"
-          disabled={!canCommand || busy}
-          title={disabledTip || "Save Factorio checkpoint"}
-          onClick={() =>
-            void runCmd(() =>
-              onSaveCheckpoint?.(`dag-v${dagSnapshot?.dag_version ?? 1}`),
-            )
-          }
-        >
-          Checkpoint
-        </button>
-        <button
-          type="button"
-          className="btn-danger"
-          disabled={!canCommand || busy}
-          title={disabledTip || "Trigger furnace_loss drill"}
-          onClick={() => void runCmd(() => onTriggerDrill?.("furnace_loss"))}
-        >
-          Furnace Drill
-        </button>
-        <button
-          type="button"
-          className="btn-danger"
-          disabled={!canCommand || busy}
-          title={disabledTip || "Trigger power_outage drill"}
-          onClick={() => void runCmd(() => onTriggerDrill?.("power_outage"))}
-        >
-          Power Drill
-        </button>
-      </div>
-      <div className="dag-preset-row">
-        {PRESET_GOALS.map((item) => (
-          <button
-            key={item.preset}
-            type="button"
-            className={`preset-chip${
-              swarmControl?.preset === item.preset ? " is-active" : ""
-            }`}
-            disabled={!canCommand || busy}
-            title={disabledTip || item.goal}
-            onClick={() => {
-              setGoalInput(item.goal);
-              void runCmd(() => onUpdateGoal?.(item.goal, item.preset));
-            }}
-          >
-            {item.label}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-
   if (!dagSnapshot || dagSnapshot.nodes.length === 0) {
     return (
       <div className="dag-panel" role="tabpanel" aria-label="Milestone DAG">
-        {commandBar}
         <div className="empty-state-box" role="status">
           No Milestone DAG active yet. Start examples/gemini_swarm.py to visualize live DAG progress.
         </div>
@@ -206,7 +51,6 @@ export function DagProgressView({
 
   return (
     <div className="dag-panel" role="tabpanel" aria-label="Milestone DAG">
-      {commandBar}
       <div className="dag-header">
         <div className="dag-header-meta">
           <span className="dag-version-pill mono">DAG v{dagSnapshot.dag_version}</span>

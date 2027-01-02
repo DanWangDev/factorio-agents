@@ -2,16 +2,24 @@ import type { AnomalyItem, DashboardMode } from "../types/events";
 
 interface AnomalyStripProps {
   anomalies: AnomalyItem[];
+  blockedCount?: number;
   mode: DashboardMode;
   onJump: (anomaly: AnomalyItem) => void;
+  onFocusBlockedQueue?: () => void;
 }
 
-export function AnomalyStrip({ anomalies, mode, onJump }: AnomalyStripProps) {
-  if (anomalies.length === 0) {
+export function AnomalyStrip({
+  anomalies,
+  blockedCount = 0,
+  mode,
+  onJump,
+  onFocusBlockedQueue,
+}: AnomalyStripProps) {
+  if (anomalies.length === 0 && blockedCount === 0) {
     return null;
   }
 
-  const hasError = anomalies.some((item) => item.severity === "error");
+  const hasError = anomalies.some((item) => item.severity === "error") || blockedCount > 0;
 
   return (
     <section
@@ -19,9 +27,23 @@ export function AnomalyStrip({ anomalies, mode, onJump }: AnomalyStripProps) {
       role="region"
       aria-label="Active anomalies and alerts"
     >
-      <span className="anomaly-title">
-        {hasError ? "Alerts" : "Notices"} ({anomalies.length})
-      </span>
+      {blockedCount > 0 && (
+        <button
+          type="button"
+          className="blocked-attention-pill mono"
+          onClick={onFocusBlockedQueue}
+          aria-label={`Open Blocked Queue with ${blockedCount} active blockers`}
+        >
+          ● {blockedCount} Blocked
+        </button>
+      )}
+
+      {anomalies.length > 0 && (
+        <span className="anomaly-title">
+          {hasError ? "Alerts" : "Notices"} ({anomalies.length})
+        </span>
+      )}
+
       {anomalies.map((item) => (
         <div key={item.id} className={`anomaly-chip sev-${item.severity}`}>
           <strong className="mono">{item.code}</strong>

@@ -18,6 +18,7 @@ interface LiveMapCanvasProps {
   landmarks: Landmark[];
   reservations?: ReservationRecord[];
   activeComms?: CommEventFlash[];
+  focusedComm?: CommEventFlash | null;
   trails: Record<string, Position[]>;
   selectedAgentId: string | null;
   onSelectAgent: (agentId: string | null) => void;
@@ -83,6 +84,7 @@ export function LiveMapCanvas({
   landmarks,
   reservations = [],
   activeComms = [],
+  focusedComm = null,
   trails,
   selectedAgentId,
   onSelectAgent,
@@ -412,7 +414,31 @@ export function LiveMapCanvas({
       }
     }
 
-    // Spatial landmarks (resource patches & placed entities)
+    // Spatial landmarks (resource patches & placed entities) with label collision avoidance
+    const occupiedLabelRects: Array<{ x: number; y: number; w: number; h: number }> = [
+      { x: origin.x + 4, y: origin.y - 16, w: 38, h: 14 },
+    ];
+    const rectsOverlap = (
+      a: { x: number; y: number; w: number; h: number },
+      b: { x: number; y: number; w: number; h: number },
+    ) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+
+    // Pre-reserve agent nameplate rects so landmark labels never paint behind/over agent names
+    for (const agent of agents) {
+      const pt = worldToScreen(agent.position.x, agent.position.y, camera);
+      const radius = agent.parent_agent_id ? 6 : 8;
+      const label = agent.parent_agent_id ? `${agent.id} [${agent.role}]` : agent.id;
+      ctx.font = '600 11px "JetBrains Mono", Consolas, monospace';
+      const boxW = ctx.measureText(label).width + 12;
+      const boxH = 18;
+      occupiedLabelRects.push({
+        x: Math.round(pt.x - boxW / 2) - 2,
+        y: Math.round(pt.y - radius - boxH - 6) - 2,
+        w: boxW + 4,
+        h: boxH + 4,
+      });
+    }
+
     for (const lm of landmarks) {
       const pt = worldToScreen(lm.x, lm.y, camera);
       if (pt.x < -40 || pt.x > width + 40 || pt.y < -40 || pt.y > height + 40) {
@@ -447,8 +473,13 @@ export function LiveMapCanvas({
 
       if (camera.scale >= 5) {
         ctx.font = '10px "JetBrains Mono", Consolas, monospace';
-        ctx.fillStyle = "rgba(230, 237, 243, 0.72)";
-        ctx.fillText(lm.name, pt.x + 8, pt.y + 3);
+        const tw = ctx.measureText(lm.name).width;
+        const candidate = { x: pt.x + 6, y: pt.y - 7, w: tw + 6, h: 13 };
+        if (!occupiedLabelRects.some((r) => rectsOverlap(r, candidate))) {
+          occupiedLabelRects.push(candidate);
+          ctx.fillStyle = "rgba(230, 237, 243, 0.72)";
+          ctx.fillText(lm.name, pt.x + 8, pt.y + 3);
+        }
       }
     }
 
@@ -583,10 +614,18 @@ export function LiveMapCanvas({
       ctx.fillText(label, boxX + 6, boxY + 12.5);
     }
 
-    // Transient 3-second inter-bot communication lines + mini speech bubbles (Live & Replay)
-    if (activeComms.length > 0) {
+    // Transient 3-second inter-bot communication lines + vertically staggered mini speech bubbles
+    const commsToRender: CommEventFlash[] = focusedComm
+      ? [
+          ...activeComms.filter((c) => c.id !== focusedComm.id),
+          focusedComm,
+        ]
+      : activeComms;
+    if (commsToRender.length > 0) {
       const agentById = new Map(agents.map((a) => [a.id, a]));
-      for (const comm of activeComms) {
+      const placedBubbles: Array<{ x: number; y: number; w: number; h: number }> = [];
+      for (const comm of commsToRender) {
+        const isFocused = focusedComm !== null && comm.id === focusedComm.id;
         const fromPos = agentById.get(comm.fromAgentId)?.position ?? comm.fromPosition;
         const toPos = comm.toAgentId
           ? (agentById.get(comm.toAgentId)?.position ?? comm.toPosition)
@@ -597,9 +636,9 @@ export function LiveMapCanvas({
         ctx.save();
         if (comm.commKind === "direct" && toPos) {
           const toPt = worldToScreen(toPos.x, toPos.y, camera);
-          ctx.strokeStyle = comm.color;
-          ctx.lineWidth = 2.6;
-          ctx.globalAlpha = 0.9;
+          ctx.strokeStyle = isFocused ? "#E89B2D" : comm.color;
+          ctx.lineWidth = isFocused ? 3.4 : 2.6;
+          ctx.globalAlpha = isFocused ? 1 : 0.9;
           ctx.beginPath();
           ctx.moveTo(fromPt.x, fromPt.y);
           ctx.lineTo(toPt.x, toPt.y);
@@ -609,7 +648,7 @@ export function LiveMapCanvas({
           const mx = (fromPt.x + toPt.x) / 2;
           const my = (fromPt.y + toPt.y) / 2;
           const angle = Math.atan2(toPt.y - fromPt.y, toPt.x - fromPt.x);
-          ctx.fillStyle = comm.color;
+          ctx.fillStyle = isFocused ? "#E89B2D" : comm.color;
           ctx.beginPath();
           ctx.moveTo(mx + Math.cos(angle) * 6, my + Math.sin(angle) * 6);
           ctx.lineTo(mx + Math.cos(angle + 2.5) * 6, my + Math.sin(angle + 2.5) * 6);
@@ -626,15 +665,24 @@ export function LiveMapCanvas({
         ctx.font = '600 10px "JetBrains Mono", Consolas, monospace';
         const bw = ctx.measureText(bubbleText).width + 10;
         const bh = 16;
-        const bx = Math.round(fromPt.x - bw / 2);
-        const by = Math.round(fromPt.y - 46);
-        ctx.globalAlpha = 0.92;
+        const bx = Math.max(6, Math.min(width - bw - 6, Math.round(fromPt.x - bw / 2)));
+        let by = Math.round(fromPt.y - 46);
+        // Vertical staggering so overlapping speech bubbles never collide
+        for (let tries = 0; tries < 6; tries += 1) {
+          const rect = { x: bx, y: by, w: bw, h: bh };
+          if (!placedBubbles.some((b) => rectsOverlap(b, rect))) {
+            break;
+          }
+          by -= bh + 4;
+        }
+        placedBubbles.push({ x: bx, y: by, w: bw, h: bh });
+        ctx.globalAlpha = 0.94;
         ctx.fillStyle = "#161920";
         ctx.fillRect(bx, by, bw, bh);
-        ctx.strokeStyle = comm.color;
-        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = isFocused ? "#E89B2D" : comm.color;
+        ctx.lineWidth = isFocused ? 1.8 : 1.2;
         ctx.strokeRect(bx, by, bw, bh);
-        ctx.fillStyle = comm.color;
+        ctx.fillStyle = isFocused ? "#FFD38A" : comm.color;
         ctx.fillText(bubbleText, bx + 5, by + 11.5);
         ctx.restore();
       }
@@ -654,28 +702,33 @@ export function LiveMapCanvas({
       ctx.restore();
     }
 
-    // Bottom-right scale indicator (tiles)
+    // Bottom-right scale indicator (tiles) — measured against label width so it never clips
     const barTiles = camera.scale >= 12 ? 8 : camera.scale >= 4 ? 16 : 32;
     const barPx = barTiles * camera.scale;
-    const bx = width - barPx - 16;
+    const scaleLabel = `${barTiles} tiles (Y-down)`;
+    ctx.font = '10px "JetBrains Mono", Consolas, monospace';
+    const labelW = ctx.measureText(scaleLabel).width;
+    const rightEdge = width - 16;
+    const barStartX = Math.max(12, rightEdge - barPx);
+    const labelX = Math.max(12, rightEdge - Math.max(barPx, labelW));
     const by = height - 16;
     ctx.strokeStyle = "#8B949E";
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.moveTo(bx, by - 4);
-    ctx.lineTo(bx, by);
-    ctx.lineTo(bx + barPx, by);
-    ctx.lineTo(bx + barPx, by - 4);
+    ctx.moveTo(barStartX, by - 4);
+    ctx.lineTo(barStartX, by);
+    ctx.lineTo(rightEdge, by);
+    ctx.lineTo(rightEdge, by - 4);
     ctx.stroke();
     ctx.fillStyle = "#9AA4B2";
-    ctx.font = '10px "JetBrains Mono", Consolas, monospace';
-    ctx.fillText(`${barTiles} tiles (Y-down)`, bx, by - 6);
+    ctx.fillText(scaleLabel, labelX, by - 6);
 
     ctx.restore();
   }, [
     activeComms,
     agents,
     camera,
+    focusedComm,
     landmarks,
     pingFrame,
     pingRing,
@@ -1036,6 +1089,51 @@ export function LiveMapCanvas({
                     {spd}x
                   </button>
                 ))}
+              </div>
+
+              <div className="window-pills" role="group" aria-label="Replay quick phase jumps">
+                <button
+                  type="button"
+                  disabled={replayTotalEvents === 0}
+                  onClick={() => onSeekIndex(0)}
+                  title="Jump to start of run"
+                >
+                  Start
+                </button>
+                {scrubberMarkers.find((m) => m.kind === "dag_update") && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const m = scrubberMarkers.find((mk) => mk.kind === "dag_update");
+                      if (m) onSeekSeq(m.seq);
+                    }}
+                    title="Jump to first DAG update"
+                  >
+                    First DAG
+                  </button>
+                )}
+                {scrubberMarkers.find((m) => m.kind === "error" || m.kind === "alert") && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const m = scrubberMarkers.find(
+                        (mk) => mk.kind === "error" || mk.kind === "alert",
+                      );
+                      if (m) onSeekSeq(m.seq);
+                    }}
+                    title="Jump to first error or alert"
+                  >
+                    First Alert
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={replayTotalEvents === 0}
+                  onClick={() => onSeekIndex(Math.max(0, replayTotalEvents - 1))}
+                  title="Jump to end of run"
+                >
+                  End
+                </button>
               </div>
             </div>
 

@@ -6,17 +6,26 @@ import type {
   DrillKind,
   HealthStatus,
   LlmSummary,
+  MacroStatus,
   Position,
   ReservationArea,
   ReservationRecord,
+  ResetAndRunMacroRequest,
   RunEventsPage,
   RunIndex,
+  RunMetadataRecord,
+  RunMetadataRequest,
   RunSummary,
   SpawnAgentPayload,
   SwarmCommandKind,
   SwarmControlState,
   SwarmControlUpdatePayload,
+  SwarmLaunchRequest,
+  SwarmRunnerStatus,
+  SwarmStopRequest,
   TelemetrySnapshot,
+  WorldResetRequest,
+  WorldResetResponse,
 } from "../types/events";
 import { canMutateLiveServer, normalizeDagSnapshot } from "./replay";
 
@@ -140,6 +149,34 @@ export function fetchRunEvents(
   const query = params.toString();
   const path = `/api/runs/${encodeURIComponent(runId)}/events${query ? `?${query}` : ""}`;
   return requestJson<RunEventsPage>(path, { method: "GET" }, fetchImpl);
+}
+
+export function fetchRunMetadata(
+  runId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<RunMetadataRecord> {
+  return requestJson<RunMetadataRecord>(
+    `/api/runs/${encodeURIComponent(runId)}/metadata`,
+    { method: "GET" },
+    fetchImpl,
+  );
+}
+
+export async function upsertRunMetadata(
+  runId: string,
+  payload: RunMetadataRequest,
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<RunMetadataRecord> {
+  assertLiveMutationAllowed(mode, `upsertRunMetadata(${runId})`);
+  return requestJson<RunMetadataRecord>(
+    `/api/runs/${encodeURIComponent(runId)}/metadata`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
 }
 
 export async function pauseAgent(
@@ -281,6 +318,105 @@ export async function enqueueSwarmCommand(
       method: "POST",
       body: JSON.stringify(payload),
     },
+    fetchImpl,
+  );
+}
+
+export function retryDagNode(
+  nodeId: string,
+  mode: DashboardMode,
+  note = "Operator retried node from dashboard",
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ command_id: string; command: SwarmCommandKind; status: string }> {
+  return enqueueSwarmCommand("retry_node", { node_id: nodeId, note }, mode, fetchImpl);
+}
+
+export function resetBot(
+  agentId: string,
+  mode: DashboardMode,
+  note = "Operator reset bot from dashboard",
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ command_id: string; command: SwarmCommandKind; status: string }> {
+  return enqueueSwarmCommand("reset_bot", { agent_id: agentId, note }, mode, fetchImpl);
+}
+
+export function fetchSwarmRunner(
+  fetchImpl: typeof fetch = fetch,
+): Promise<SwarmRunnerStatus> {
+  return requestJson<SwarmRunnerStatus>("/api/swarm/runner", { method: "GET" }, fetchImpl);
+}
+
+export async function resetFactorioWorld(
+  payload: WorldResetRequest,
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<WorldResetResponse> {
+  assertLiveMutationAllowed(mode, "resetFactorioWorld");
+  return requestJson<WorldResetResponse>(
+    "/api/world/reset",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
+}
+
+export async function launchSwarm(
+  payload: SwarmLaunchRequest,
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<SwarmRunnerStatus> {
+  assertLiveMutationAllowed(mode, "launchSwarm");
+  return requestJson<SwarmRunnerStatus>(
+    "/api/swarm/launch",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
+}
+
+export async function stopSwarm(
+  payload: SwarmStopRequest,
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<SwarmRunnerStatus> {
+  assertLiveMutationAllowed(mode, "stopSwarm");
+  return requestJson<SwarmRunnerStatus>(
+    "/api/swarm/stop",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
+}
+
+export async function startResetAndRunMacro(
+  payload: ResetAndRunMacroRequest,
+  mode: DashboardMode,
+  fetchImpl: typeof fetch = fetch,
+): Promise<MacroStatus> {
+  assertLiveMutationAllowed(mode, "startResetAndRunMacro");
+  return requestJson<MacroStatus>(
+    "/api/macros/reset-and-run",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
+}
+
+export function fetchMacroStatus(
+  macroId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<MacroStatus> {
+  return requestJson<MacroStatus>(
+    `/api/macros/${encodeURIComponent(macroId)}`,
+    { method: "GET" },
     fetchImpl,
   );
 }

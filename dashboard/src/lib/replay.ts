@@ -48,7 +48,7 @@ export const ALL_LOG_KINDS = [
 ] as const;
 
 export const DEFAULT_LOG_KINDS: readonly string[] = ALL_LOG_KINDS.filter(
-  (kind) => kind !== "telemetry",
+  (kind) => kind !== "telemetry" && kind !== "map_landmark",
 );
 
 export interface ParsedJsonlResult {
@@ -289,6 +289,31 @@ export function normalizeDagSnapshot(raw: unknown): DagSnapshot | null {
         typeof n.degraded_reason === "string" && n.degraded_reason.length > 0
           ? n.degraded_reason
           : null,
+      blocker:
+        n.blocker && typeof n.blocker === "object" && !Array.isArray(n.blocker)
+          ? {
+              code:
+                typeof (n.blocker as Record<string, unknown>).code === "string"
+                  ? String((n.blocker as Record<string, unknown>).code)
+                  : "BLOCKER",
+              message:
+                typeof (n.blocker as Record<string, unknown>).message === "string"
+                  ? String((n.blocker as Record<string, unknown>).message)
+                  : "",
+              agent_id:
+                typeof (n.blocker as Record<string, unknown>).agent_id === "string"
+                  ? String((n.blocker as Record<string, unknown>).agent_id)
+                  : null,
+              since_ts_ms:
+                typeof (n.blocker as Record<string, unknown>).since_ts_ms === "number"
+                  ? Number((n.blocker as Record<string, unknown>).since_ts_ms)
+                  : 0,
+              retry_count:
+                typeof (n.blocker as Record<string, unknown>).retry_count === "number"
+                  ? Number((n.blocker as Record<string, unknown>).retry_count)
+                  : 0,
+            }
+          : null,
       blocked_by: Array.isArray(n.blocked_by)
         ? n.blocked_by.filter((b): b is string => typeof b === "string")
         : [],
@@ -347,6 +372,13 @@ export function normalizeDagSnapshot(raw: unknown): DagSnapshot | null {
   return {
     dag_version: typeof obj.dag_version === "number" ? obj.dag_version : 1,
     goal: typeof obj.goal === "string" ? obj.goal : "",
+    preset: typeof obj.preset === "string" && obj.preset.length > 0 ? obj.preset : null,
+    mode: typeof obj.mode === "string" && obj.mode.length > 0 ? obj.mode : null,
+    runner_state:
+      typeof obj.runner_state === "string" && obj.runner_state.length > 0
+        ? obj.runner_state
+        : null,
+    map_seed: typeof obj.map_seed === "number" ? obj.map_seed : null,
     coordinator_llm_calls:
       typeof obj.coordinator_llm_calls === "number" ? obj.coordinator_llm_calls : 0,
     tick: typeof obj.tick === "number" ? obj.tick : 0,
@@ -403,6 +435,7 @@ export function extractTelemetrySnapshot(payload: Record<string, unknown>, fallb
   return {
     tick: typeof payload.tick === "number" ? payload.tick : fallbackTick,
     ups: typeof payload.ups === "number" ? payload.ups : 60,
+    map_seed: typeof payload.map_seed === "number" ? payload.map_seed : null,
     overlay_enabled: typeof payload.overlay_enabled === "boolean" ? payload.overlay_enabled : true,
     agents,
     landmarks: rawLandmarks as TelemetrySnapshot["landmarks"],
@@ -425,6 +458,9 @@ export function extractTelemetrySnapshot(payload: Record<string, unknown>, fallb
     research: {
       current_research: typeof rawResearch.current_research === "string" ? rawResearch.current_research : null,
       research_progress: typeof rawResearch.research_progress === "number" ? rawResearch.research_progress : 0,
+      completed_technologies: Array.isArray(rawResearch.completed_technologies)
+        ? rawResearch.completed_technologies.filter((t): t is string => typeof t === "string")
+        : [],
     },
   };
 }
@@ -453,10 +489,56 @@ export function describeEvent(event: EventEnvelope): string {
       ) {
         return `directive ${payload.status}`;
       }
+      if (action === "swarm_command_queued" || action === "command_queued") {
+        const cmd = typeof payload.command === "string" ? payload.command : "command";
+        const target =
+          (typeof payload.node_id === "string" && payload.node_id) ||
+          (typeof payload.agent_id === "string" && payload.agent_id) ||
+          "";
+        const note = typeof payload.note === "string" && payload.note ? ` — ${payload.note}` : "";
+        return target ? `${cmd} (${target})${note}` : `${cmd}${note}`;
+      }
+      if (
+        action === "swarm_command_acknowledged" ||
+        action === "swarm_command_failed" ||
+        action === "command_completed"
+      ) {
+        const cmd = typeof payload.command === "string" ? payload.command : "command";
+        const status = typeof payload.status === "string" ? payload.status : "completed";
+        const note = typeof payload.note === "string" && payload.note ? ` — ${payload.note}` : "";
+        return `${cmd} ${status}${note}`;
+      }
+      if (action === "macro_progress") {
+        const step = typeof payload.step === "string" ? payload.step : "macro";
+        const status = typeof payload.step_status === "string" ? payload.step_status : "running";
+        return `macro ${step}: ${status}`;
+      }
+      if (action === "goal_updated" && typeof payload.goal === "string") {
+        return `goal updated: ${payload.goal}`;
+      }
       if (action === "overlay" && typeof payload.enabled === "boolean") {
         return `overlay ${payload.enabled ? "on" : "off"}`;
       }
       return action;
+    }
+    case "world_event": {
+      const subtype = typeof payload.subtype === "string" && payload.subtype ? payload.subtype : null;
+      if (subtype) {
+        const entity =
+          typeof payload.entity_name === "string" && payload.entity_name ? payload.entity_name : "";
+        const msg = typeof payload.message === "string" && payload.message ? payload.message : "";
+        const code = typeof payload.code === "string" && payload.code ? payload.code : "";
+        const detail = [entity, msg || code].filter(Boolean).join(" — ");
+        return detail ? `${subtype}: ${detail}` : subtype;
+      }
+      const fallback =
+        (typeof payload.event === "string" && payload.event) ||
+        (typeof payload.type === "string" && payload.type) ||
+        (typeof payload.code === "string" && payload.code) ||
+        (typeof payload.message === "string" && payload.message) ||
+        (typeof payload.name === "string" && payload.name) ||
+        "";
+      return fallback ? `world_event: ${fallback}` : "world_event (event)";
     }
     case "error": {
       const code = typeof payload.code === "string" ? payload.code : "ERROR";
@@ -865,6 +947,7 @@ export function flattenAgentTree(nodes: AgentTreeNode[]): AgentSummary[] {
 export function reconstructStateAtIndex(
   timeline: ReplayTimeline,
   targetIndex: number,
+  liveNowMs?: number,
 ): ReconstructedState {
   const total = timeline.events.length;
   if (total === 0 || targetIndex < 0) {
@@ -1089,9 +1172,12 @@ export function reconstructStateAtIndex(
       ev.kind !== "llm_call" &&
       anomalies.length < 6
     ) {
+      const classified = classifyEventSeverity(ev);
+      const anomalySev: AnomalyItem["severity"] =
+        classified === "error" ? "error" : classified === "warn" ? "warning" : "info";
       anomalies.push({
         id: `ext-${ev.seq}`,
-        severity: "info",
+        severity: anomalySev,
         agentId: ev.agent_id,
         seq: ev.seq,
         tick: ev.tick,
@@ -1132,7 +1218,8 @@ export function reconstructStateAtIndex(
     clampedIdx,
     snapshot,
     currentTick,
-    cursorEvent.ts_ms,
+    liveNowMs !== undefined ? liveNowMs : cursorEvent.ts_ms,
+    liveNowMs !== undefined,
   );
   const eventsUpToCursor =
     clampedIdx === total - 1 ? timeline.events : timeline.events.slice(0, clampedIdx + 1);
@@ -1177,6 +1264,7 @@ export function extractActiveComms(
   snapshot: TelemetrySnapshot | null,
   currentTick: number,
   currentTsMs: number,
+  strictWallClockExpiry = false,
 ): CommEventFlash[] {
   if (timeline.commsIndices.length === 0) {
     return [];
@@ -1200,7 +1288,12 @@ export function extractActiveComms(
     const msDelta = currentTsMs - ev.ts_ms;
     const withinTick = ev.tick > 0 && currentTick >= ev.tick && tickDelta <= COMM_FLASH_WINDOW_TICKS;
     const withinMs = ev.ts_ms > 0 && currentTsMs >= ev.ts_ms && msDelta <= COMM_FLASH_WINDOW_MS;
-    if (!withinTick && !withinMs) {
+    if (strictWallClockExpiry && ev.ts_ms > 0) {
+      // In Live mode, expire flashes by live clockMs even when simulation ticks are paused!
+      if (msDelta > COMM_FLASH_WINDOW_MS) {
+        break;
+      }
+    } else if (!withinTick && !withinMs) {
       if (tickDelta > COMM_FLASH_WINDOW_TICKS && msDelta > COMM_FLASH_WINDOW_MS) {
         break;
       }
@@ -1254,15 +1347,47 @@ export function classifyEventSeverity(event: EventEnvelope): "error" | "warn" | 
     return "info";
   }
   if (event.kind === "alert") {
-    const sev = typeof event.payload.severity === "string" ? event.payload.severity : "";
-    return sev === "critical" || sev === "error" ? "error" : "warn";
+    const sev = typeof event.payload.severity === "string" ? event.payload.severity.toLowerCase() : "";
+    const itype =
+      typeof event.payload.incident_type === "string" ? event.payload.incident_type : "";
+    if (
+      sev === "critical" ||
+      sev === "error" ||
+      itype === "SECTOR_ATTACKED" ||
+      itype === "ENTITY_LOST" ||
+      itype === "POWER_OUTAGE"
+    ) {
+      return "error";
+    }
+    return "warn";
   }
   if (event.kind === "world_event") {
+    const sev = typeof event.payload.severity === "string" ? event.payload.severity.toLowerCase() : "";
+    if (sev === "critical" || sev === "error") return "error";
+    if (sev === "warn" || sev === "warning") return "warn";
     const sub = typeof event.payload.subtype === "string" ? event.payload.subtype : "";
-    if (sub === "entity_died" || sub === "task_failed") return "error";
-    if (sub === "entity_damaged" || sub === "reflex_retreat") return "warn";
+    if (sub === "entity_died" || sub === "task_failed" || sub === "agent_died" || sub === "path_failed") {
+      return "error";
+    }
+    if (sub === "entity_damaged" || sub === "reflex_retreat" || sub === "stuck") {
+      return "warn";
+    }
   }
   return "info";
+}
+
+export function findFirstActiveEventIndex(events: EventEnvelope[]): number {
+  if (events.length === 0) return -1;
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i];
+    if (ev.kind === "dag_update" || ev.kind === "agent_action" || ev.kind === "comms") {
+      return i;
+    }
+    if (ev.kind === "telemetry" && Array.isArray(ev.payload?.agents) && ev.payload.agents.length > 0) {
+      return i;
+    }
+  }
+  return 0;
 }
 
 export function filterLogEvents(
