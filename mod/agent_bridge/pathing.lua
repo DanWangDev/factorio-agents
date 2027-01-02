@@ -9,6 +9,7 @@ local M = {}
 local MAX_PATH_RETRIES = 3
 local RETRY_BACKOFF_TICKS = 15
 local MAX_STUCK_REPATHS = 3
+local MAX_ESCAPE_TICKS = 3
 local REPATH_COOLDOWN_TICKS = 15
 local OVERLAY_REDRAW_INTERVAL = 12
 local DEFAULT_RUNNING_SPEED = 0.15
@@ -170,13 +171,13 @@ local function resolve_non_overlapping_pos(surface, char, pos, force)
   local ok, clear_pos = pcall(function()
     return surface.find_non_colliding_position("character", pos, 4, 0.25)
   end)
-  if ok and clear_pos then
+  if ok and clear_pos and distance_2d(pos, clear_pos) > 1e-3 then
     return { x = clear_pos.x, y = clear_pos.y }, true
   end
   return pos, false
 end
 
-local function submit_path_request(agent, task_id, goal, radius, retries, force_clear_start)
+local function submit_path_request(agent, task_id, goal, radius, retries, force_clear_start, require_clear_start)
   local char = agent.entity
   if not char or not char.valid then
     return nil
@@ -186,6 +187,9 @@ local function submit_path_request(agent, task_id, goal, radius, retries, force_
   local used_clear_start = false
   if force_clear_start or has_overlapping_character(surface, char, start_pos) then
     start_pos, used_clear_start = resolve_non_overlapping_pos(surface, char, start_pos, force_clear_start)
+  end
+  if require_clear_start and not used_clear_start then
+    return nil
   end
   local goal_pos = goal
   local used_clear_goal = false
@@ -217,6 +221,7 @@ local function submit_path_request(agent, task_id, goal, radius, retries, force_
       radius = radius,
       retries = retries or 0,
       used_clear_start = used_clear_start,
+      tried_clear_start = used_clear_start or (force_clear_start == true),
       clear_start = used_clear_start and { x = start_pos.x, y = start_pos.y } or nil,
     }
   end
@@ -227,12 +232,12 @@ function M.is_step_blocked(char, next_pos)
   local surface = char.surface
   local ok_tile, tile_blocked = pcall(function()
     local tile = surface.get_tile(math.floor(next_pos.x), math.floor(next_pos.y))
-    if tile and tile.valid and tile.collides_with("player") then
+    if not (tile and tile.valid) or tile.collides_with("player") then
       return true
     end
     return false
   end)
-  if ok_tile and tile_blocked then
+  if not ok_tile or tile_blocked then
     return true
   end
 
@@ -328,6 +333,7 @@ function M.start_move_to(agent, goal, radius)
     progress = 0.0,
     waypoint_index = 1,
     repaths = 0,
+    escape_ticks_used = 0,
     last_repath_tick = 0,
     last_overlay_tick = 0,
   }
@@ -393,7 +399,7 @@ function M.on_path_finished(event)
     local total_len = 0
     local prev = agent.entity.position
     if req.clear_start then
-      local cs = { x = req.clear_start.x, y = req.clear_start.y }
+      local cs = { x = req.clear_start.x, y = req.clear_start.y, is_escape = true }
       total_len = total_len + distance_2d(prev, cs)
       waypoints[#waypoints + 1] = cs
       prev = cs
@@ -444,8 +450,8 @@ function M.on_path_finished(event)
     return
   end
 
-  if not req.used_clear_start then
-    local retry_req = submit_path_request(agent, req.task_id, req.goal, req.radius, req.retries or 0, true)
+  if not req.tried_clear_start then
+    local retry_req = submit_path_request(agent, req.task_id, req.goal, req.radius, req.retries or 0, true, true)
     if retry_req then
       task.request_id = retry_req
       return
@@ -562,15 +568,23 @@ function M.on_tick(tick)
                 y = pos.y + (dy / seg_dist) * step,
               }
 
-              -- Allow escaping a corner-graze when the current position is already overlapping an entity box,
-              -- while still rejecting any step into water or from a clear tile into an obstacle.
+              -- Allow a strictly bounded escape (max MAX_ESCAPE_TICKS ticks) ONLY when stepping
+              -- out of a corner-graze toward a verified clear_start escape tile, failing CLOSED
+              -- on tile lookup errors or impassable/water tiles.
               local step_blocked = M.is_step_blocked(char, next_pos)
-              if step_blocked and M.is_step_blocked(char, pos) then
+              if
+                step_blocked
+                and wp.is_escape == true
+                and (task.escape_ticks_used or 0) < MAX_ESCAPE_TICKS
+                and M.is_step_blocked(char, pos)
+                and not M.is_step_blocked(char, wp)
+              then
                 local ok_wt, hits_water = pcall(function()
                   local tile = char.surface.get_tile(math.floor(next_pos.x), math.floor(next_pos.y))
-                  return tile and tile.valid and tile.collides_with("player")
+                  return not (tile and tile.valid) or tile.collides_with("player")
                 end)
-                if not (ok_wt and hits_water) then
+                if ok_wt and not hits_water then
+                  task.escape_ticks_used = (task.escape_ticks_used or 0) + 1
                   step_blocked = false
                 end
               end

@@ -289,4 +289,127 @@ async def test_watchdog_lock_synchronization_path_backoff_and_runtime_blocker() 
     )
     assert runner._effective_policy_mode == "heuristic"
     assert control_updates and control_updates[-1]["effective_policy_mode"] == "heuristic"
+    assert control_updates[-1]["llm_frozen"] is True
     assert node.blocker is not None and node.blocker.code == "ClientError"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_llm_client_failure_not_unfrozen_by_poll_control_plane_or_ws_listener() -> None:
+    mod = _load_gemini_swarm_module()
+    runner = mod.GeminiSwarmRunner(preset="green_science", mode="heuristic")
+    runner._effective_policy_mode = "gemini"
+    runner.state.llm_frozen = False
+
+    control_state: dict[str, Any] = {
+        "goal": runner.goal,
+        "goal_version": 1,
+        "policy_mode": "gemini",
+        "effective_policy_mode": "gemini",
+        "llm_frozen": False,
+    }
+    updates: list[dict[str, Any]] = []
+
+    class _ControlPlaneClient:
+        async def publish_dag_snapshot(self, snap: Any) -> dict[str, Any]:
+            return snap.model_dump() if hasattr(snap, "model_dump") else dict(snap)
+
+        async def update_swarm_control(self, **kw: Any) -> dict[str, Any]:
+            updates.append(dict(kw))
+            control_state.update(kw)
+            return dict(control_state)
+
+        async def get_swarm_control(self) -> dict[str, Any]:
+            return dict(control_state)
+
+        async def list_swarm_commands(self, **_kw: Any) -> list[dict[str, Any]]:
+            return []
+
+        async def stream_events(self) -> Any:
+            # 1. Stale/racing event arriving with policy_mode="gemini", llm_frozen=False
+            yield {
+                "seq": 1,
+                "kind": "control",
+                "payload": {
+                    "action": "swarm_control_updated",
+                    "control": {
+                        "policy_mode": "gemini",
+                        "effective_policy_mode": "gemini",
+                        "llm_frozen": False,
+                    },
+                },
+            }
+            # 2. Updated control event reflecting fallback
+            yield {
+                "seq": 2,
+                "kind": "control",
+                "payload": {
+                    "action": "swarm_control_updated",
+                    "control": dict(control_state),
+                },
+            }
+
+    client = _ControlPlaneClient()
+    await runner._handle_llm_client_failure(
+        client,
+        "iron-1",
+        "M1a_iron_bootstrap",
+        "ClientError",
+        "403 API key invalid",
+    )
+    assert updates and updates[-1]["effective_policy_mode"] == "heuristic"
+    assert updates[-1]["llm_frozen"] is True
+    assert runner._is_llm_effectively_frozen() is True
+
+    # Polling control plane (even if a stale response had llm_frozen=False) must NOT unfreeze LLM
+    await runner._poll_control_plane(client)
+    assert runner.state.llm_frozen is True
+    assert runner._is_llm_effectively_frozen() is True
+
+    control_state["llm_frozen"] = False
+    control_state["effective_policy_mode"] = "gemini"
+    await runner._poll_control_plane(client)
+    assert runner.state.llm_frozen is True
+    assert runner._is_llm_effectively_frozen() is True
+
+    # WS listener events with policy_mode="gemini" and llm_frozen=False must NOT unfreeze LLM
+    await runner._ws_listener(client)
+    assert runner.state.llm_frozen is True
+    assert runner._is_llm_effectively_frozen() is True
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_refresh_electric_connectivity_reports_none_for_disconnected_second_steam_engine() -> None:
+    mod = _load_gemini_swarm_module()
+    runner = mod.GeminiSwarmRunner(preset="green_science", mode="heuristic")
+    runner.state.spawned_specialists.add("power-1")
+    runner.state.power_site = {
+        "steam_engine_units": [101, 102],
+        "pole_unit": 201,
+        "science_pole_unit": 202,
+    }
+
+    net_map: dict[int, int | None] = {101: 7, 102: None, 201: 7, 202: 7}
+
+    class _InspectClient:
+        async def inspect_entity(self, _agent_id: str, *, unit_number: int) -> dict[str, Any]:
+            return {"data": {"unit_number": unit_number, "electric_network_id": net_map.get(unit_number)}}
+
+    client = _InspectClient()
+
+    # 1 connected + 1 disconnected steam engine MUST report None (not mask with 7)
+    await runner._refresh_electric_connectivity(client)
+    assert runner.state.electric_connectivity["steam_engine"] is None
+    assert runner.state.electric_connectivity["power_pole"] == 7
+    assert runner.state.electric_connectivity["science_pole"] == 7
+
+    # 2 steam engines on mismatched networks MUST also report None
+    net_map[102] = 8
+    await runner._refresh_electric_connectivity(client)
+    assert runner.state.electric_connectivity["steam_engine"] is None
+
+    # Both steam engines on the SAME electric network reports that network ID
+    net_map[102] = 7
+    await runner._refresh_electric_connectivity(client)
+    assert runner.state.electric_connectivity["steam_engine"] == 7

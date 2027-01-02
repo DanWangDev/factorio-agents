@@ -152,6 +152,7 @@ def run_verification(
             capture_output=True,
             text=True,
             check=False,
+            timeout=duration + 120.0,
         )
         if proc.returncode != 0:
             raise RuntimeError(
@@ -216,7 +217,10 @@ def run_verification(
         recipes = set(swarm_report.get("assembler_recipes") or [])
         missing_recipes = REQUIRED_ASSEMBLER_RECIPES - recipes
         assert not missing_recipes, f"Missing required assembler recipes: {missing_recipes} (got {recipes})"
-        assert int(swarm_report.get("assembler_crafted_green_science", 0)) >= 10 or green_produced >= 10
+        asm_green = int(swarm_report.get("assembler_crafted_green_science", 0))
+        assert asm_green >= 10, (
+            f"Expected >= 10 assembler_crafted_green_science, got {asm_green}"
+        )
 
         # 7. Live dual-pack Lab consumption (landfill research_progress > 0)
         research = swarm_report.get("research") or {}

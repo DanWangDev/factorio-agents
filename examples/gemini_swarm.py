@@ -1,17 +1,20 @@
-"""Live Multi-Agent Factorio Milestone DAG + Gemini Swarm Runner (PR-8 & PR-9).
+"""Live Multi-Agent Factorio Milestone DAG + Gemini Swarm Runner (PR-8, PR-9 & PR-12).
 
 Drives a concurrent multi-bot swarm (`coord-1` coordinator + `iron-1`, `copper-1`,
-`scout-1`, plus dynamically scaled `power-1` and `science-1` specialists mounted
-under `parent_agent_id="coord-1"`) over the single-writer FastAPI broker
+`scout-1`, plus dynamically scaled `power-1`, `science-1`, and `builder-1` specialists
+mounted under `parent_agent_id="coord-1"`) over the single-writer FastAPI broker
 (`FactorioAgentClient` + `WS /ws/events` + `POST /api/dag` + PR-9 control plane).
 
-Supports presets (`--preset smelting|steam_power|red_science|automation`) and
-modes (`--mode auto|gemini|heuristic`):
+Supports presets (`--preset smelting|steam_power|red_science|automation|green_science`)
+and modes (`--mode auto|gemini|heuristic`):
 - `smelting`: fast 90s concurrent iron + copper smelting smoke preset.
 - `steam_power`: recon (with water edges) -> iron & copper + shared Depot -> steam power
   (`offshore-pump` + `boiler` + `steam-engine` + `small-electric-pole` grid connectivity).
 - `red_science`: adds `lab` + `automation-science-pack` >= 10.
 - `automation`: full 6-phase ladder through `M5_research_automation` (`completed_technologies`).
+- `green_science`: upfront 5-district planned base + 7-agent swarm (`builder-1`) through
+  1.8 MW steam power, 4 Labs, 6+ powered Assemblers, automated Red + Green Science, and
+  dual-pack `landfill` research.
 """
 
 from __future__ import annotations
@@ -2019,6 +2022,7 @@ class SwarmRuntimeState:
     dispatched_comms: set[tuple[str, str]] = field(default_factory=set)
     reservations: dict[str, str] = field(default_factory=dict)
     district_reservations: list[str] = field(default_factory=list)
+    last_district_renew_mono: float = 0.0
     active_alerts: list[dict[str, Any]] = field(default_factory=list)
     seen_alert_keys: set[tuple[Any, ...]] = field(default_factory=set)
     worker_escalations: list[str] = field(default_factory=list)
@@ -2835,6 +2839,7 @@ class GeminiSwarmRunner:
         self.requested_mode = mode
         self.mode: Literal["gemini", "heuristic"] = resolve_mode(mode)
         self._effective_policy_mode: Literal["gemini", "heuristic"] = self.mode
+        self._llm_fallback_triggered: bool = False
         self._runner_state: Literal["idle", "starting", "running", "stopping", "completed", "failed"] = "idle"
         self.preset = preset
         self.goal = goal if goal is not None else DEFAULT_PRESET_GOALS.get(preset, DEFAULT_PRESET_GOALS["smelting"])
@@ -2933,6 +2938,7 @@ class GeminiSwarmRunner:
     ) -> None:
         """Surface Gemini ClientError/API failure as alert, update effective_policy_mode='heuristic'."""
         self._effective_policy_mode = "heuristic"
+        self._llm_fallback_triggered = True
         self.state.llm_frozen = True
         self._record_runtime_alert(
             {
@@ -2946,7 +2952,10 @@ class GeminiSwarmRunner:
         await self._set_node_blocker(client, node_id, error_code, message, agent_id=agent_id)
         if client is not None and hasattr(client, "update_swarm_control"):
             with contextlib.suppress(Exception):
-                await client.update_swarm_control(effective_policy_mode="heuristic")
+                await client.update_swarm_control(
+                    effective_policy_mode="heuristic",
+                    llm_frozen=True,
+                )
 
     def _get_owned_entity_counts(self) -> dict[str, int]:
         """Compute live counts of tracked key buildings for DoneRule(entity_names=...) evaluation."""
@@ -3024,6 +3033,10 @@ class GeminiSwarmRunner:
 
     def _is_llm_effectively_frozen(self) -> bool:
         if self.state.llm_frozen:
+            return True
+        if self._effective_policy_mode == "heuristic" and (
+            self.mode == "gemini" or self._llm_fallback_triggered
+        ):
             return True
         if self._coord_llm is not None and bool(getattr(self._coord_llm, "circuit_open", False)):
             return True
@@ -3107,6 +3120,14 @@ class GeminiSwarmRunner:
                                 self.state.llm_frozen = True
                             elif ctrl.get("policy_mode") == "gemini" and not ctrl.get("llm_frozen"):
                                 self.state.llm_frozen = False
+                            if (
+                                ctrl.get("effective_policy_mode") == "heuristic"
+                                or (
+                                    self._effective_policy_mode == "heuristic"
+                                    and (self.mode == "gemini" or self._llm_fallback_triggered)
+                                )
+                            ):
+                                self.state.llm_frozen = True
                             if ctrl.get("budget_cap_usd") is not None:
                                 self.state.budget_cap_usd = float(ctrl["budget_cap_usd"])
                             if ctrl.get("max_rpm") is not None:
@@ -3120,8 +3141,14 @@ class GeminiSwarmRunner:
             with contextlib.suppress(Exception):
                 ctrl = await client.get_swarm_control()
                 if isinstance(ctrl, Mapping):
-                    self.state.llm_frozen = bool(ctrl.get("llm_frozen", False)) or (
-                        ctrl.get("policy_mode") == "heuristic"
+                    self.state.llm_frozen = (
+                        bool(ctrl.get("llm_frozen", False))
+                        or (ctrl.get("policy_mode") == "heuristic")
+                        or (ctrl.get("effective_policy_mode") == "heuristic")
+                        or (
+                            self._effective_policy_mode == "heuristic"
+                            and (self.mode == "gemini" or self._llm_fallback_triggered)
+                        )
                     )
                     if ctrl.get("budget_cap_usd") is not None:
                         self.state.budget_cap_usd = float(ctrl["budget_cap_usd"])
@@ -3294,7 +3321,7 @@ class GeminiSwarmRunner:
             if se_nets and all(n is not None and n == se_nets[0] for n in se_nets):
                 self.state.electric_connectivity["steam_engine"] = se_nets[0]
             else:
-                self.state.electric_connectivity["steam_engine"] = se_nets[0] if se_nets else None
+                self.state.electric_connectivity["steam_engine"] = None
 
             for key, field_name in (("power_pole", "pole_unit"), ("science_pole", "science_pole_unit")):
                 unit = self.state.power_site.get(field_name)
@@ -3413,9 +3440,15 @@ class GeminiSwarmRunner:
                                 exc,
                             )
                             self._effective_policy_mode = "heuristic"
+                            if self.mode == "gemini" or bool(getattr(self._coord_llm, "circuit_open", False)):
+                                self._llm_fallback_triggered = True
+                                self.state.llm_frozen = True
                             if hasattr(client, "update_swarm_control"):
                                 with contextlib.suppress(Exception):
-                                    await client.update_swarm_control(effective_policy_mode="heuristic")
+                                    await client.update_swarm_control(
+                                        effective_policy_mode="heuristic",
+                                        llm_frozen=self.state.llm_frozen,
+                                    )
                             self._escalation_retry_after[esc_key] = now + self._escalation_backoff_s
                             patch = build_heuristic_recovery_patch(packet, self.reconciler)
                     else:
@@ -3567,6 +3600,8 @@ class GeminiSwarmRunner:
                 )
                 rid = str(rres["reservation"]["reservation_id"])
                 self.state.district_reservations.append(rid)
+        if self.state.district_reservations:
+            self.state.last_district_renew_mono = time.monotonic()
             with contextlib.suppress(FactorioApiError):
                 await scout.add_chart_tag(
                     dplan.center.x,
@@ -3763,6 +3798,7 @@ class GeminiSwarmRunner:
         if not self.state.depot:
             return
         bot = client.agent(agent_id)
+        lock = self._agent_lock(agent_id)
         site = self.state.sites.get(agent_id) or {}
         furnace_targets: list[tuple[int, tuple[float, float] | None]] = [
             (furnace_unit, site.get("furnace_pos"))
@@ -3794,6 +3830,7 @@ class GeminiSwarmRunner:
                             radius=4.0,
                             timeout_s=20.0,
                             thought=_clip_thought(f"Collecting {plate_name}"),
+                            lock=lock,
                         )
                         continue
                     break
@@ -3816,6 +3853,7 @@ class GeminiSwarmRunner:
                 radius=3.5,
                 timeout_s=30.0,
                 thought="Hauling to Shared Depot",
+                lock=lock,
             )
             deposited_parts: list[str] = []
             for item, qty in to_deposit:
@@ -5923,7 +5961,19 @@ class GeminiSwarmRunner:
             await bot.place_entity("boiler", bx, by, direction=boiler_dir, thought="Placed boiler")  # type: ignore[arg-type]
         )["data"]
         boiler_unit = int(boiler_data["unit_number"])
-        await bot.insert_items("coal", count=8 if is_green else 5, unit_number=boiler_unit, inventory="fuel", thought="Fueling boiler")
+        st_bcoal = await bot.get_state()
+        coal_for_boiler = min(
+            8 if is_green else 5,
+            int((st_bcoal.get("inventory") or {}).get("coal", 0)),
+        )
+        if coal_for_boiler > 0:
+            await bot.insert_items(
+                "coal",
+                count=coal_for_boiler,
+                unit_number=boiler_unit,
+                inventory="fuel",
+                thought="Fueling boiler",
+            )
 
         # Place 1 or 2 steam engines in series (1.8 MW in green_science!)
         steam_engine_units: list[int] = []
@@ -6274,9 +6324,12 @@ class GeminiSwarmRunner:
                 fuel = sum(int(v) for v in ((info.get("inventories") or {}).get("fuel") or {}).values())
                 if fuel < 5:
                     await self._get_coal_for_agent(client, agent_id, 15)
-                    bx, by = self.state.power_site["boiler_pos"]
-                    await _move_to_resilient(client, agent_id, bx, by, radius=4.5, timeout_s=25.0, thought="Refueling boiler", lock=lock)
-                    await bot.insert_items("coal", count=10, unit_number=int(boiler_unit), inventory="fuel", thought="Refueled boiler")
+                    st_pcoal = await bot.get_state()
+                    coal_refuel = min(10, int((st_pcoal.get("inventory") or {}).get("coal", 0)))
+                    if coal_refuel > 0:
+                        bx, by = self.state.power_site["boiler_pos"]
+                        await _move_to_resilient(client, agent_id, bx, by, radius=4.5, timeout_s=25.0, thought="Refueling boiler", lock=lock)
+                        await bot.insert_items("coal", count=coal_refuel, unit_number=int(boiler_unit), inventory="fuel", thought="Refueled boiler")
 
         # Collaborative boost in green_science: help science-1 & builder-1 on the Science District grid!
         if self.preset == "green_science":
@@ -6914,11 +6967,36 @@ class GeminiSwarmRunner:
             res_prog = float(research.get("research_progress") or 0.0)
             completed_techs = set(research.get("completed_technologies") or [])
 
+            asms_by_recipe: dict[str, list[dict[str, Any]]] = {}
+            for asm in list(self.state.assemblers):
+                rec = str(asm.get("recipe") or "")
+                if rec:
+                    asms_by_recipe.setdefault(rec, []).append(asm)
+            cable_asms = asms_by_recipe.get("copper-cable", [])
+            circuit_asms = asms_by_recipe.get("electronic-circuit", [])
+            belt_asms = asms_by_recipe.get("transport-belt", [])
+            inserter_asms = asms_by_recipe.get("inserter", [])
+            red_asms = asms_by_recipe.get("automation-science-pack", [])
+            green_slots = asms_by_recipe.get("logistic-science-pack", [])
+
+            if delta_green >= 10 and self.state.assembler_crafted_green_science < 10:
+                drained_green = 0
+                for ga in green_slots:
+                    taken_g = await self._collect_assembler_output(client, agent_id, ga, "logistic-science-pack", 20)
+                    self.state.assembler_crafted_green_science += taken_g
+                    drained_green += taken_g
+                if drained_green > 0:
+                    await self._distribute_packs_to_labs(client, agent_id, "logistic-science-pack")
+
             if (
                 delta_green >= 10
+                and self.state.assembler_crafted_green_science >= 10
                 and ((cur_res == "landfill" and res_prog > 0.0) or "landfill" in completed_techs)
                 and self.state.power_watts_peak >= 150_000.0
             ):
+                for ga in green_slots:
+                    taken_g = await self._collect_assembler_output(client, agent_id, ga, "logistic-science-pack", 20)
+                    self.state.assembler_crafted_green_science += taken_g
                 self.state.dual_lab_verified = True
                 async with self._reconcile_lock:
                     m6 = self.reconciler.get_node("M6_automated_green_science_and_dual_lab")
@@ -6952,34 +7030,45 @@ class GeminiSwarmRunner:
                 with contextlib.suppress(Exception):
                     await bot.craft_item("iron-gear-wheel", count=min(10, iron_b // 4), timeout_s=25.0, thought="Supplying gears")
 
-            # Feed upstream assemblers: 0=copper-cable, 1=electronic-circuit, 2=transport-belt, 3=inserter, 4=Red Science
-            await self._feed_assembler(client, agent_id, self.state.assemblers[0], {"copper-plate": 24})
-            await self._feed_assembler(client, agent_id, self.state.assemblers[2], {"iron-plate": 16, "iron-gear-wheel": 16})
-            await self._feed_assembler(client, agent_id, self.state.assemblers[4], {"copper-plate": 8, "iron-gear-wheel": 8})
-            await bot.wait_ticks(ticks=75, timeout_s=8.0, thought="Producing cable & belts")
-            await self._collect_assembler_output(client, agent_id, self.state.assemblers[0], "copper-cable", 60)
-            await self._collect_assembler_output(client, agent_id, self.state.assemblers[2], "transport-belt", 40)
+            # Feed upstream assemblers strictly by configured recipe (never unchecked fixed indices)
+            for asm in cable_asms:
+                await self._feed_assembler(client, agent_id, asm, {"copper-plate": 24})
+            for asm in belt_asms:
+                await self._feed_assembler(client, agent_id, asm, {"iron-plate": 16, "iron-gear-wheel": 16})
+            for asm in red_asms:
+                await self._feed_assembler(client, agent_id, asm, {"copper-plate": 8, "iron-gear-wheel": 8})
+            if cable_asms or belt_asms:
+                await bot.wait_ticks(ticks=75, timeout_s=8.0, thought="Producing cable & belts")
+            for asm in cable_asms:
+                await self._collect_assembler_output(client, agent_id, asm, "copper-cable", 60)
+            for asm in belt_asms:
+                await self._collect_assembler_output(client, agent_id, asm, "transport-belt", 40)
 
-            await self._feed_assembler(client, agent_id, self.state.assemblers[1], {"iron-plate": 16, "copper-cable": 48})
-            await bot.wait_ticks(ticks=75, timeout_s=8.0, thought="Producing circuits")
-            await self._collect_assembler_output(client, agent_id, self.state.assemblers[1], "electronic-circuit", 30)
+            if circuit_asms:
+                for asm in circuit_asms:
+                    await self._feed_assembler(client, agent_id, asm, {"iron-plate": 16, "copper-cable": 48})
+                await bot.wait_ticks(ticks=75, timeout_s=8.0, thought="Producing circuits")
+                for asm in circuit_asms:
+                    await self._collect_assembler_output(client, agent_id, asm, "electronic-circuit", 30)
 
-            await self._feed_assembler(
-                client,
-                agent_id,
-                self.state.assemblers[3],
-                {"electronic-circuit": 16, "iron-gear-wheel": 16, "iron-plate": 16},
-            )
-            await bot.wait_ticks(ticks=90, timeout_s=8.0, thought="Producing inserters")
-            await self._collect_assembler_output(client, agent_id, self.state.assemblers[3], "inserter", 30)
+            if inserter_asms:
+                for asm in inserter_asms:
+                    await self._feed_assembler(
+                        client,
+                        agent_id,
+                        asm,
+                        {"electronic-circuit": 16, "iron-gear-wheel": 16, "iron-plate": 16},
+                    )
+                await bot.wait_ticks(ticks=90, timeout_s=8.0, thought="Producing inserters")
+                for asm in inserter_asms:
+                    await self._collect_assembler_output(client, agent_id, asm, "inserter", 30)
 
-            # Feed ALL 3 Green Science assemblers (slots 5, 6, 7) evenly with machine-crafted inserters & belts!
+            # Feed ALL Green Science assemblers evenly with machine-crafted inserters & belts!
             st_g = await bot.get_state()
             inv_g = st_g.get("inventory") or {}
             ins_have = int(inv_g.get("inserter", 0))
             belt_have = int(inv_g.get("transport-belt", 0))
             pairs = min(ins_have, belt_have)
-            green_slots = [a for a in self.state.assemblers[5:8] if a.get("recipe") == "logistic-science-pack"]
             if pairs > 0 and green_slots:
                 per_g = max(1, math.ceil(pairs / len(green_slots)))
                 rem_p = pairs
@@ -6994,7 +7083,8 @@ class GeminiSwarmRunner:
             for ga in green_slots:
                 taken_g = await self._collect_assembler_output(client, agent_id, ga, "logistic-science-pack", 20)
                 self.state.assembler_crafted_green_science += taken_g
-            await self._collect_assembler_output(client, agent_id, self.state.assemblers[4], "automation-science-pack", 20)
+            for asm in red_asms:
+                await self._collect_assembler_output(client, agent_id, asm, "automation-science-pack", 20)
 
             await self._distribute_packs_to_labs(client, agent_id, "automation-science-pack")
             await self._distribute_packs_to_labs(client, agent_id, "logistic-science-pack")
@@ -7641,6 +7731,14 @@ class GeminiSwarmRunner:
                     await self._poll_control_plane(client)
                     if self._stop_event.is_set():
                         break
+                    if (
+                        self.state.district_reservations
+                        and (time.monotonic() - self.state.last_district_renew_mono) >= 240.0
+                    ):
+                        for rid in list(self.state.district_reservations):
+                            with contextlib.suppress(FactorioApiError, Exception):
+                                await client.renew_reservation(rid, ttl_s=600.0)
+                        self.state.last_district_renew_mono = time.monotonic()
                     await self._refresh_electric_connectivity(client)
                     tel = await self._reconcile_and_escalate(client, fresh=False)
 
